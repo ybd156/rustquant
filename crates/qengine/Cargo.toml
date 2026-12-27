@@ -9,4 +9,6 @@ qcore = { path = "../qcore" }
 qdata = { path = "../qdata" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip：JSON 反序列化 f64 必须逐位还原（默认快速路径会差 1 ULP，
+# 导致账本 summary 读回后与重算值不相等，每次运行都误判为「有新变化」而写新版本）
+serde_json = { version = "1", features = ["float_roundtrip"] }

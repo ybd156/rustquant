@@ -503,7 +503,8 @@ impl Ledger {
     }
 }
 
-/// 两份账本是否存在会影响落盘的内容差异（忽略 version/parent_version/summary）。
+/// 两份账本是否存在会影响落盘的内容差异（忽略 version/parent_version；数据版本只比较
+/// last_date/n_days/n_symbols，忽略 data_dir 写法；summary 变化也算变化，口径修复可落盘）。
 pub fn ledger_changed(old: &Ledger, new: &Ledger) -> bool {
     let same_data = old.data_version.last_date == new.data_version.last_date
         && old.data_version.n_days == new.data_version.n_days
@@ -1548,5 +1549,54 @@ mod tests {
         let m = period_metrics(&[d0, d1], &[1.0, 2.3976]);
         assert!(m.cagr > 0.05 && m.cagr < 0.09, "cagr={}", m.cagr);
         assert!((m.max_drawdown - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn json_float_roundtrip_is_bit_exact() {
+        // serde_json 默认（未开 float_roundtrip）解析 16-17 位有效数字会差 1 ULP，
+        // 这些是账本 summary 里真实出现过的值。
+        let vals = [
+            0.12035921407722716_f64,
+            0.048512345286281455,
+            1.0522476419925781,
+            0.9624896159777963,
+            0.3407854327681966,
+            2.397607758992394,
+        ];
+        for v in vals {
+            let s = serde_json::to_string(&v).unwrap();
+            let back: f64 = serde_json::from_str(&s).unwrap();
+            assert_eq!(back.to_bits(), v.to_bits(), "roundtrip mismatch for {s}");
+        }
+    }
+
+    #[test]
+    fn ledger_json_roundtrip_equals_and_is_not_changed() {
+        // 回归：账本落盘后再读回，必须与内存中的账本完全相等，
+        // 否则 ledger_changed 会误判为「有新变化」而每次运行都写新版本。
+        let mut l = Ledger::new(&WfConfig::default(), &DataVersion::default());
+        l.summary.total_return = 0.12035921407722716;
+        l.summary.cagr = 0.06984342181873804;
+        l.summary.bench_cagr = 0.048512345286281455;
+        l.summary.max_drawdown = 0.3407854327681966;
+        l.summary.curve.push(CurvePoint {
+            date: "2014-01-10".into(),
+            nav: 1.0522476419925781,
+            bench_nav: 0.9624896159777963,
+        });
+        l.summary.curve.push(CurvePoint {
+            date: "2026-12-17".into(),
+            nav: 2.397607758992394,
+            bench_nav: 1.8470747920722976,
+        });
+        let txt = serde_json::to_string_pretty(&l).unwrap();
+        let back: Ledger = serde_json::from_str(&txt).unwrap();
+        assert_eq!(back, l);
+        assert!(!ledger_changed(&l, &back), "roundtripped ledger must not look changed");
+
+        // 口径修复导致 summary 变化时，仍应判定为有变化
+        let mut changed = back.clone();
+        changed.summary.cagr += 0.01;
+        assert!(ledger_changed(&l, &changed));
     }
 }
