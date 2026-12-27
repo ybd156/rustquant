@@ -3389,6 +3389,8 @@ dependencies = [
  "anyhow",
  "qcore",
  "qdata",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

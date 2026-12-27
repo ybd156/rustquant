@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use qcore::{Date, Limit};
 use qdata::Store;
 
@@ -190,8 +190,30 @@ impl MarketData {
         end: Date,
         index_codes: &[String],
     ) -> Result<(MarketData, LoadInfo)> {
+        Self::load_impl(store, start, end, index_codes, true)
+    }
+
+    /// 只从快照 / DuckDB 库载入（**不回落** Parquet 直读）；引擎任务（滚动验证等）使用。
+    /// 快照优先（不碰 DuckDB 锁），否则只读打开 DuckDB 分片库载入并写快照；
+    /// 两者都不可用时直接报错，忽略 `RUSTQUANT_NO_DB`。
+    pub fn load_snapshot_or_db(
+        store: &Store,
+        start: Date,
+        end: Date,
+        index_codes: &[String],
+    ) -> Result<MarketData> {
+        Self::load_impl(store, start, end, index_codes, false).map(|(md, _)| md)
+    }
+
+    fn load_impl(
+        store: &Store,
+        start: Date,
+        end: Date,
+        index_codes: &[String],
+        allow_parquet: bool,
+    ) -> Result<(MarketData, LoadInfo)> {
         let t0 = Instant::now();
-        if std::env::var("RUSTQUANT_NO_DB").ok().as_deref() == Some("1") {
+        if allow_parquet && std::env::var("RUSTQUANT_NO_DB").ok().as_deref() == Some("1") {
             let md = Self::load_parquet(store, start, end, index_codes)?;
             return Ok((
                 md,
@@ -285,6 +307,11 @@ impl MarketData {
                 ))
             }
             Err(e) => {
+                if !allow_parquet {
+                    return Err(anyhow!(
+                        "快照与 DuckDB 库均不可用（引擎任务不回退 Parquet 直读）: {e:#}"
+                    ));
+                }
                 eprintln!("[qdata] DuckDB 缓存不可用，回退 Parquet 直读: {e:#}");
                 let md = Self::load_parquet(store, start, end, index_codes)?;
                 Ok((

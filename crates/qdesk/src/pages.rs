@@ -1565,7 +1565,7 @@ impl App {
             for (flag, desc) in [
                 ("--data-root <目录>", "指定行情数据目录"),
                 ("--autorun", "启动后自动运行当前页签（回测 / 选股）"),
-                ("--tab <0-8>", "启动页签：0 回测 / 1 选股 / 2 数据 / 3 策略库 / 4 记录 / 5 设置 / 6 同花顺连接 / 7 问财选股 / 8 实时行情"),
+                ("--tab <0-9>", "启动页签：0 回测 / 1 选股 / 2 数据 / 3 策略库 / 4 记录 / 5 滚动验证 / 6 同花顺连接 / 7 问财选股 / 8 实时行情 / 9 设置"),
                 ("--report-tab <0-3>", "报告子页签：0 交易记录 / 1 每日收益 / 2 个股K线 / 3 绩效分析"),
                 ("--screenshot <png>", "首屏渲染完成后自动截屏保存并退出（隐含 --autorun）"),
                 ("--scroll <px>", "截屏前将中央页面滚动到指定像素位置"),
@@ -1588,6 +1588,607 @@ impl App {
             kv(ui, "数据格式", "本地日线 parquet 分区，前复权回测，原始价判断涨跌停");
             ui.add_space(4.0);
         });
+    }
+
+    // ==================== 滚动验证（预测 → 验证 → 改进） ====================
+
+    /// 滚动样本外验证页：OOS 总览、OOS 净值曲线（含沪深300）、逐折表、逐年度表、
+    /// 参数演化与预测账本（当时给出的名单与后续验证结果）。
+    pub fn wf_view(&mut self, ui: &mut egui::Ui) {
+        if self.busy {
+            busy_view(
+                ui,
+                "正在推进预测账本…",
+                "每折只用训练窗口内当时已知的数据评估候选参数并生成预测，再用之后发生的行情验证；首次运行需评估全部候选参数，约数分钟",
+            );
+            return;
+        }
+        if self.wf.is_none() {
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add_space(4.0);
+                ui.label(serif("滚动样本外验证：预测 → 验证 → 改进", FS_H2 + 2.0, TEXT).strong());
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "每一折只用训练窗口内（截至训练期末收盘）的数据选择参数并给出预测名单，再用之后真实发生的行情验证预测准确度（命中率、IC、超额），并据此在下一折重新选参数。已写入账本的预测与评分永不改写。",
+                    )
+                    .size(FS_SMALL)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if primary_button_sized(ui, "检查数据并推进账本", true, 168.0, 30.0) {
+                    self.start_wf();
+                }
+                ui.add_space(4.0);
+            });
+            return;
+        }
+
+        let mut want_refresh = false;
+        {
+            let o = self.wf.as_ref().unwrap();
+            let l = &o.ledger;
+            let s = &l.summary;
+            let opt = |v: Option<f64>, dec: usize| -> String {
+                v.map(|x| fmt_num(x, dec)).unwrap_or_else(|| "-".into())
+            };
+
+            // ---- 口径说明 + 账本版本 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    pill(ui, "预测 → 验证 → 改进", ACCENT);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "账本 v{}{} · 数据截至 {} · 候选 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
+                            o.version,
+                            if o.changed { "（新版本）" } else { "（数据未推进）" },
+                            l.data_version.last_date,
+                            l.config.grid.len(),
+                            l.config.train_years,
+                            l.config.test_years,
+                            l.config.step_years,
+                            l.config.start_year
+                        ))
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button(ui, "检查新数据") {
+                            want_refresh = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "① 预测：每折只用训练窗口内（截至训练期末收盘）的数据评估全部候选参数，选出训练期最优参数，并在测试窗口每个调仓日收盘后给出 top N 名单与得分。② 验证：按 T+1 开盘买入、下一调仓日开盘卖出（涨跌停不可买、停牌不成交）计算真实收益，统计命中率（top N 中正收益占比）、Spearman IC（预测得分与实际收益的秩相关）与相对沪深300超额。③ 改进：下一折用滚动更新的训练数据重新选参数，并与上一折参数在同一测试窗口的表现对比（换参数是否改进）。",
+                        )
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(mono(
+                    format!(
+                        "账本目录 {} · 本次推进 {:.2}s{} · {}",
+                        o.ledger_dir,
+                        o.secs,
+                        if o.cached { "（行情缓存命中）" } else { "" },
+                        if o.changed {
+                            "历史版本与历史预测/评分均未改动".to_string()
+                        } else {
+                            format!(
+                                "数据未推进，保持 v{}，历史预测/评分未被改写",
+                                o.version
+                            )
+                        }
+                    ),
+                    FS_MICRO,
+                    FAINT,
+                ));
+            });
+            ui.add_space(10.0);
+
+            // ---- OOS 总览 KPI 卡 ----
+            let kpis: Vec<(String, String, Color32, String)> = vec![
+                (
+                    "OOS 年化".into(),
+                    fmt_pct(s.cagr),
+                    sign_color(s.cagr),
+                    format!("基准年化 {}", fmt_pct(s.bench_cagr)),
+                ),
+                (
+                    "OOS 夏普".into(),
+                    fmt_num(s.sharpe, 2),
+                    sign_color(s.sharpe),
+                    format!("Calmar {}", fmt_num(s.calmar, 2)),
+                ),
+                (
+                    "最大回撤".into(),
+                    fmt_pct_plain(s.max_drawdown),
+                    sign_color(s.max_drawdown),
+                    format!("超额年化 {}", fmt_pct(s.excess_cagr)),
+                ),
+                (
+                    "平均命中率".into(),
+                    fmt_pct_plain(s.avg_hit_rate),
+                    if s.avg_hit_rate >= 0.5 { UP } else { TEXT },
+                    "top N 中正收益占比".into(),
+                ),
+                (
+                    "平均 IC".into(),
+                    opt(s.avg_ic, 3),
+                    s.avg_ic.map(sign_color).unwrap_or(TEXT),
+                    "得分与实际收益 Spearman".into(),
+                ),
+                (
+                    "胜基准比例".into(),
+                    fmt_pct_plain(s.beat_rate),
+                    if s.beat_rate >= 0.5 { UP } else { TEXT },
+                    "结算次数中跑赢沪深300".into(),
+                ),
+                (
+                    "折数 · 预测".into(),
+                    format!("{} 折 · {} 条", s.n_folds, s.n_predictions),
+                    TEXT,
+                    format!("已结算 {} / 待验证 {}", s.n_settled, s.n_pending),
+                ),
+            ];
+            let total_cards = kpis.len() + 1;
+            let avail = ui.available_width();
+            let per_row: usize = if avail >= 820.0 {
+                4
+            } else if avail >= 540.0 {
+                3
+            } else {
+                2
+            };
+            let gap = 10.0_f32;
+            let card_w = ((avail - gap * (per_row - 1) as f32) / per_row as f32).max(96.0);
+            let kpi_min_h = KPI_ROW_H - 22.0;
+            let rows = (total_cards + per_row - 1) / per_row;
+            let mut idx = 0usize;
+            for _ in 0..rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for _ in 0..per_row {
+                        if idx >= total_cards {
+                            break;
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, KPI_ROW_H),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                if idx == 0 {
+                                    kpi_card_lead(
+                                        ui,
+                                        "OOS 总收益",
+                                        &fmt_pct(s.total_return),
+                                        INK,
+                                        &[
+                                            format!("基准 沪深300 {}", fmt_pct(s.bench_total_return)),
+                                            format!("超额 {}", fmt_pct(s.excess_total)),
+                                        ],
+                                        kpi_min_h,
+                                    );
+                                } else {
+                                    let (label, value, color, sub) = &kpis[idx - 1];
+                                    kpi_card_h(ui, label, value, *color, sub, kpi_min_h);
+                                }
+                            },
+                        );
+                        idx += 1;
+                    }
+                });
+                ui.add_space(gap);
+            }
+
+            // ---- OOS 净值曲线 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, "OOS 净值曲线（各测试窗口首尾拼接）");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("沪深300").size(FS_MICRO).color(BENCH));
+                        let (r, p) = ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
+                        p.circle_filled(r.rect.center(), 3.5, BENCH);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("策略 OOS").size(FS_MICRO).color(CURVE));
+                        let (r, p) = ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
+                        p.circle_filled(r.rect.center(), 3.5, CURVE);
+                    });
+                });
+                ui.add_space(6.0);
+                let dates: Vec<_> = s
+                    .curve
+                    .iter()
+                    .filter_map(|p| qcore::parse_date(&p.date))
+                    .collect();
+                if dates.len() == s.curve.len() && dates.len() >= 2 {
+                    let nav: Vec<f64> = s.curve.iter().map(|p| p.nav).collect();
+                    let bench: Vec<f64> = s.curve.iter().map(|p| p.bench_nav).collect();
+                    charts::draw_nav(ui, &dates, &nav, &bench, 280.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "样本外区间 {} ~ {} · 共 {} 次结算 · 起点净值 1.00",
+                            s.oos_start.clone().unwrap_or_else(|| "-".into()),
+                            s.oos_end.clone().unwrap_or_else(|| "-".into()),
+                            s.n_settled
+                        ))
+                        .size(FS_MICRO)
+                        .color(FAINT),
+                    );
+                } else {
+                    dashed_hint(
+                        ui,
+                        "暂无足够的已结算预测，无法绘制 OOS 曲线；待后续行情验证后自动补全。",
+                    );
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- 逐折表格 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                section_title(ui, "逐折明细（训练期选择 → 测试期验证）");
+                ui.add_space(6.0);
+                if s.fold_stats.is_empty() {
+                    dashed_hint(ui, "暂无折记录：需要至少一个完整训练窗口（默认 3 年）与之后的测试窗口。");
+                } else {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("wf_folds_scroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("wf_folds_grid")
+                                .num_columns(12)
+                                .striped(true)
+                                .spacing([18.0, 5.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "折", "训练期", "选中参数", "测试期", "测试收益", "超额",
+                                        "夏普", "最大回撤", "命中率", "IC", "胜基准", "预测(结算/全部)",
+                                    ] {
+                                        ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                                    }
+                                    ui.end_row();
+                                    for f in &s.fold_stats {
+                                        ui.label(mono(format!("{}", f.fold_id + 1), 12.0, MUTED));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} ~ {}",
+                                                f.train_start, f.train_end
+                                            ))
+                                            .size(FS_SMALL)
+                                            .color(MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(f.selected.label())
+                                                .size(FS_SMALL)
+                                                .color(TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} ~ {}",
+                                                f.test_start, f.test_end
+                                            ))
+                                            .size(FS_SMALL)
+                                            .color(MUTED),
+                                        );
+                                        ui.label(
+                                            mono(
+                                                fmt_pct(f.total_return),
+                                                12.0,
+                                                sign_color(f.total_return),
+                                            )
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            mono(
+                                                fmt_pct(f.excess),
+                                                12.0,
+                                                sign_color(f.excess),
+                                            )
+                                            .strong(),
+                                        );
+                                        ui.label(mono(
+                                            fmt_num(f.sharpe, 2),
+                                            12.0,
+                                            sign_color(f.sharpe),
+                                        ));
+                                        ui.label(mono(
+                                            fmt_pct_plain(f.max_drawdown),
+                                            12.0,
+                                            MUTED,
+                                        ));
+                                        ui.label(mono(
+                                            fmt_pct_plain(f.hit_rate),
+                                            12.0,
+                                            if f.hit_rate >= 0.5 { UP } else { MUTED },
+                                        ));
+                                        ui.label(mono(
+                                            opt(f.ic, 3),
+                                            12.0,
+                                            f.ic.map(sign_color).unwrap_or(MUTED),
+                                        ));
+                                        ui.label(
+                                            RichText::new(if f.beat_bench { "是" } else { "否" })
+                                                .size(FS_SMALL)
+                                                .color(if f.beat_bench { UP } else { DOWN }),
+                                        );
+                                        ui.label(mono(
+                                            format!("{}/{}", f.n_settled, f.n_predictions),
+                                            12.0,
+                                            MUTED,
+                                        ));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- 逐年度收益与预测准确度 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                section_title(ui, "逐年度：收益与预测准确度");
+                ui.add_space(6.0);
+                if s.yearly.is_empty() {
+                    dashed_hint(ui, "暂无已结算的年度数据。");
+                } else {
+                    egui::Grid::new("wf_yearly_grid")
+                        .num_columns(7)
+                        .striped(true)
+                        .spacing([22.0, 5.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                "年度", "策略收益", "沪深300", "超额", "命中率", "IC", "结算次数",
+                            ] {
+                                ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                            }
+                            ui.end_row();
+                            for y in &s.yearly {
+                                ui.label(mono(format!("{}", y.year), 12.0, TEXT));
+                                ui.label(
+                                    mono(fmt_pct(y.ret), 12.0, sign_color(y.ret)).strong(),
+                                );
+                                ui.label(mono(
+                                    fmt_pct(y.bench_ret),
+                                    12.0,
+                                    sign_color(y.bench_ret),
+                                ));
+                                ui.label(
+                                    mono(fmt_pct(y.excess), 12.0, sign_color(y.excess)).strong(),
+                                );
+                                ui.label(mono(
+                                    fmt_pct_plain(y.hit_rate),
+                                    12.0,
+                                    if y.hit_rate >= 0.5 { UP } else { MUTED },
+                                ));
+                                ui.label(mono(
+                                    opt(y.ic, 3),
+                                    12.0,
+                                    y.ic.map(sign_color).unwrap_or(MUTED),
+                                ));
+                                ui.label(mono(format!("{}", y.n), 12.0, MUTED));
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- 参数演化 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                section_title(ui, "参数演化（每折选了什么，换参数是否改进）");
+                ui.add_space(6.0);
+                if s.param_evolution.is_empty() {
+                    dashed_hint(ui, "暂无参数演化记录。");
+                } else {
+                    for e in &s.param_evolution {
+                        egui::Frame::new()
+                            .fill(CARD_HI)
+                            .corner_radius(R_CTRL)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    pill(ui, &format!("第 {} 折", e.fold_id + 1), ACCENT);
+                                    ui.label(
+                                        RichText::new(format!("选中 {}", e.selected.label()))
+                                            .size(FS_SMALL)
+                                            .color(TEXT)
+                                            .strong(),
+                                    );
+                                    match &e.prev_selected {
+                                        None => {
+                                            ui.label(
+                                                RichText::new("首折：没有上一折参数可比")
+                                                    .size(FS_SMALL)
+                                                    .color(FAINT),
+                                            );
+                                        }
+                                        Some(prev) => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "上一折参数 {}",
+                                                    prev.label()
+                                                ))
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "上一折参数在本折测试：收益 {} · 夏普 {}",
+                                                    e.prev_test_return
+                                                        .map(fmt_pct)
+                                                        .unwrap_or_else(|| "-".into()),
+                                                    opt(e.prev_test_sharpe, 2)
+                                                ))
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "新参数在本折测试：收益 {} · 夏普 {}",
+                                                    e.cur_test_return
+                                                        .map(fmt_pct)
+                                                        .unwrap_or_else(|| "-".into()),
+                                                    opt(e.cur_test_sharpe, 2)
+                                                ))
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                            );
+                                            match e.switch_improved {
+                                                Some(true) => {
+                                                    pill(ui, "换参数改进", UP);
+                                                }
+                                                Some(false) => {
+                                                    pill(ui, "换参数未改进", DOWN);
+                                                }
+                                                None => {
+                                                    pill_plain(ui, "暂无可比数据");
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- 预测账本：当时给出的名单 + 后续验证 ----
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, "预测账本（当时给出的名单 → 之后发生的验证）");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(
+                            format!(
+                                "共 {} 条 · 待验证 {} 条（持有期未结束）",
+                                l.predictions.len(),
+                                s.n_pending
+                            ),
+                            FS_MICRO,
+                            FAINT,
+                        ));
+                    });
+                });
+                ui.add_space(6.0);
+                if l.predictions.is_empty() {
+                    dashed_hint(ui, "暂无预测记录。");
+                } else {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("wf_pred_scroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("wf_pred_grid")
+                                .num_columns(10)
+                                .striped(true)
+                                .spacing([16.0, 5.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "预测日", "状态", "折", "参数", "预测名单（代码/得分）",
+                                        "持有期", "实际收益", "超额", "命中率", "IC",
+                                    ] {
+                                        ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                                    }
+                                    ui.end_row();
+                                    let start = l.predictions.len().saturating_sub(16);
+                                    for p in l.predictions[start..].iter().rev() {
+                                        ui.label(mono(&p.predict_date, 12.0, TEXT));
+                                        let settled = p.status == "settled";
+                                        if settled {
+                                            pill(ui, "已验证", ACCENT);
+                                        } else {
+                                            pill_plain(ui, "待验证");
+                                        }
+                                        ui.label(mono(format!("{}", p.fold_id + 1), 12.0, MUTED));
+                                        ui.label(
+                                            RichText::new(p.params.label())
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                        );
+                                        let names = p
+                                            .picks
+                                            .iter()
+                                            .map(|k| format!("{}({:.2})", k.symbol, k.score))
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        ui.label(
+                                            RichText::new(names).size(FS_SMALL).color(TEXT),
+                                        );
+                                        match &p.settlement {
+                                            Some(st) => {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} → {} ({}d)",
+                                                        st.buy_date, st.sell_date, st.hold_days
+                                                    ))
+                                                    .size(FS_SMALL)
+                                                    .color(MUTED),
+                                                );
+                                                ui.label(
+                                                    mono(
+                                                        fmt_pct(st.ret),
+                                                        12.0,
+                                                        sign_color(st.ret),
+                                                    )
+                                                    .strong(),
+                                                );
+                                                ui.label(
+                                                    mono(
+                                                        fmt_pct(st.excess),
+                                                        12.0,
+                                                        sign_color(st.excess),
+                                                    )
+                                                    .strong(),
+                                                );
+                                                ui.label(mono(
+                                                    fmt_pct_plain(st.hit_rate),
+                                                    12.0,
+                                                    if st.hit_rate >= 0.5 { UP } else { MUTED },
+                                                ));
+                                                ui.label(mono(
+                                                    opt(st.ic, 3),
+                                                    12.0,
+                                                    st.ic.map(sign_color).unwrap_or(MUTED),
+                                                ));
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    RichText::new("持有期未结束")
+                                                        .size(FS_SMALL)
+                                                        .color(FAINT),
+                                                );
+                                                for _ in 0..4 {
+                                                    ui.label(mono("-", 12.0, FAINT));
+                                                }
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("展示最近 16 条；完整历史见账本文件（每个版本一个 ledger_vNNNN.json，旧版本保留不覆盖）。")
+                            .size(FS_MICRO)
+                            .color(FAINT),
+                    );
+                }
+            });
+        }
+        if want_refresh {
+            self.start_wf();
+        }
     }
 }
 

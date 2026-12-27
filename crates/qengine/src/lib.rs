@@ -4,7 +4,9 @@ pub mod backtest;
 pub mod market;
 mod snapshot;
 pub mod strategy;
+pub mod walkforward;
 
 pub use backtest::*;
 pub use market::*;
 pub use strategy::*;
+pub use walkforward::*;

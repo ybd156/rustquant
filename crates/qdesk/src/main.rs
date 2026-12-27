@@ -55,6 +55,10 @@ pub struct App {
     pub out: Option<BtOutcome>,
     pub scr: Option<ScreenOutcome>,
     pub info: Option<DataInfo>,
+    /// 滚动验证（预测复盘）结果：OOS 汇总 + 预测账本。
+    pub wf: Option<WfOutcome>,
+    /// 进入页面时是否已自动检查过数据更新（只自动触发一次）。
+    pub wf_auto_checked: bool,
     pub logs: Vec<LogEntry>,
     pub report_tab: usize,
     pub symbol_sel: usize,
@@ -167,6 +171,8 @@ impl App {
             out: None,
             scr: None,
             info: None,
+            wf: None,
+            wf_auto_checked: false,
             logs: Vec::new(),
             report_tab,
             symbol_sel: 0,
@@ -219,6 +225,10 @@ impl App {
             match tab {
                 1 => app.start_screen(),
                 4 => app.start_bt(),
+                5 => {
+                    app.wf_auto_checked = true;
+                    app.start_wf();
+                }
                 6 => {
                     app.ths.auto_test = true;
                     app.ths.start_test();
@@ -228,7 +238,7 @@ impl App {
                     app.wq.start_query();
                 }
                 8 => {}
-                2..=5 => {}
+                2 | 3 | 9 => {}
                 _ => app.start_bt(),
             }
         }
@@ -251,6 +261,7 @@ impl App {
             0 => self.out.is_some(),
             1 => self.scr.is_some(),
             4 => self.out.is_some(),
+            5 => self.wf.is_some(),
             6 => self.ths.ready_for_shot(),
             7 => self.wq.ready_for_shot(),
             8 => self.rt.ready_for_shot(),
@@ -400,6 +411,23 @@ impl App {
         self.status = "正在扫描全市场…".into();
         self.log(0, format!("提交选股任务 · {}", self.sc.strategy_disp_name()));
         if self.job_tx.send(Job::Screen(self.sc.clone())).is_err() {
+            self.busy = false;
+            self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    /// 滚动验证：检查数据是否推进（有新交易日/新标的则生成新账本版本），
+    /// 数据未变时只重读现有账本，不改写历史预测与评分。
+    pub fn start_wf(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.error = None;
+        self.busy = true;
+        self.wf_auto_checked = true;
+        self.status = "正在推进预测账本（选择参数 → 预测 → 验证）…".into();
+        self.log(0, "提交滚动验证任务 · 检查数据更新并推进预测账本");
+        if self.job_tx.send(Job::WalkForward).is_err() {
             self.busy = false;
             self.error = Some("后台线程已退出".into());
         }
@@ -585,6 +613,37 @@ impl App {
                         self.log(2, format!("数据体检: {err}"));
                     }
                     self.info = Some(info);
+                }
+                Msg::WalkForward(res) => {
+                    self.busy = false;
+                    match res {
+                        Ok(o) => {
+                            for (l, t) in &o.logs {
+                                self.log(*l, t.clone());
+                            }
+                            self.status = format!(
+                                "滚动验证完成 · 账本 v{}{} · 预测 {} 条（已结算 {} / 待验证 {}）· 用时 {:.2}s",
+                                o.version,
+                                if o.changed { "（新版本）" } else { "（数据未推进）" },
+                                o.ledger.summary.n_predictions,
+                                o.ledger.summary.n_settled,
+                                o.ledger.summary.n_pending,
+                                o.secs
+                            );
+                            self.error = None;
+                            self.wf = Some(o);
+                            if self.shot.is_some() {
+                                self.tab = self.shot_tab;
+                            } else {
+                                self.tab = 5;
+                            }
+                        }
+                        Err(e) => {
+                            self.log(2, format!("滚动验证失败: {e}"));
+                            self.status = "滚动验证失败".into();
+                            self.error = Some(e);
+                        }
+                    }
                 }
                 Msg::DbProgress(text) => {
                     self.db_progress = text;
@@ -888,10 +947,16 @@ impl App {
             (2, NavIcon::Data, "数据管理", date_badge),
             (3, NavIcon::Library, "策略库", Some(STRATEGIES.len().to_string())),
             (4, NavIcon::History, "运行记录", hist_badge),
-            (5, NavIcon::Settings, "设置", None),
+            (
+                5,
+                NavIcon::Forecast,
+                "滚动验证",
+                self.wf.as_ref().map(|o| format!("v{}", o.version)),
+            ),
             (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
             (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
             (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
+            (9, NavIcon::Settings, "设置", None),
         ];
         for (idx, icon, name, badge) in nav {
             if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
@@ -931,10 +996,22 @@ impl App {
                 "运行记录",
                 format!("{} 条实验记录 · 本次会话", self.history.len()),
             ),
-            5 => ("设置", "外观、数据目录与命令行参数".to_string()),
+            5 => (
+                "滚动验证",
+                match self.wf.as_ref() {
+                    Some(o) => format!(
+                        "账本 v{} · 样本外 {} ~ {} · 每折用当时已知信息选参数，再用未见过的后续行情验证",
+                        o.version,
+                        o.ledger.summary.oos_start.clone().unwrap_or_else(|| "-".into()),
+                        o.ledger.summary.oos_end.clone().unwrap_or_else(|| "-".into())
+                    ),
+                    None => "预测 → 验证 → 改进：滚动样本外验证".to_string(),
+                },
+            ),
             6 => ("同花顺连接", self.ths.topbar_summary()),
             7 => ("问财选股", self.wq.topbar_summary()),
-            _ => ("实时行情", self.rt.topbar_summary()),
+            8 => ("实时行情", self.rt.topbar_summary()),
+            _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 46.0),
@@ -958,6 +1035,11 @@ impl App {
                         4 => {
                             if primary_button_sized(ui, "＋新建回测", !self.busy, 104.0, 30.0) {
                                 self.tab = 0;
+                            }
+                        }
+                        5 => {
+                            if primary_button_sized(ui, "检查新数据", !self.busy, 104.0, 30.0) {
+                                self.start_wf();
                             }
                         }
                         6 => {
@@ -1561,6 +1643,10 @@ impl eframe::App for App {
                                     ui.add_space(8.0);
                                 }
                             }
+                            if self.tab == 5 && self.wf.is_none() && !self.wf_auto_checked && !self.busy {
+                                self.wf_auto_checked = true;
+                                self.start_wf();
+                            }
                             let rt_signals = if self.tab == 8 {
                                 self.rt_signals()
                             } else {
@@ -1572,10 +1658,11 @@ impl eframe::App for App {
                                 2 => self.data_view(ui),
                                 3 => self.library_view(ui),
                                 4 => self.history_view(ui),
-                                5 => self.settings_view(ui),
+                                5 => self.wf_view(ui),
                                 6 => self.ths.ui(ui),
                                 7 => self.wq.ui(ui),
-                                _ => self.rt.ui(ui, &rt_signals),
+                                8 => self.rt.ui(ui, &rt_signals),
+                                _ => self.settings_view(ui),
                             }
                         });
                     });
@@ -1684,7 +1771,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(8);
+            tab = args[i + 1].parse().unwrap_or(0).min(9);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
