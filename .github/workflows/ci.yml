@@ -22,6 +22,19 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Ensure DuckDB native lib
+        shell: pwsh
+        run: |
+          # cargo 缓存偶尔只恢复了 libduckdb-sys 的元数据而缺少 duckdb.lib，导致链接 LNK1181；
+          # 检测到缺失时只清理该包，让构建脚本重新下载/落盘原生库。
+          $lib = Get-ChildItem target/release/build/libduckdb-sys/*/out/duckdb.lib -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $lib) {
+            Write-Host "duckdb.lib missing in cargo cache; rebuilding libduckdb-sys"
+            cargo clean --release -p libduckdb-sys
+          } else {
+            Write-Host "duckdb.lib present: $($lib.FullName)"
+          }
+
       - name: Build (release)
         run: cargo build --release --workspace
 
