@@ -141,7 +141,28 @@ src/token.rs      boa_engine 执行 hexin-v.js 生成 token
 src/client.rs     robot 首屏 + landing 翻页 + token 刷新重试
 src/settings.rs   .cache/settings.json 的 wencai 段读写与脱敏
 src/store.rs      DuckDB 快照/选股池存储
-src/vendor/       hexin-v.js、hexin-v.bundle.js（上游原样）、prelude.js（DOM 垫片）
+src/vendor/       hexin-v.js（上游原样裁剪）、prelude.js（DOM 垫片）；hexin-v.bundle.js 仅本地参考不入库
 tests/data/       解析用固定响应样例
 UPSTREAM.json     上游仓库/commit/文件 sha256/接口记录
 ```
+
+## 桌面端接入（qdesk · 问财选股 tab 7）
+
+- 页签 7「问财选股」：输入问句（默认「沪深300成分股 最新价 涨跌幅 成交额」）→ 查询并落库 → 展示表格
+  （最多 12 列 / 80 行）与代码列表；「查询」按钮 / `--tab 7` 自动运行（`--screenshot` 会等查询结束再出图）。
+- 选股池卡片：把最近一次查询保存为命名池（空名取问句前 24 字）；列表可「重查」（按保存的问句再查一次）、
+  「删除」。池的代码来自快照里规范化的 `codes`（如 `600519.SH` / `000001.SZ`）。
+- 设置卡片：粘贴浏览器 Cookie → 保存到 `.cache/settings.json` 的 `wencai` 段（界面只显示脱敏值）。
+- 回测工作台 / 选股扫描的「问财池」下拉：选中某个池后，派发任务时把 `pool_codes` 带上；
+  引擎侧 `run_with_universe` / `StrategyKind::select_in` 只在池内选股（池内不套用板块 / 成交额 / 上市天数 / ST 过滤），
+  `qengine::universe_ids` 负责把 `600519` / `600519.SH` 等代码映射到行情库的 `symbol_id`（匹配不到则任务报错提示）。
+
+## 上游同步
+
+- `UPSTREAM.json` 记录上游仓库、commit、各文件 sha256 与两个接口的形态；`scripts/upstream_sync_wencai.py`
+  查询最新 commit 与文件指纹，`.github/workflows/upstream-sync-wencai.yml` 每周一自动跑并开 PR。
+- 若 `wencai.py` 或 `hexin-v.js` 指纹变化（PR 里标 ⚠）：先本机用 Node 按「接口实测」一节的脚本重算 token、
+  用 curl 实测 robot / landing 两个接口，再按需更新 `client.rs` / `parse.rs`；
+  `hexin-v.js` 需重新按 `var TOKEN_SERVER_TIME` 裁剪并替换 `src/vendor/hexin-v.js`（`UPSTREAM.json` 的
+  `local_additions` 记着裁剪点）。
+- `hexin-v.bundle.js`（约 5 MB 的完整 webpack 产物）只在本地对照用，已列入 `.gitignore`，不进仓库。

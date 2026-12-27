@@ -1156,9 +1156,9 @@ impl App {
                         .selected_text(if !self.bt.pool.is_empty() {
                             format!("问财池：{}", self.bt.pool)
                         } else if self.bt.board_all {
-                            "全部 A 股（含创业/科创/北交）"
+                            "全部 A 股（含创业/科创/北交）".to_string()
                         } else {
-                            "仅主板（沪深，剔除 ST）"
+                            "仅主板（沪深，剔除 ST）".to_string()
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.bt.board_all, false, "仅主板（沪深，剔除 ST）");
@@ -1312,9 +1312,9 @@ impl App {
                         .selected_text(if !self.sc.pool.is_empty() {
                             format!("问财池：{}", self.sc.pool)
                         } else if self.sc.board_all {
-                            "全部 A 股（剔除 ST）"
+                            "全部 A 股（剔除 ST）".to_string()
                         } else {
-                            "仅主板（沪深，剔除 ST）"
+                            "仅主板（沪深，剔除 ST）".to_string()
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.sc.board_all, false, "仅主板（沪深，剔除 ST）");

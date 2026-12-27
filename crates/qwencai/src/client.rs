@@ -10,7 +10,6 @@
 //!   `https://www.iwencai.com<footer url>`（POST 表单会得到 `-305 comp_id参数异常`）。
 //! - token 缺失/失效：HTTP 403 `<h1>Nginx forbidden.</h1>` → 刷新 token 重试一次。
 
-use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
