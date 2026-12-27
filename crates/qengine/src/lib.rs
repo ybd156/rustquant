@@ -2,6 +2,7 @@
 
 pub mod backtest;
 pub mod market;
+mod snapshot;
 pub mod strategy;
 pub mod walkforward;
 

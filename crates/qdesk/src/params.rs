@@ -8,6 +8,7 @@ use std::time::Instant;
 use eframe::egui;
 use qcore::{format_date, parse_date, Date, FeeConfig, Metrics, Side};
 use qdata::Store;
+use qdata::db::{DbStatus, ShardInfo};
 use qengine::{run, BacktestConfig, BoardFilter, MarketData, SelectParams, StrategyKind};
 use qengine::walkforward::{
     advance, ledger_changed, ledger_dir_for, load_latest_ledger, save_new_version,
@@ -31,7 +32,8 @@ pub struct BtParams {
     pub rebalance: usize,
     pub start: String,
     pub end: String,
-    pub cash: f64,
+    /// 初始资金（元），自由文本输入，由 `parse_cash` 校验为正数。
+    pub cash_text: String,
     /// 佣金，万分之几（3.0 = 万三）
     pub commission_wan: f64,
     /// 单笔最低佣金（元）
@@ -54,7 +56,7 @@ impl BtParams {
             rebalance: 10,
             start: "2021-01-01".into(),
             end: end.to_string(),
-            cash: 1_000_000.0,
+            cash_text: "1000000".into(),
             commission_wan: 3.0,
             commission_min: 5.0,
             stamp_qian: 0.5,
@@ -167,11 +169,44 @@ pub struct DataInfo {
     pub logs: Vec<(u8, String)>,
 }
 
+/// 解析用户输入的初始资金（单位：元），接受任意正数（如 5000、123456.78）。
+pub fn parse_cash(text: &str) -> Result<f64, String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '，' | '_' | ' ' | '¥' | '￥'))
+        .collect();
+    if cleaned.is_empty() {
+        return Err("初始资金不能为空（单位：元）".into());
+    }
+    let v: f64 = cleaned
+        .parse()
+        .map_err(|_| format!("初始资金格式不正确（单位：元，应为正数）：{}", text.trim()))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("初始资金必须大于 0（单位：元）：{}", text.trim()));
+    }
+    Ok(v)
+}
+
+/// 桌面端数据库缓存区块的状态快照。
+pub struct DbOutcome {
+    pub db_path: std::path::PathBuf,
+    pub exists: bool,
+    pub core: Option<DbStatus>,
+    pub all: Option<DbStatus>,
+    pub shards: Vec<ShardInfo>,
+    pub message: String,
+    pub elapsed_secs: f64,
+}
+
 pub enum Job {
     Bt(BtParams),
     Screen(ScreenParams),
     Info,
     WalkForward,
+    DbRefresh,
+    DbSync { all: bool },
+    DbAutoCore,
 }
 
 pub enum Msg {
@@ -179,6 +214,8 @@ pub enum Msg {
     Screen(Result<ScreenOutcome, String>),
     Info(DataInfo),
     WalkForward(Result<WfOutcome, String>),
+    DbProgress(String),
+    Db(Result<DbOutcome, String>),
 }
 
 /// 滚动验证（预测 → 验证 → 改进）结果：账本 + 本次推进日志。
@@ -208,6 +245,9 @@ pub fn spawn_worker(root: String, ctx: egui::Context) -> (Sender<Job>, Receiver<
                 Job::Screen(p) => Msg::Screen(do_screen(&store, &mut cache, &p)),
                 Job::Info => Msg::Info(build_info(&store, &root)),
                 Job::WalkForward => Msg::WalkForward(do_walkforward(&store, &mut cache, &root)),
+                Job::DbRefresh => Msg::Db(do_db_refresh(&store)),
+                Job::DbSync { all } => Msg::Db(do_db_sync(&store, all, &msg_tx, &ctx)),
+                Job::DbAutoCore => Msg::Db(do_db_auto_core(&store, &msg_tx, &ctx)),
             };
             if msg_tx.send(msg).is_err() {
                 break;
@@ -218,6 +258,136 @@ pub fn spawn_worker(root: String, ctx: egui::Context) -> (Sender<Job>, Receiver<
     (job_tx, msg_rx)
 }
 
+fn db_refresh_state(
+    db: &qdata::db::Db,
+    store: &Store,
+    with_all: bool,
+) -> Result<(DbStatus, Option<DbStatus>, Vec<ShardInfo>), String> {
+    let core = db
+        .status_datasets(store, qdata::db::CORE_DATASETS)
+        .map_err(|e| format!("读取核心数据集状态失败: {e:#}"))?;
+    let all = if with_all {
+        Some(
+            db.status(store)
+                .map_err(|e| format!("读取全部数据集状态失败: {e:#}"))?,
+        )
+    } else {
+        None
+    };
+    let shards = db
+        .shard_list()
+        .map_err(|e| format!("读取分片清单失败: {e:#}"))?;
+    Ok((core, all, shards))
+}
+
+fn do_db_refresh(store: &Store) -> Result<DbOutcome, String> {
+    let t0 = Instant::now();
+    let path = qdata::db::default_db_path();
+    if !qdata::db::exists(&path) {
+        return Ok(DbOutcome {
+            db_path: path,
+            exists: false,
+            core: None,
+            all: None,
+            shards: Vec::new(),
+            message: "分片库尚未建立".into(),
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+        });
+    }
+    let db = qdata::db::Db::open_readonly(&path)
+        .map_err(|e| format!("只读打开分片库失败: {e:#}"))?;
+    let (core, all, shards) = db_refresh_state(&db, store, true)?;
+    Ok(DbOutcome {
+        db_path: path,
+        exists: true,
+        core: Some(core),
+        all,
+        shards,
+        message: "状态已刷新".into(),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+fn do_db_sync(
+    store: &Store,
+    all: bool,
+    msg_tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> Result<DbOutcome, String> {
+    let t0 = Instant::now();
+    let path = qdata::db::default_db_path();
+    let db = qdata::db::Db::open(&path).map_err(|e| format!("打开分片库失败: {e:#}"))?;
+    let label = if all { "同步全部数据" } else { "同步核心数据" };
+    let rep = if all {
+        db.sync(store, |p| {
+            let _ = msg_tx.send(Msg::DbProgress(format!("{label}: {p}")));
+            ctx.request_repaint();
+        })
+    } else {
+        db.sync_datasets(store, qdata::db::CORE_DATASETS, |p| {
+            let _ = msg_tx.send(Msg::DbProgress(format!("{label}: {p}")));
+            ctx.request_repaint();
+        })
+    }
+    .map_err(|e| format!("{label}失败: {e:#}"))?;
+    let (core, all_status, shards) = db_refresh_state(&db, store, true)?;
+    Ok(DbOutcome {
+        db_path: path,
+        exists: true,
+        core: Some(core),
+        all: all_status,
+        shards,
+        message: format!(
+            "{label}完成：重建 {} 个分片（{} 个源文件变更），用时 {:.1}s",
+            rep.shards_rebuilt,
+            rep.changed_files,
+            rep.elapsed_ms as f64 / 1000.0
+        ),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+fn do_db_auto_core(
+    store: &Store,
+    _msg_tx: &Sender<Msg>,
+    _ctx: &egui::Context,
+) -> Result<DbOutcome, String> {
+    let t0 = Instant::now();
+    let path = qdata::db::default_db_path();
+    if !qdata::db::exists(&path) {
+        return Ok(DbOutcome {
+            db_path: path,
+            exists: false,
+            core: None,
+            all: None,
+            shards: Vec::new(),
+            message: "分片库尚未建立，可点击「同步核心数据」或在回测/选股载入时自动建库".into(),
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+        });
+    }
+    // 启动时只做只读检查，不抢写锁（避免与并行回测/CLI 进程争用数据库）
+    let ro = qdata::db::Db::open_readonly(&path)
+        .map_err(|e| format!("只读打开分片库失败: {e:#}"))?;
+    let (core, all, shards) = db_refresh_state(&ro, store, false)?;
+    let message = if core.synced {
+        "核心数据集已是最新".to_string()
+    } else {
+        format!(
+            "核心数据集有 {} 个源文件变更，将在回测/选股载入时或点击「同步核心数据」时更新",
+            core.changed_files
+        )
+    };
+    Ok(DbOutcome {
+        db_path: path,
+        exists: true,
+        core: Some(core),
+        all,
+        shards,
+        message,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
 fn ensure_data(
     store: &Store,
     cache: &mut Cache,
@@ -225,28 +395,36 @@ fn ensure_data(
     end: Date,
     index_codes: &[String],
     db_only: bool,
-) -> Result<(Arc<MarketData>, bool, f64), String> {
+) -> Result<(Arc<MarketData>, bool, f64, String), String> {
     if let Some((cs, ce, md)) = cache.as_ref() {
         if load_start >= *cs
             && end <= *ce
             && index_codes.iter().all(|c| md.index.contains_key(c))
         {
-            return Ok((md.clone(), true, 0.0));
+            return Ok((md.clone(), true, 0.0, "内存缓存".to_string()));
         }
     }
     let t0 = Instant::now();
-    let md = if db_only {
-        // 滚动验证等引擎任务：只从 DuckDB 库载入，不回落慢速 Parquet 直读
-        MarketData::load_from_db_only(store, load_start, end, index_codes)
-            .map_err(|e| format!("从 DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?
+    let (md, secs, source) = if db_only {
+        // 滚动验证等引擎任务：只从快照 / DuckDB 库载入，不回落慢速 Parquet 直读
+        let md = MarketData::load_snapshot_or_db(store, load_start, end, index_codes)
+            .map_err(|e| format!("从快照/DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?;
+        let secs = t0.elapsed().as_secs_f64();
+        (md, secs, "快照/DuckDB 库（不回退 Parquet）".to_string())
     } else {
-        MarketData::load(store, load_start, end, index_codes)
-            .map_err(|e| format!("载入行情失败: {e:#}"))?
+        let (md, info) = MarketData::load_with_info(store, load_start, end, index_codes)
+            .map_err(|e| format!("载入行情失败: {e:#}"))?;
+        let secs = info.secs;
+        let source = if info.source == "Parquet 直读" {
+            format!("Parquet 直读（{}）", info.detail)
+        } else {
+            info.source.to_string()
+        };
+        (md, secs, source)
     };
-    let secs = t0.elapsed().as_secs_f64();
     let arc = Arc::new(md);
     *cache = Some((load_start, end, arc.clone()));
-    Ok((arc, false, secs))
+    Ok((arc, false, secs, source))
 }
 
 fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutcome, String> {
@@ -264,6 +442,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
     if p.top == 0 {
         return Err("持仓数至少为 1".into());
     }
+    let cash = parse_cash(&p.cash_text)?;
     let (name, disp) = STRATEGIES[p.strategy];
     let strategy =
         StrategyKind::parse(name, p.lookback).ok_or_else(|| format!("未知策略 {name}"))?;
@@ -282,25 +461,26 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
     logs.push((
         0,
         format!(
-            "回测初始化：策略 {} · 区间 {} ~ {} · 初始资金 {:.0}",
+            "回测初始化：策略 {} · 区间 {} ~ {} · 初始资金 {} 元",
             disp,
             format_date(start),
             format_date(end),
-            p.cash
+            p.cash_text.trim()
         ),
     ));
     logs.push((0, format!("载入行情数据（含 400 个自然日预热）…")));
-    let (md, cached, load_secs) = ensure_data(store, cache, start - 400, end, &index_codes, false)?;
+    let (md, cached, load_secs, load_source) =
+        ensure_data(store, cache, start - 400, end, &index_codes, false)?;
     logs.push((
         0,
         format!(
-            "行情载入完成：{} 只标的，{} 个交易日，{}，用时 {:.2}s",
+            "行情载入完成：{} 只标的，{} 个交易日，来源：{}，用时 {:.2}s",
             md.symbols.len(),
             md.day_symbols
                 .keys()
                 .filter(|d| **d >= start && **d <= end)
                 .count(),
-            if cached { "命中内存缓存" } else { "首次载入" },
+            load_source,
             load_secs
         ),
     ));
@@ -318,7 +498,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
     let cfg = BacktestConfig {
         start,
         end,
-        initial_cash: p.cash.max(1000.0),
+        initial_cash: cash,
         rebalance_days: p.rebalance.max(1),
         select: SelectParams {
             top_k: p.top,
@@ -408,7 +588,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         strategy_disp: disp.to_string(),
         start,
         end,
-        initial_cash: p.cash.max(1000.0),
+        initial_cash: cash,
         commission_rate: fee.commission_rate,
         stamp_duty_rate: fee.stamp_duty_rate,
         slippage_bps: fee.slippage_bps,
@@ -432,14 +612,15 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
     let strategy =
         StrategyKind::parse(name, p.lookback).ok_or_else(|| format!("未知策略 {name}"))?;
     logs.push((0, format!("选股扫描：{} · 选股日 {} · Top{}", disp, format_date(date), p.top)));
-    let (md, cached, load_secs) = ensure_data(store, cache, date - 500, date, &[], false)?;
+    let (md, cached, load_secs, load_source) =
+        ensure_data(store, cache, date - 500, date, &[], false)?;
     logs.push((
         0,
         format!(
-            "行情载入完成：{} 只标的，用时 {:.2}s（{}）",
+            "行情载入完成：{} 只标的，来源：{}，用时 {:.2}s",
             md.symbols.len(),
-            load_secs,
-            if cached { "缓存" } else { "首次载入" }
+            load_source,
+            load_secs
         ),
     ));
     let sp = SelectParams {
@@ -601,7 +782,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
             cfg.start_year
         ),
     ));
-    let (md, cached, load_secs) =
+    let (md, cached, load_secs, load_source) =
         ensure_data(store, cache, load_start, end, &[BENCH_CODE.to_string()], true)?;
     logs.push((
         0,
@@ -609,7 +790,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
             "行情载入：{} 只标的 · {} 个交易日 · {} · {:.2}s",
             md.symbols.len(),
             md.day_symbols.len(),
-            if cached { "命中内存缓存" } else { "DuckDB 库载入（不回退 Parquet）" },
+            if cached { "命中内存缓存" } else { load_source.as_str() },
             load_secs
         ),
     ));
