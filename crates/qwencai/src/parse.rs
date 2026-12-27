@@ -466,8 +466,9 @@ mod tests {
         assert!(u.contains("page=3"), "{u}");
         assert!(u.contains("perpage=100"), "{u}");
         assert!(!u.contains("page=1&"), "{u}");
-        // page 只出现一次
-        assert_eq!(u.matches("page=").count(), 1, "{u}");
+        // page 只出现一次（"perpage=" 里也含 "page="，先剔除再数）
+        let page_tokens = u.matches("page=").count() - u.matches("perpage=").count();
+        assert_eq!(page_tokens, 1, "{u}");
         assert_eq!(u.matches("perpage=").count(), 1, "{u}");
     }
 
