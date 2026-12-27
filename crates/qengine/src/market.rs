@@ -209,26 +209,29 @@ impl MarketData {
             .unwrap_or_else(|_| "unknown".to_string());
         // 分片库每次同步会写 `sync_state`（raw_version|core_sig|synced_at）：
         // 把它并入快照 key，数据更新后旧快照自动失效；读取小文件即可，不打开 DuckDB、不碰锁。
-        let meta_fp = std::fs::read_to_string(db_path.join("sync_state"))
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::fs::metadata(db_path.join("meta.duckdb"))
-                    .ok()
-                    .and_then(|m| {
-                        m.modified().ok().map(|t| {
-                            let ns = t
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_nanos())
-                                .unwrap_or(0);
-                            format!("mtime:{ns}:{}", m.len())
+        let make_key = |db_path: &std::path::Path, version: &str| -> String {
+            let meta_fp = std::fs::read_to_string(db_path.join("sync_state"))
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::fs::metadata(db_path.join("meta.duckdb"))
+                        .ok()
+                        .and_then(|m| {
+                            m.modified().ok().map(|t| {
+                                let ns = t
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                format!("mtime:{ns}:{}", m.len())
+                            })
                         })
-                    })
-            })
-            .unwrap_or_else(|| "none".to_string());
-        let ver_key = format!("{version}|meta={meta_fp}");
-        let key = crate::snapshot::snapshot_key(&db_path, &ver_key, start, end, index_codes);
+                })
+                .unwrap_or_else(|| "none".to_string());
+            let ver_key = format!("{version}|meta={meta_fp}");
+            crate::snapshot::snapshot_key(db_path, &ver_key, start, end, index_codes)
+        };
+        let key = make_key(&db_path, &version);
         let snap_path = crate::snapshot::snapshot_path(&db_path, &key);
 
         // 1) 快照优先
@@ -258,12 +261,16 @@ impl MarketData {
                 let load_secs = t0.elapsed().as_secs_f64();
                 let detail = db_path.display().to_string();
                 let ts = Instant::now();
-                if let Err(e) = crate::snapshot::save(&snap_path, &key, &md) {
+                // 本次载入可能刚完成一次同步并更新了 `sync_state`：用最新状态重算 key，
+                // 否则会把快照写在旧 key 下，下次启动仍会 miss 并重复载入 DuckDB。
+                let save_key = make_key(&db_path, &version);
+                let save_path = crate::snapshot::snapshot_path(&db_path, &save_key);
+                if let Err(e) = crate::snapshot::save(&save_path, &save_key, &md) {
                     eprintln!("[qdata] 写入快照失败（不影响本次载入）: {e:#}");
                 } else {
                     eprintln!(
                         "[qdata] 已写入二进制快照 {}（{:.2}s）",
-                        snap_path.display(),
+                        save_path.display(),
                         ts.elapsed().as_secs_f64()
                     );
                 }
