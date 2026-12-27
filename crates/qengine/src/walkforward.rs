@@ -715,10 +715,6 @@ fn eval_window(
     Some((fin(r.1), fin(r.2)))
 }
 
-fn date_to_days(d: Date) -> i32 {
-    qcore::days_from_civil(d / 10000, ((d / 100) % 100) as u32, (d % 100) as u32)
-}
-
 /// 账本净值曲线的年化指标（按自然日年化）。
 ///
 /// 账本曲线每个点是一次预测的持有期终点（约 5~10 个交易日一个点），不是逐日权益曲线，
@@ -748,7 +744,8 @@ fn period_metrics(dates: &[Date], vals: &[f64]) -> Metrics {
         }
     }
     let n = rets.len();
-    let years = ((date_to_days(m.end) - date_to_days(m.start)) as f64 / 365.25).max(1.0 / 365.25);
+    // qcore::Date 本身就是「自 1970-01-01 起的天数」，直接相减即自然日跨度
+    let years = (((m.end - m.start) as f64) / 365.25).max(1.0 / 365.25);
     if n > 0 {
         let mean = rets.iter().sum::<f64>() / n as f64;
         let var = if n > 1 {
