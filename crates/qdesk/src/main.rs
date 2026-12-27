@@ -16,6 +16,7 @@ mod pages;
 mod params;
 mod ths;
 mod wq;
+mod rt;
 mod theme;
 
 use std::fs;
@@ -91,6 +92,8 @@ pub struct App {
     pub ths: crate::ths::ThsState,
     /// 问财选股页状态（tab = 7）。
     pub wq: crate::wq::WqState,
+    /// 实时行情与资讯页状态（tab = 8）。
+    pub rt: crate::rt::RtState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -191,6 +194,7 @@ impl App {
             shot_report_tab: report_tab,
             ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
             wq: crate::wq::WqState::new(cc.egui_ctx.clone()),
+            rt: crate::rt::RtState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -203,6 +207,10 @@ impl App {
             );
         }
         app.start_info();
+        // 实时采集：默认按设置自动启动（可在实时页/设置里关闭）；截屏模式访问实时页时也自动启动。
+        if app.rt.auto_start || (app.shot.is_some() && tab == 8) {
+            app.rt.start();
+        }
         if root_found {
             // 启动时后台只读检查分片数据库缓存状态（不抢写锁，不影响并行回测）；同步可在数据页一键触发。
             app.start_db_auto_core();
@@ -219,6 +227,7 @@ impl App {
                     app.wq.auto_query = true;
                     app.wq.start_query();
                 }
+                8 => {}
                 2..=5 => {}
                 _ => app.start_bt(),
             }
@@ -244,6 +253,7 @@ impl App {
             4 => self.out.is_some(),
             6 => self.ths.ready_for_shot(),
             7 => self.wq.ready_for_shot(),
+            8 => self.rt.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -601,6 +611,55 @@ impl App {
         }
         self.ths.poll();
         self.wq.poll();
+        self.rt.poll();
+    }
+
+    /// 实时页「策略信号」：最近一次回测的净持仓 + 最近一次选股的候选行。
+    fn rt_signals(&self) -> Vec<crate::rt::SignalRow> {
+        let mut rows = Vec::new();
+        if let Some(o) = &self.out {
+            let mut pos: std::collections::BTreeMap<String, (i64, f64, qcore::Date)> =
+                std::collections::BTreeMap::new();
+            for t in &o.trades {
+                let e = pos
+                    .entry(t.symbol.clone())
+                    .or_insert((0, t.price, t.date));
+                if t.buy {
+                    e.0 += t.qty;
+                } else {
+                    e.0 -= t.qty;
+                }
+                e.1 = t.price;
+                e.2 = t.date;
+            }
+            for (sym, (qty, price, date)) in pos.into_iter().filter(|(_, (q, _, _))| *q > 0) {
+                rows.push(crate::rt::SignalRow {
+                    code: sym,
+                    label: format!("持仓 · {}", o.label),
+                    detail: format!(
+                        "{} 股 · 最近成交价 {:.2} · 截至 {}",
+                        qty,
+                        price,
+                        format_date(date)
+                    ),
+                });
+            }
+        }
+        if let Some(s) = &self.scr {
+            for r in s.rows.iter().take(10) {
+                rows.push(crate::rt::SignalRow {
+                    code: r.symbol.clone(),
+                    label: format!("选股 #{}", r.rank),
+                    detail: format!(
+                        "收盘 {:.2} · 权重 {:.1}% · 20日涨跌 {:+.2}%",
+                        r.close,
+                        r.weight * 100.0,
+                        r.ret * 100.0
+                    ),
+                });
+            }
+        }
+        rows
     }
 
     // ==================== 导出 ====================
@@ -832,6 +891,7 @@ impl App {
             (5, NavIcon::Settings, "设置", None),
             (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
             (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
+            (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
         ];
         for (idx, icon, name, badge) in nav {
             if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
@@ -873,7 +933,8 @@ impl App {
             ),
             5 => ("设置", "外观、数据目录与命令行参数".to_string()),
             6 => ("同花顺连接", self.ths.topbar_summary()),
-            _ => ("问财选股", self.wq.topbar_summary()),
+            7 => ("问财选股", self.wq.topbar_summary()),
+            _ => ("实时行情", self.rt.topbar_summary()),
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 46.0),
@@ -909,6 +970,17 @@ impl App {
                             let busy = self.wq.is_busy();
                             if primary_button_sized(ui, "查询", !busy, 96.0, 30.0) {
                                 self.wq.start_query();
+                            }
+                        }
+                        8 => {
+                            let running = self.rt.running;
+                            let label = if running { "暂停采集" } else { "开始采集" };
+                            if primary_button_sized(ui, label, true, 96.0, 30.0) {
+                                if running {
+                                    self.rt.stop();
+                                } else {
+                                    self.rt.start();
+                                }
                             }
                         }
                         _ => {}
@@ -1489,6 +1561,11 @@ impl eframe::App for App {
                                     ui.add_space(8.0);
                                 }
                             }
+                            let rt_signals = if self.tab == 8 {
+                                self.rt_signals()
+                            } else {
+                                Vec::new()
+                            };
                             match self.tab {
                                 0 => self.workbench_view(ui),
                                 1 => self.screen_view(ui),
@@ -1497,7 +1574,8 @@ impl eframe::App for App {
                                 4 => self.history_view(ui),
                                 5 => self.settings_view(ui),
                                 6 => self.ths.ui(ui),
-                                _ => self.wq.ui(ui),
+                                7 => self.wq.ui(ui),
+                                _ => self.rt.ui(ui, &rt_signals),
                             }
                         });
                     });
@@ -1606,7 +1684,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(7);
+            tab = args[i + 1].parse().unwrap_or(0).min(8);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
