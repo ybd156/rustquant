@@ -52,6 +52,9 @@ pub struct Analytics {
     pub alpha: f64,
     pub beta: f64,
     pub excess: f64,
+    pub tracking_error: f64,
+    pub information_ratio: f64,
+    pub monthly_win_rate: f64,
     pub drawdown: Vec<f64>, // <= 0
     pub max_dd_idx: usize,
     pub daily_pnl: Vec<f64>,
@@ -172,6 +175,8 @@ pub fn build(
     // ---- Alpha / Beta ----
     let mut alpha = f64::NAN;
     let mut beta = f64::NAN;
+    let mut tracking_error = f64::NAN;
+    let mut information_ratio = f64::NAN;
     {
         let mut xs = Vec::new(); // 基准日收益
         let mut ys = Vec::new(); // 策略日收益
@@ -197,6 +202,66 @@ pub fn build(
                 beta = cov / var;
                 alpha = (my - beta * mx) * 252.0;
             }
+            let mut active = Vec::with_capacity(m);
+            let mut mean_a = 0.0;
+            for k in 0..m {
+                let a = ys[k] - xs[k];
+                active.push(a);
+                mean_a += a;
+            }
+            mean_a /= m as f64;
+            let var_a = active
+                .iter()
+                .map(|a| (a - mean_a).powi(2))
+                .sum::<f64>()
+                / (m - 1) as f64;
+            let sd_a = var_a.sqrt();
+            tracking_error = sd_a * 252f64.sqrt();
+            if sd_a > 1e-12 {
+                information_ratio = mean_a / sd_a * 252f64.sqrt();
+            }
+        }
+    }
+
+    // ---- 月度胜率（策略月收益 > 基准月收益的月份占比；跳过首个不完整月） ----
+    let mut monthly_win_rate = f64::NAN;
+    {
+        let mut months = 0usize;
+        let mut wins = 0usize;
+        let mut last_eq: Option<f64> = None;
+        let mut last_b: Option<f64> = None;
+        let mut i = 0usize;
+        while i < n {
+            let (y, m, _) = qcore::civil_from_days(dates[i]);
+            let mut j = i;
+            while j + 1 < n {
+                let (y2, m2, _) = qcore::civil_from_days(dates[j + 1]);
+                if y2 == y && m2 == m {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let eq = equity[j];
+            let bn = bench_nav[j];
+            if let (Some(pe), Some(pb)) = (last_eq, last_b) {
+                if eq > 0.0 && pe > 0.0 && bn.is_finite() && pb > 0.0 {
+                    months += 1;
+                    if eq / pe - 1.0 > bn / pb - 1.0 {
+                        wins += 1;
+                    }
+                }
+            }
+            if eq > 0.0 {
+                last_eq = Some(eq);
+            }
+            if bn.is_finite() {
+                last_b = Some(bn);
+            }
+            i = j + 1;
+        }
+        if months > 0 {
+            monthly_win_rate = wins as f64 / months as f64;
         }
     }
 
@@ -414,6 +479,9 @@ pub fn build(
         alpha,
         beta,
         excess,
+        tracking_error,
+        information_ratio,
+        monthly_win_rate,
         drawdown,
         max_dd_idx,
         daily_pnl,

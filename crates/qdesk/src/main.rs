@@ -1006,12 +1006,14 @@ impl App {
                         .selected_text(match self.bt.filter {
                             1 => "沪深300 站上 20 日均线才持仓",
                             2 => "沪深300 站上 60 日均线才持仓",
+                            3 => "创业板指 站上 20 日均线才持仓",
                             _ => "不择时（始终满仓）",
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.bt.filter, 0, "不择时（始终满仓）");
                             ui.selectable_value(&mut self.bt.filter, 1, "沪深300 站上 20 日均线才持仓");
                             ui.selectable_value(&mut self.bt.filter, 2, "沪深300 站上 60 日均线才持仓");
+                            ui.selectable_value(&mut self.bt.filter, 3, "创业板指 站上 20 日均线才持仓");
                         });
                 });
             });
@@ -1309,10 +1311,10 @@ fn pfield(ui: &mut egui::Ui, label: &str, width: f32, add: impl FnOnce(&mut egui
 
 fn strategy_hint(i: usize) -> &'static str {
     match i {
-        0 => "动量：过去 N 日涨幅最大的股票（趋势跟随）",
-        1 => "反转：过去 N 日跌幅最大的股票（短期反转）",
-        2 => "低波动：过去 N 日波动率最低的股票（低风险溢价）",
-        _ => "微盘：总市值最小的股票（小市值因子）",
+        0 => "动量：过去 N 日涨幅最大（A 股长期负期望，研究不推荐）",
+        1 => "反转：过去 N 日跌幅最大（2017 年后失效，研究不推荐）",
+        2 => "低波动：过去 N 日波动率最低（已验证核心策略，推荐回看 250 / Top10 / 10日调仓）",
+        _ => "微盘：总市值最小（卫星策略，回撤大；建议 Top10 / 10日调仓 + 创业板指20日择时，小仓位）",
     }
 }
 

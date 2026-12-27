@@ -45,9 +45,9 @@ impl BtParams {
     pub fn default_with_end(end: &str) -> Self {
         Self {
             strategy: 2, // lowvol
-            lookback: 60,
+            lookback: 250,
             top: 10,
-            rebalance: 5,
+            rebalance: 10,
             start: "2021-01-01".into(),
             end: end.to_string(),
             cash: 1_000_000.0,
@@ -86,8 +86,8 @@ impl ScreenParams {
     pub fn default_with_date(date: &str) -> Self {
         Self {
             strategy: 2,
-            lookback: 60,
-            top: 20,
+            lookback: 250,
+            top: 10,
             date: date.to_string(),
             board_all: false,
             min_amount_wan: 5000.0,
@@ -203,20 +203,18 @@ fn ensure_data(
     cache: &mut Cache,
     load_start: Date,
     end: Date,
-    with_index: bool,
+    index_codes: &[String],
 ) -> Result<(Arc<MarketData>, bool, f64), String> {
     if let Some((cs, ce, md)) = cache.as_ref() {
-        if load_start >= *cs && end <= *ce && (!with_index || md.index.contains_key(BENCH_CODE)) {
+        if load_start >= *cs
+            && end <= *ce
+            && index_codes.iter().all(|c| md.index.contains_key(c))
+        {
             return Ok((md.clone(), true, 0.0));
         }
     }
     let t0 = Instant::now();
-    let idx: Vec<String> = if with_index {
-        vec![BENCH_CODE.to_string()]
-    } else {
-        Vec::new()
-    };
-    let md = MarketData::load(store, load_start, end, &idx)
+    let md = MarketData::load(store, load_start, end, index_codes)
         .map_err(|e| format!("载入行情失败: {e:#}"))?;
     let secs = t0.elapsed().as_secs_f64();
     let arc = Arc::new(md);
@@ -245,8 +243,15 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
     let filter = match p.filter {
         1 => Some((BENCH_CODE.to_string(), 20)),
         2 => Some((BENCH_CODE.to_string(), 60)),
+        3 => Some(("399006.SZ".to_string(), 20)),
         _ => None,
     };
+    let mut index_codes = vec![BENCH_CODE.to_string()];
+    if let Some((code, _)) = &filter {
+        if code.as_str() != BENCH_CODE {
+            index_codes.push(code.clone());
+        }
+    }
     logs.push((
         0,
         format!(
@@ -258,7 +263,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         ),
     ));
     logs.push((0, format!("载入行情数据（含 400 个自然日预热）…")));
-    let (md, cached, load_secs) = ensure_data(store, cache, start - 400, end, true)?;
+    let (md, cached, load_secs) = ensure_data(store, cache, start - 400, end, &index_codes)?;
     logs.push((
         0,
         format!(
@@ -272,7 +277,16 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
             load_secs
         ),
     ));
-    logs.push((0, format!("基准指数 {} 已载入（收益对比 + 择时过滤）", BENCH_CODE)));
+    logs.push((
+        0,
+        match &filter {
+            Some((code, win)) => format!(
+                "基准指数 {} 已载入（收益对比）；择时指数 {} · {} 日均线",
+                BENCH_CODE, code, win
+            ),
+            None => format!("基准指数 {} 已载入（收益对比）", BENCH_CODE),
+        },
+    ));
     let fee = p.fee();
     let cfg = BacktestConfig {
         start,
@@ -351,7 +365,19 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         n_symbols,
         n_days,
         cached,
-        label: format!("{} · 回看{}日 · Top{} · {}日调仓", disp, p.lookback, p.top, p.rebalance),
+        label: format!(
+            "{} · 回看{}日 · Top{} · {}日调仓{}",
+            disp,
+            p.lookback,
+            p.top,
+            p.rebalance,
+            match p.filter {
+                1 => " · 沪深300:20",
+                2 => " · 沪深300:60",
+                3 => " · 创业板指:20",
+                _ => "",
+            }
+        ),
         strategy_disp: disp.to_string(),
         start,
         end,
@@ -379,7 +405,7 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
     let strategy =
         StrategyKind::parse(name, p.lookback).ok_or_else(|| format!("未知策略 {name}"))?;
     logs.push((0, format!("选股扫描：{} · 选股日 {} · Top{}", disp, format_date(date), p.top)));
-    let (md, cached, load_secs) = ensure_data(store, cache, date - 500, date, false)?;
+    let (md, cached, load_secs) = ensure_data(store, cache, date - 500, date, &[])?;
     logs.push((
         0,
         format!(

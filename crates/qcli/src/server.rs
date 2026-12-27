@@ -10,7 +10,7 @@ use qcore::{format_date, parse_date, Date, FeeConfig};
 use qdata::Store;
 use qengine::{run, BacktestConfig, BoardFilter, MarketData, SelectParams, StrategyKind};
 
-use crate::{json_escape, num, result_json};
+use crate::{analyze_benchmark, json_escape, num, result_json};
 
 pub fn serve(root: String, port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -174,12 +174,12 @@ fn api_status(root: &str) -> Result<String> {
 }
 
 fn api_backtest(root: &str, q: &HashMap<String, String>) -> Result<String> {
-    let strategy_name = qs(q, "strategy", "momentum");
-    let lookback = qu(q, "lookback", 60);
+    let strategy_name = qs(q, "strategy", "lowvol");
+    let lookback = qu(q, "lookback", 250);
     let strategy = StrategyKind::parse(&strategy_name, lookback)
         .ok_or_else(|| anyhow!("未知策略: {strategy_name}"))?;
     let top_k = qu(q, "top", 10).max(1);
-    let rebalance_days = qu(q, "rebalance", 5).max(1);
+    let rebalance_days = qu(q, "rebalance", 10).max(1);
     let start = parse_date(&qs(q, "start", "2021-01-01"))
         .ok_or_else(|| anyhow!("start 日期格式应为 YYYY-MM-DD"))?;
     let end_default = latest_date(root).unwrap_or_else(|| parse_date("2026-12-24").unwrap());
@@ -227,15 +227,16 @@ fn api_backtest(root: &str, q: &HashMap<String, String>) -> Result<String> {
         market_filter: mf,
     };
     let res = run(&md, &strategy, &cfg);
-    Ok(result_json(&res, &cfg, &strategy_name, lookback))
+    let bench = analyze_benchmark(&md, &res);
+    Ok(result_json(&res, &cfg, &strategy_name, lookback, &bench))
 }
 
 fn api_screen(root: &str, q: &HashMap<String, String>) -> Result<String> {
-    let strategy_name = qs(q, "strategy", "momentum");
-    let lookback = qu(q, "lookback", 60);
+    let strategy_name = qs(q, "strategy", "lowvol");
+    let lookback = qu(q, "lookback", 250);
     let strategy = StrategyKind::parse(&strategy_name, lookback)
         .ok_or_else(|| anyhow!("未知策略: {strategy_name}"))?;
-    let top_k = qu(q, "top", 20).max(1);
+    let top_k = qu(q, "top", 10).max(1);
     let date = match parse_date(&qs(q, "date", "")) {
         Some(d) => d,
         None => latest_date(root).ok_or_else(|| anyhow!("无法确定最新交易日"))?,

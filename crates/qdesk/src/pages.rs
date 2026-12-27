@@ -1786,6 +1786,9 @@ fn metrics_grid(ui: &mut egui::Ui, out: &BtOutcome) {
     let right: Vec<(&str, String, Color32)> = vec![
         ("阿尔法", fmt_pct(an.alpha), sign_color(an.alpha)),
         ("贝塔", fmt_num(an.beta, 3), TEXT),
+        ("信息比率(IR)", fmt_num(an.information_ratio, 2), sign_color(an.information_ratio)),
+        ("跟踪误差", fmt_pct_plain(an.tracking_error), TEXT),
+        ("月度胜率", fmt_pct_plain(an.monthly_win_rate), TEXT),
         ("胜率", fmt_pct_plain(an.win_rate), TEXT),
         ("盈亏比", pf_txt, TEXT),
         ("往返交易笔数", format!("{}", an.n_round_trips), TEXT),

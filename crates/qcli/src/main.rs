@@ -4,12 +4,13 @@
 
 mod server;
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use qcore::{format_date, parse_date, Date, FeeConfig};
+use qcore::{civil_from_days, format_date, parse_date, Date, FeeConfig, Side, TradeRecord};
 use qdata::Store;
 use qengine::{
     run, BacktestConfig, BacktestResult, BoardFilter, MarketData, SelectParams, StrategyKind,
@@ -34,7 +35,7 @@ fn main() {
             Ok(())
         }
         other => Err(anyhow!(
-            "未知子命令: {other}（可用: data-check | data sync|status | backtest | screen | serve）"
+            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | serve）"
         )),
     };
     if let Err(e) = res {
@@ -49,18 +50,19 @@ fn usage() {
 
 用法:
   rustquant data-check [--data-root PATH]
-  rustquant data sync  [--data-root PATH] [--db PATH]   增量同步到本地 DuckDB 缓存库
-  rustquant data status[--data-root PATH] [--db PATH]   查看缓存库状态
-  rustquant backtest   [--data-root PATH] --strategy momentum|reversal|lowvol|microcap
-                       [--lookback 60] [--top 10] [--rebalance 5]
+  rustquant data sync  [--data-root PATH] [--db DIR]    增量同步到本地分片 DuckDB 库（单分片 ≤100MB）
+  rustquant data status[--data-root PATH] [--db DIR]    查看分片库状态
+  rustquant data shards[--data-root PATH] [--db DIR]    列出分片文件与大小
+  rustquant backtest   [--data-root PATH] --strategy lowvol|microcap|momentum|reversal
+                       [--lookback 250] [--top 10] [--rebalance 10]
                        [--start 2021-01-01] [--end 2026-12-24]
                        [--cash 1000000] [--min-amount 50000000]
                        [--board main|all] [--exclude-st true|false]
                        [--min-list-days 120]
                        [--commission 0.0003] [--stamp 0.0005] [--slippage-bps 5]
                        [--market-filter 000300.SH:20] [--out report.json]
-  rustquant screen     [--data-root PATH] [--strategy ...] [--lookback 60]
-                       [--top 20] [--date YYYY-MM-DD] [--board main|all]
+  rustquant screen     [--data-root PATH] [--strategy lowvol] [--lookback 250]
+                       [--top 10] [--date YYYY-MM-DD] [--board main|all]
                        [--min-amount 50000000]
   rustquant serve      [--data-root PATH] [--port 8787]
 
@@ -73,7 +75,14 @@ fn usage() {
 
 回测规则:
   收盘出信号 → 次日开盘成交；T+1；开盘涨停不买、跌停不卖、停牌不交易；
-  买入按 100 股整数倍；佣金万0.3(最低5元)、卖出印花税0.05%、过户费0.001%、单边滑点5bp。"#
+  买入按 100 股整数倍；佣金万0.3(最低5元)、卖出印花税0.05%、过户费0.001%、单边滑点5bp。
+
+研究推荐（docs/strategy-research.md，均扣费后）:
+  核心 lowvol:  --strategy lowvol --lookback 250 --top 10 --rebalance 10
+                可选增强: --min-amount 200000000
+  卫星 microcap: --strategy microcap --top 10 --rebalance 10 --market-filter 399006.SZ:20
+                高回撤、容量小，建议小仓位（≤20–30%）；不推荐 momentum / reversal。
+  backtest 输出基准(沪深300)对比、超额、IR、跟踪误差、月度/交易胜率与分年度收益。"#
     );
 }
 
@@ -101,11 +110,270 @@ pub fn num(x: f64) -> String {
     }
 }
 
+/// 基准（沪深300）对比与超额/风险调整指标。
+#[derive(Clone, Debug)]
+pub struct BenchStats {
+    pub code: String,
+    pub total: f64,
+    pub cagr: f64,
+    pub max_dd: f64,
+    pub sharpe: f64,
+    pub excess_total: f64,
+    pub excess_cagr: f64,
+    pub tracking_error: f64,
+    pub ir: f64,
+    pub monthly_win_rate: f64,
+    pub trade_win_rate: f64,
+    pub yearly: Vec<(i32, f64, f64)>,
+}
+
+impl Default for BenchStats {
+    fn default() -> Self {
+        let nan = f64::NAN;
+        Self {
+            code: DEFAULT_INDEX.to_string(),
+            total: nan,
+            cagr: nan,
+            max_dd: nan,
+            sharpe: nan,
+            excess_total: nan,
+            excess_cagr: nan,
+            tracking_error: nan,
+            ir: nan,
+            monthly_win_rate: nan,
+            trade_win_rate: nan,
+            yearly: Vec::new(),
+        }
+    }
+}
+
+/// FIFO 往返交易胜率（含双边费用），与桌面端口径一致。
+fn trade_win_rate(trades: &[TradeRecord]) -> f64 {
+    let mut lots: HashMap<&str, VecDeque<(i64, f64, f64)>> = HashMap::new();
+    let mut total = 0usize;
+    let mut wins = 0usize;
+    for t in trades {
+        let qty = t.qty.max(1);
+        match t.side {
+            Side::Buy => {
+                lots.entry(t.symbol.as_str())
+                    .or_default()
+                    .push_back((qty, t.price, t.fee / qty as f64));
+            }
+            Side::Sell => {
+                let sell_fee_ps = t.fee / qty as f64;
+                let mut remain = qty;
+                let q = lots.entry(t.symbol.as_str()).or_default();
+                while remain > 0 {
+                    let Some(lot) = q.front_mut() else { break };
+                    let take = remain.min(lot.0);
+                    let pnl = (t.price - lot.1) * take as f64
+                        - lot.2 * take as f64
+                        - sell_fee_ps * take as f64;
+                    total += 1;
+                    if pnl > 0.0 {
+                        wins += 1;
+                    }
+                    lot.0 -= take;
+                    remain -= take;
+                    if lot.0 <= 0 {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
+    }
+    if total > 0 {
+        wins as f64 / total as f64
+    } else {
+        f64::NAN
+    }
+}
+
+pub fn analyze_benchmark(md: &MarketData, res: &BacktestResult) -> BenchStats {
+    let mut b = BenchStats::default();
+    let n = res.dates.len();
+    if n == 0 {
+        return b;
+    }
+    let Some(series) = md.index.get(DEFAULT_INDEX) else {
+        return b;
+    };
+    let map: HashMap<Date, f64> = series.iter().copied().collect();
+    let mut nav = vec![f64::NAN; n];
+    let mut close = vec![f64::NAN; n];
+    let mut first: Option<f64> = None;
+    let mut prev: Option<f64> = None;
+    for (i, d) in res.dates.iter().enumerate() {
+        let c = map.get(d).copied().or(prev);
+        if let Some(c) = c {
+            prev = Some(c);
+            let f = *first.get_or_insert(c);
+            if f > 0.0 {
+                nav[i] = c / f;
+                close[i] = c;
+            }
+        }
+    }
+    let (Some(f), Some(last)) = (
+        close.iter().copied().find(|v| v.is_finite()),
+        close.iter().rev().copied().find(|v| v.is_finite()),
+    ) else {
+        return b;
+    };
+    if f > 0.0 {
+        b.total = last / f - 1.0;
+        if n > 0 {
+            b.cagr = (1.0 + b.total).powf(252.0 / n as f64) - 1.0;
+        }
+    }
+    // 基准日收益 / 波动 / 夏普 / 最大回撤
+    let mut brets = Vec::new();
+    for i in 1..n {
+        if nav[i - 1].is_finite() && nav[i].is_finite() && nav[i - 1] > 0.0 {
+            brets.push(nav[i] / nav[i - 1] - 1.0);
+        }
+    }
+    if brets.len() > 1 {
+        let m = brets.len() as f64;
+        let mean = brets.iter().sum::<f64>() / m;
+        let var = brets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (m - 1.0);
+        let sd = var.sqrt();
+        if sd > 1e-12 {
+            b.sharpe = mean / sd * 252f64.sqrt();
+        }
+    }
+    let mut peak = f64::MIN;
+    let mut mdd = 0.0;
+    for v in nav.iter().filter(|v| v.is_finite()) {
+        if *v > peak {
+            peak = *v;
+        }
+        if peak > 0.0 {
+            mdd = mdd.max(1.0 - *v / peak);
+        }
+    }
+    b.max_dd = mdd;
+
+    // 超额与信息比率
+    let sm = &res.metrics;
+    if b.total.is_finite() {
+        b.excess_total = sm.total_return - b.total;
+    }
+    if b.cagr.is_finite() {
+        b.excess_cagr = sm.cagr - b.cagr;
+    }
+    let mut active = Vec::new();
+    for i in 1..n {
+        if nav[i - 1].is_finite()
+            && nav[i].is_finite()
+            && nav[i - 1] > 0.0
+            && res.equity[i - 1] > 0.0
+        {
+            let sr = res.equity[i] / res.equity[i - 1] - 1.0;
+            let br = nav[i] / nav[i - 1] - 1.0;
+            active.push(sr - br);
+        }
+    }
+    if active.len() > 1 {
+        let m = active.len() as f64;
+        let mean = active.iter().sum::<f64>() / m;
+        let var = active.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (m - 1.0);
+        let sd = var.sqrt();
+        b.tracking_error = sd * 252f64.sqrt();
+        if sd > 1e-12 {
+            b.ir = mean / sd * 252f64.sqrt();
+        }
+    }
+
+    // 月度胜率（策略月收益 > 基准月收益的月份占比；跳过首个不完整月）
+    let mut last_eq: Option<f64> = None;
+    let mut last_b: Option<f64> = None;
+    let mut months = 0usize;
+    let mut wins = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let (y, m, _) = civil_from_days(res.dates[i]);
+        let mut j = i;
+        while j + 1 < n {
+            let (y2, m2, _) = civil_from_days(res.dates[j + 1]);
+            if y2 == y && m2 == m {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let eq = res.equity[j];
+        let bn = nav[j];
+        if let (Some(pe), Some(pb)) = (last_eq, last_b) {
+            if eq > 0.0 && pe > 0.0 && bn.is_finite() && pb > 0.0 {
+                months += 1;
+                if eq / pe - 1.0 > bn / pb - 1.0 {
+                    wins += 1;
+                }
+            }
+        }
+        if eq > 0.0 {
+            last_eq = Some(eq);
+        }
+        if bn.is_finite() {
+            last_b = Some(bn);
+        }
+        i = j + 1;
+    }
+    if months > 0 {
+        b.monthly_win_rate = wins as f64 / months as f64;
+    }
+
+    // 年度收益（年末权益/上年末权益 - 1）
+    let mut last_eq: Option<f64> = None;
+    let mut last_b: Option<f64> = None;
+    let mut i = 0usize;
+    while i < n {
+        let (y, _, _) = civil_from_days(res.dates[i]);
+        let mut j = i;
+        while j + 1 < n {
+            let (y2, _, _) = civil_from_days(res.dates[j + 1]);
+            if y2 == y {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let eq = res.equity[j];
+        let bn = nav[j];
+        let sr = match last_eq {
+            Some(pe) if pe > 0.0 && eq > 0.0 => Some(eq / pe - 1.0),
+            None => None,
+            _ => None,
+        };
+        let br = match last_b {
+            Some(pb) if pb > 0.0 && bn.is_finite() => Some(bn / pb - 1.0),
+            None => None,
+            _ => None,
+        };
+        if let (Some(sr), Some(br)) = (sr, br) {
+            b.yearly.push((y, sr, br));
+        }
+        if eq > 0.0 {
+            last_eq = Some(eq);
+        }
+        if bn.is_finite() {
+            last_b = Some(bn);
+        }
+        i = j + 1;
+    }
+
+    b.trade_win_rate = trade_win_rate(&res.trades);
+    b
+}
+
 pub fn result_json(
     res: &BacktestResult,
     cfg: &BacktestConfig,
     strategy: &str,
     lookback: usize,
+    bench: &BenchStats,
 ) -> String {
     let m = &res.metrics;
     let mut s = String::new();
@@ -131,6 +399,35 @@ pub fn result_json(
         m.n_trades,
         m.n_days
     ));
+    s.push_str(&format!(
+        "\"benchmark\":{{\"code\":\"{}\",\"total_return\":{},\"cagr\":{},\"max_drawdown\":{},\"sharpe\":{}}},",
+        json_escape(&bench.code),
+        num(bench.total),
+        num(bench.cagr),
+        num(bench.max_dd),
+        num(bench.sharpe)
+    ));
+    s.push_str(&format!(
+        "\"excess_total\":{},\"excess_cagr\":{},\"tracking_error\":{},\"information_ratio\":{},\"monthly_win_rate\":{},\"trade_win_rate\":{},\"yearly_returns\":[",
+        num(bench.excess_total),
+        num(bench.excess_cagr),
+        num(bench.tracking_error),
+        num(bench.ir),
+        num(bench.monthly_win_rate),
+        num(bench.trade_win_rate)
+    ));
+    for (i, (y, sr, br)) in bench.yearly.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"year\":{},\"strategy\":{},\"benchmark\":{}}}",
+            y,
+            num(*sr),
+            num(*br)
+        ));
+    }
+    s.push_str("],");
     s.push_str("\"dates\":[");
     for (i, d) in res.dates.iter().enumerate() {
         if i > 0 {
@@ -281,17 +578,19 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
             format_date(l.date)
         );
     }
-    // 本地 DuckDB 缓存库状态
+    // 本地分片 DuckDB 库状态
     let db_path = opt(args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(qdata::db::default_db_path);
-    if db_path.is_file() {
+    if qdata::db::exists(&db_path) {
         match qdata::db::Db::open(&db_path).and_then(|db| db.status(&store)) {
             Ok(st) => {
                 println!(
-                    "DuckDB 缓存: {} ({:.1} MB, schema v{}, {})",
+                    "分片数据库: {} ({} 个分片, {:.1} MB, 最大分片 {:.1} MB, schema v{}, {})",
                     st.path.display(),
+                    st.shard_files,
                     st.bytes as f64 / 1_048_576.0,
+                    st.max_shard_bytes as f64 / 1_048_576.0,
                     st.schema_version.unwrap_or_default(),
                     if st.synced {
                         "已同步".to_string()
@@ -310,11 +609,11 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
                     .collect();
                 println!("  表行数: {}", rows.join(" "));
             }
-            Err(e) => println!("DuckDB 缓存: 打开失败 ({e})"),
+            Err(e) => println!("分片数据库: 打开失败 ({e})"),
         }
     } else {
         println!(
-            "DuckDB 缓存: 未创建（运行 `rustquant data sync` 构建，路径 {}）",
+            "分片数据库: 未创建（运行 `rustquant data sync` 构建，目录 {}）",
             db_path.display()
         );
     }
@@ -331,39 +630,47 @@ fn cmd_data(args: &[String]) -> Result<()> {
         .unwrap_or_else(qdata::db::default_db_path);
     match sub {
         "sync" => {
-            println!("数据库: {}", db_path.display());
+            println!("分片库目录: {}", db_path.display());
             let t0 = Instant::now();
             let db = qdata::db::Db::open(&db_path)?;
-            let rep = db.sync(&store, |p| println!("  同步 {p}"))?;
+            let rep = db.sync(&store, |p| println!("  重建 {p}"))?;
             println!(
-                "源文件 {} 个，变更 {} 个，本次导入 {} 个，用时 {:.2}s，库大小 {:.1} MB",
+                "源文件 {} 个，变更 {} 个，重建分片 {} 个，用时 {:.2}s，分片文件 {} 个，库大小 {:.1} MB，最大分片 {:.1} MB",
                 rep.total_files,
                 rep.changed_files,
-                rep.imported.len(),
+                rep.shards_rebuilt,
                 t0.elapsed().as_secs_f64(),
-                rep.db_bytes as f64 / 1_048_576.0
+                rep.shard_files,
+                rep.db_bytes as f64 / 1_048_576.0,
+                rep.max_shard_bytes as f64 / 1_048_576.0
             );
             let st = db.status(&store)?;
             for (t, n) in &st.rows {
-                println!("  {t:<12} {n:>10} 行");
+                println!("  {t:<16} {n:>10} 行");
             }
             println!("同步完成 ✓");
             Ok(())
         }
         "status" => {
-            if !db_path.is_file() {
+            if !qdata::db::exists(&db_path) {
                 println!(
-                    "数据库尚未创建: {}（运行 `rustquant data sync` 构建）",
+                    "分片库尚未创建: {}（运行 `rustquant data sync` 构建）",
                     db_path.display()
                 );
                 return Ok(());
             }
             let db = qdata::db::Db::open(&db_path)?;
             let st = db.status(&store)?;
-            println!("数据库: {}", st.path.display());
+            println!("分片库目录: {}", st.path.display());
             println!(
-                "大小: {:.1} MB | schema v{} | 原始数据版本 {} | 上次同步时间戳 {}",
+                "分片文件 {} 个 | 库大小 {:.1} MB | 最大分片 {:.1} MB（上限 {} MB）",
+                st.shard_files,
                 st.bytes as f64 / 1_048_576.0,
+                st.max_shard_bytes as f64 / 1_048_576.0,
+                qdata::db::MAX_SHARD_BYTES / 1_048_576
+            );
+            println!(
+                "schema v{} | 原始数据版本 {} | 上次同步时间戳 {}",
                 st.schema_version.unwrap_or_default(),
                 st.raw_version.unwrap_or_else(|| "-".into()),
                 st.synced_at.unwrap_or_else(|| "-".into())
@@ -375,12 +682,43 @@ fn cmd_data(args: &[String]) -> Result<()> {
                 if st.synced { "已最新" } else { "需要同步" }
             );
             for (t, n) in &st.rows {
-                println!("  {t:<12} {n:>10} 行");
+                println!("  {t:<16} {n:>10} 行");
+            }
+            Ok(())
+        }
+        "shards" => {
+            if !qdata::db::exists(&db_path) {
+                println!("分片库尚未创建: {}", db_path.display());
+                return Ok(());
+            }
+            let db = qdata::db::Db::open(&db_path)?;
+            let list = db.shard_list()?;
+            let over = list
+                .iter()
+                .filter(|s| s.bytes > qdata::db::MAX_SHARD_BYTES)
+                .count();
+            let total: u64 = list.iter().map(|s| s.bytes).sum();
+            println!(
+                "分片 {} 个，合计 {:.1} MB，最大 {:.1} MB，超限 {} 个（上限 {} MB）",
+                list.len(),
+                total as f64 / 1_048_576.0,
+                list.first().map(|s| s.bytes).unwrap_or(0) as f64 / 1_048_576.0,
+                over,
+                qdata::db::MAX_SHARD_BYTES / 1_048_576
+            );
+            for s in list.iter().take(20) {
+                println!(
+                    "  {:>8.2} MB  {:>10} 行  {:<16} {}",
+                    s.bytes as f64 / 1_048_576.0,
+                    s.rows,
+                    s.dataset,
+                    s.part
+                );
             }
             Ok(())
         }
         _ => Err(anyhow!(
-            "用法: rustquant data sync|status [--data-root PATH] [--db PATH]"
+            "用法: rustquant data sync|status|shards [--data-root PATH] [--db PATH]"
         )),
     }
 }
@@ -394,12 +732,12 @@ fn latest_date(store: &Store) -> Option<Date> {
 
 fn cmd_backtest(args: &[String]) -> Result<()> {
     let root = data_root(args)?;
-    let strategy_name = opt_or(args, "--strategy", "momentum");
-    let lookback = opt_usize(args, "--lookback", 60)?;
+    let strategy_name = opt_or(args, "--strategy", "lowvol");
+    let lookback = opt_usize(args, "--lookback", 250)?;
     let strategy = StrategyKind::parse(&strategy_name, lookback)
         .ok_or_else(|| anyhow!("未知策略 {strategy_name}（momentum|reversal|lowvol|microcap）"))?;
     let top_k = opt_usize(args, "--top", 10)?;
-    let rebalance_days = opt_usize(args, "--rebalance", 5)?.max(1);
+    let rebalance_days = opt_usize(args, "--rebalance", 10)?.max(1);
 
     let store = Store::new(root);
     let end_default = latest_date(&store).unwrap_or_else(|| parse_date("2026-12-24").unwrap());
@@ -469,6 +807,7 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
     let t1 = Instant::now();
     let res = run(&md, &strategy, &cfg);
     println!("回测用时 {:.2}s", t1.elapsed().as_secs_f64());
+    let bench = analyze_benchmark(&md, &res);
 
     let m = &res.metrics;
     println!("========== 回测结果 ==========");
@@ -498,13 +837,38 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
         "成交笔数: {}  总费用: {:.2}  换手(总成交/平均权益): {:.2}x",
         m.n_trades, m.total_fees, m.turnover
     );
+    println!(
+        "基准({}): 总收益 {:.2}%  年化 {:.2}%  最大回撤 {:.2}%  Sharpe {:.2}",
+        bench.code,
+        bench.total * 100.0,
+        bench.cagr * 100.0,
+        bench.max_dd * 100.0,
+        bench.sharpe
+    );
+    println!(
+        "超额: 总 {:.2}%  年化 {:.2}%  跟踪误差 {:.2}%  信息比率(IR) {:.2}  月度胜率 {:.2}%  交易胜率 {:.2}%",
+        bench.excess_total * 100.0,
+        bench.excess_cagr * 100.0,
+        bench.tracking_error * 100.0,
+        bench.ir,
+        bench.monthly_win_rate * 100.0,
+        bench.trade_win_rate * 100.0
+    );
+    if !bench.yearly.is_empty() {
+        let rows: Vec<String> = bench
+            .yearly
+            .iter()
+            .map(|(y, sr, br)| format!("{y}: 策略 {:.1}% / 基准 {:.1}%", sr * 100.0, br * 100.0))
+            .collect();
+        println!("分年度: {}", rows.join(" | "));
+    }
     println!("期末持仓 {} 只:", res.final_positions.len());
     for (s, q, px) in &res.final_positions {
         println!("  {s}  {q} 股  最新价 {px:.2}");
     }
 
     if let Some(out) = opt(args, "--out") {
-        let json = result_json(&res, &cfg, &strategy_name, lookback);
+        let json = result_json(&res, &cfg, &strategy_name, lookback, &bench);
         fs::write(&out, json)?;
         println!("已写出 {out}");
     }
@@ -513,11 +877,11 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
 
 fn cmd_screen(args: &[String]) -> Result<()> {
     let root = data_root(args)?;
-    let strategy_name = opt_or(args, "--strategy", "momentum");
-    let lookback = opt_usize(args, "--lookback", 60)?;
+    let strategy_name = opt_or(args, "--strategy", "lowvol");
+    let lookback = opt_usize(args, "--lookback", 250)?;
     let strategy = StrategyKind::parse(&strategy_name, lookback)
         .ok_or_else(|| anyhow!("未知策略 {strategy_name}"))?;
-    let top_k = opt_usize(args, "--top", 20)?;
+    let top_k = opt_usize(args, "--top", 10)?;
     let store = Store::new(root);
     let date = match opt(args, "--date") {
         Some(s) => parse_date(&s).ok_or_else(|| anyhow!("--date 需为 YYYY-MM-DD"))?,
