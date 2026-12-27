@@ -260,7 +260,7 @@ rustquant data status
 - **每折流程**：训练窗口（默认 3 年）内评估候选参数网格（`lowvol / microcap / momentum / reversal` × `lookback∈{60,120,250}` × `top∈{10,20}` × `rebalance∈{5,10}`，共 48 组）→ 选出训练期最优参数 → 原样跑下一段未见过的测试窗口（默认 1 年，步长 1 年，起始年 2014）。训练只用到训练期末收盘为止的数据，测试窗口严格无未来函数（沿用 T+1 开盘成交、涨跌停 / 停牌约束）。
 - **每个测试窗口记录**：选中参数、收益 / 年化 / Sharpe / 最大回撤 / 相对沪深 300 超额；每次调仓的预测名单（top N 代码 + 得分）与其后一持有期的实际收益、命中率（top N 正收益占比）、预测得分与实际收益的 Spearman IC、是否战胜基准。
 - **汇总**：所有测试窗口净值首尾拼接成一条 OOS 曲线（总收益 / 年化 / Sharpe / 最大回撤 / Calmar、基准对比），逐折表、逐年度表、参数演化（每折选了什么、上一折参数在下一折表现如何、换参数是否改进）、平均命中率 / 平均 IC。
-- **预测账本（append-only）**：结果保存在 `walkforward/ledger_vNNNN.json`（每个版本一个文件，`parent_version` 指向上一版本）。数据未推进时不写新版本；已写入的预测与评分永不改写，后续行情只追加新预测与新结算。
+- **预测账本（append-only，按资金池区分）**：结果保存在 `walkforward/ledger_vNNNN.json`（每个版本一个文件，`parent_version` 指向上一版本）。账本带 `pool`（`pool_id` + 策略 / 参数 + 初始资金），预测、`pool_nav`（每日净值）、`orders` / `fills`（委托 / 成交，预留虚拟资金池复用）均只追加；数据未推进时不写新版本，已写入的预测与评分永不改写，后续行情只追加新预测与新结算。引擎行情只从 DuckDB 库载入，不回落 Parquet 直读。
 - **命令行**：`rustquant walkforward --train-years 3 --test-years 1 --step-years 1 --start-year 2014 --top 10 --out walkforward.json`（可选 `--compact` 裁剪网格、`--fresh` 忽略已有账本、`--ledger-dir` 指定账本目录；`--out` 写完整 JSON）。
 - **桌面端**：左导航「滚动验证」页（`--tab 5`）读取同一账本并展示上述全部内容。
 

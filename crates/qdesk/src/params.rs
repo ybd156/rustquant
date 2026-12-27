@@ -224,6 +224,7 @@ fn ensure_data(
     load_start: Date,
     end: Date,
     index_codes: &[String],
+    db_only: bool,
 ) -> Result<(Arc<MarketData>, bool, f64), String> {
     if let Some((cs, ce, md)) = cache.as_ref() {
         if load_start >= *cs
@@ -234,8 +235,14 @@ fn ensure_data(
         }
     }
     let t0 = Instant::now();
-    let md = MarketData::load(store, load_start, end, index_codes)
-        .map_err(|e| format!("载入行情失败: {e:#}"))?;
+    let md = if db_only {
+        // 滚动验证等引擎任务：只从 DuckDB 库载入，不回落慢速 Parquet 直读
+        MarketData::load_from_db_only(store, load_start, end, index_codes)
+            .map_err(|e| format!("从 DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?
+    } else {
+        MarketData::load(store, load_start, end, index_codes)
+            .map_err(|e| format!("载入行情失败: {e:#}"))?
+    };
     let secs = t0.elapsed().as_secs_f64();
     let arc = Arc::new(md);
     *cache = Some((load_start, end, arc.clone()));
@@ -283,7 +290,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         ),
     ));
     logs.push((0, format!("载入行情数据（含 400 个自然日预热）…")));
-    let (md, cached, load_secs) = ensure_data(store, cache, start - 400, end, &index_codes)?;
+    let (md, cached, load_secs) = ensure_data(store, cache, start - 400, end, &index_codes, false)?;
     logs.push((
         0,
         format!(
@@ -425,7 +432,7 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
     let strategy =
         StrategyKind::parse(name, p.lookback).ok_or_else(|| format!("未知策略 {name}"))?;
     logs.push((0, format!("选股扫描：{} · 选股日 {} · Top{}", disp, format_date(date), p.top)));
-    let (md, cached, load_secs) = ensure_data(store, cache, date - 500, date, &[])?;
+    let (md, cached, load_secs) = ensure_data(store, cache, date - 500, date, &[], false)?;
     logs.push((
         0,
         format!(
@@ -595,14 +602,14 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
         ),
     ));
     let (md, cached, load_secs) =
-        ensure_data(store, cache, load_start, end, &[BENCH_CODE.to_string()])?;
+        ensure_data(store, cache, load_start, end, &[BENCH_CODE.to_string()], true)?;
     logs.push((
         0,
         format!(
             "行情载入：{} 只标的 · {} 个交易日 · {} · {:.2}s",
             md.symbols.len(),
             md.day_symbols.len(),
-            if cached { "命中内存缓存" } else { "首次载入" },
+            if cached { "命中内存缓存" } else { "DuckDB 库载入（不回退 Parquet）" },
             load_secs
         ),
     ));

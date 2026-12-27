@@ -68,10 +68,13 @@ fn usage() {
                        [--step-years 1] [--start-year 2014] [--top 10]
                        [--compact true|false] [--board main|all] [--min-amount 50000000]
                        [--out walkforward.json] [--ledger-dir PATH] [--fresh true|false]
+                       [--pool-id walkforward] [--pool-name NAME] [--initial-capital 1000000]
                        预测账本：每个调仓日追加预测（top N+得分+参数+数据截止日），到期自动结算
                        （T+1开盘买入→下一调仓日开盘卖出、命中率、Spearman IC、相对沪深300超额），
                        每折仅用训练窗口选参（改进）后原样跑未见过的测试窗口；账本按数据版本追加
-                       新版本 ledger_vNNNN.json，旧版本与历史预测/评分永不改写。
+                       新版本 ledger_vNNNN.json，旧版本与历史预测/评分永不改写。账本按 pool_id
+                       区分资金池（pool + pool_nav/orders/fills 只追加）；行情只从 DuckDB 库载入，
+                       不回落 Parquet 直读。
   rustquant serve      [--data-root PATH] [--port 8787]
 
 默认数据根目录: 自动定位（--data-root → RUSTQUANT_DATA_ROOT → 工作目录向上 → 程序目录向上）
@@ -918,6 +921,9 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
         stamp_duty_rate: opt_f64(args, "--stamp", d.stamp_duty_rate)?,
         transfer_fee_rate: opt_f64(args, "--transfer", d.transfer_fee_rate)?,
         slippage_bps: opt_f64(args, "--slippage-bps", d.slippage_bps)?,
+        pool_id: opt_or(args, "--pool-id", "walkforward"),
+        pool_name: opt_or(args, "--pool-name", "滚动验证·预测账本"),
+        initial_capital: opt_f64(args, "--initial-capital", 1_000_000.0)?,
     };
 
     let store = Store::new(root.clone());
@@ -928,7 +934,9 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
     // 预热 400 个自然日，保证训练期首日就有 lookback / 均额 / 因子历史
     let load_start = train_start - 400;
     let t0 = Instant::now();
-    let md = MarketData::load(&store, load_start, end, &[DEFAULT_INDEX.to_string()])?;
+    // 引擎数据只从 DuckDB 库载入（不回落慢速 Parquet 直读）
+    let md = MarketData::load_from_db_only(&store, load_start, end, &[DEFAULT_INDEX.to_string()])
+        .map_err(|e| anyhow!("从 DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?;
     println!(
         "载入 {} 只标的、{} 个交易日（{} ~ {}），用时 {:.2}s",
         md.symbols.len(),

@@ -70,6 +70,27 @@ pub struct WfConfig {
     pub stamp_duty_rate: f64,
     pub transfer_fee_rate: f64,
     pub slippage_bps: f64,
+    /// 资金池标识（账本按 pool 区分；t14 虚拟资金池直接复用）
+    #[serde(default = "default_pool_id")]
+    pub pool_id: String,
+    /// 资金池展示名
+    #[serde(default = "default_pool_name")]
+    pub pool_name: String,
+    /// 资金池初始资金
+    #[serde(default = "default_initial_capital")]
+    pub initial_capital: f64,
+}
+
+pub fn default_pool_id() -> String {
+    "walkforward".into()
+}
+
+pub fn default_pool_name() -> String {
+    "滚动验证·预测账本".into()
+}
+
+pub fn default_initial_capital() -> f64 {
+    1_000_000.0
 }
 
 impl Default for WfConfig {
@@ -88,6 +109,9 @@ impl Default for WfConfig {
             stamp_duty_rate: 0.0005,
             transfer_fee_rate: 0.00001,
             slippage_bps: 5.0,
+            pool_id: default_pool_id(),
+            pool_name: default_pool_name(),
+            initial_capital: default_initial_capital(),
         }
     }
 }
@@ -117,6 +141,86 @@ impl Candidate {
     pub fn label(&self) -> String {
         format!("{} lb{} top{} rb{}", self.strategy, self.lookback, self.top, self.rebalance)
     }
+}
+
+impl Default for Candidate {
+    fn default() -> Self {
+        Self {
+            strategy: "lowvol".into(),
+            lookback: 120,
+            top: 10,
+            rebalance: 10,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 资金池（t14 虚拟资金池复用）：按 pool_id 区分，所有事件只追加、不改写
+// ---------------------------------------------------------------------------
+
+/// 资金池静态描述：pool_id + 策略/参数 + 初始资金。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolInfo {
+    pub pool_id: String,
+    pub name: String,
+    /// 策略标识：滚动选参池为 "walkforward"，虚拟资金池可填具体策略名
+    pub strategy: String,
+    /// 当前生效参数（最近一折选中的参数；无折时为网格首组）
+    pub params: Candidate,
+    pub initial_capital: f64,
+    /// 建池时的数据日期
+    pub created_date: String,
+}
+
+impl Default for PoolInfo {
+    fn default() -> Self {
+        Self {
+            pool_id: String::new(),
+            name: String::new(),
+            strategy: String::new(),
+            params: Candidate::default(),
+            initial_capital: 0.0,
+            created_date: String::new(),
+        }
+    }
+}
+
+/// 每日净值点（append-only，按日期唯一；只追加新日期，不改写旧点）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NavPoint {
+    pub date: String,
+    pub nav: f64,
+    pub bench_nav: f64,
+    /// 来源：walkforward | paper
+    pub source: String,
+}
+
+/// 资金池委托（append-only；t13 不产生，t14 虚拟资金池追加）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolOrder {
+    pub order_id: String,
+    pub pool_id: String,
+    pub date: String,
+    pub symbol: String,
+    /// buy | sell
+    pub side: String,
+    pub qty: f64,
+    pub ref_price: f64,
+    pub note: String,
+}
+
+/// 资金池成交（append-only；t13 不产生，t14 虚拟资金池追加）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolFill {
+    pub order_id: String,
+    pub pool_id: String,
+    pub date: String,
+    pub symbol: String,
+    pub side: String,
+    pub qty: f64,
+    pub price: f64,
+    pub fee: f64,
+    pub note: String,
 }
 
 /// 候选参数网格：4 策略 × lookback{60,120,250} × top{10,20} × rebalance{5,10}。
@@ -218,6 +322,9 @@ pub struct Settlement {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Prediction {
+    /// 所属资金池（t14 复用：同一账本按 pool_id 区分）
+    #[serde(default)]
+    pub pool_id: String,
     pub predict_date: String,
     pub data_cutoff: String,
     pub fold_id: usize,
@@ -239,6 +346,9 @@ pub struct CandidateScore {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FoldRecord {
+    /// 所属资金池
+    #[serde(default)]
+    pub pool_id: String,
     pub fold_id: usize,
     pub train_start: String,
     pub train_end: String,
@@ -349,21 +459,45 @@ pub struct Ledger {
     pub parent_version: Option<u32>,
     pub config: WfConfig,
     pub data_version: DataVersion,
+    /// 资金池描述（pool_id + 策略/参数 + 初始资金）
+    #[serde(default)]
+    pub pool: PoolInfo,
     pub folds: Vec<FoldRecord>,
     pub predictions: Vec<Prediction>,
+    /// 每日净值（append-only，只补新日期）
+    #[serde(default)]
+    pub pool_nav: Vec<NavPoint>,
+    /// 委托记录（append-only；t14 虚拟资金池追加）
+    #[serde(default)]
+    pub orders: Vec<PoolOrder>,
+    /// 成交记录（append-only；t14 虚拟资金池追加）
+    #[serde(default)]
+    pub fills: Vec<PoolFill>,
     pub summary: WfSummary,
 }
 
 impl Ledger {
     pub fn new(cfg: &WfConfig, dv: &DataVersion) -> Self {
+        let pool = PoolInfo {
+            pool_id: cfg.pool_id.clone(),
+            name: cfg.pool_name.clone(),
+            strategy: "walkforward".into(),
+            params: cfg.grid.first().cloned().unwrap_or_default(),
+            initial_capital: cfg.initial_capital,
+            created_date: String::new(),
+        };
         Self {
             schema: SCHEMA.to_string(),
             version: 0,
             parent_version: None,
             config: cfg.clone(),
             data_version: dv.clone(),
+            pool,
             folds: Vec::new(),
             predictions: Vec::new(),
+            pool_nav: Vec::new(),
+            orders: Vec::new(),
+            fills: Vec::new(),
             summary: WfSummary::default(),
         }
     }
@@ -375,6 +509,10 @@ pub fn ledger_changed(old: &Ledger, new: &Ledger) -> bool {
         || old.predictions != new.predictions
         || old.data_version != new.data_version
         || old.config != new.config
+        || old.pool != new.pool
+        || old.pool_nav != new.pool_nav
+        || old.orders != new.orders
+        || old.fills != new.fills
 }
 
 // ---------------------------------------------------------------------------
@@ -605,18 +743,27 @@ pub fn advance(
         return Ledger::new(cfg, dv);
     };
     let mut ledger = match existing {
-        Some(mut l) => {
-            // 配置变化时重算折记录（旧预测仍保留，append-only），旧版本文件保留在磁盘上
+        Some(mut l) if l.pool.pool_id.is_empty() || l.pool.pool_id == cfg.pool_id => {
+            // 配置变化时重算折记录（旧预测/净值/委托/成交仍保留，append-only），旧版本文件保留在磁盘上
             if l.config != *cfg {
                 l.folds.clear();
                 l.config = cfg.clone();
             }
             l
         }
+        // 不同 pool_id：账本按资金池隔离，从该池的空账本开始（不改写另一个池的历史）
+        Some(_) => Ledger::new(cfg, dv),
         None => Ledger::new(cfg, dv),
     };
     ledger.config = cfg.clone();
     ledger.data_version = dv.clone();
+    ledger.pool.pool_id = cfg.pool_id.clone();
+    ledger.pool.name = cfg.pool_name.clone();
+    ledger.pool.initial_capital = cfg.initial_capital;
+    ledger.pool.strategy = "walkforward".into();
+    if ledger.pool.created_date.is_empty() {
+        ledger.pool.created_date = format_date(last_date);
+    }
 
     let existing_dates: HashSet<String> =
         ledger.predictions.iter().map(|p| p.predict_date.clone()).collect();
@@ -695,6 +842,7 @@ pub fn advance(
                 None => (None, None, None, None, None),
             };
             let f = FoldRecord {
+                pool_id: cfg.pool_id.clone(),
                 fold_id,
                 train_start: format_date(train_start),
                 train_end: format_date(train_end),
@@ -756,6 +904,7 @@ pub fn advance(
                 })
                 .collect();
             ledger.predictions.push(Prediction {
+                pool_id: cfg.pool_id.clone(),
                 predict_date: ds,
                 data_cutoff: format_date(d),
                 fold_id,
@@ -885,9 +1034,62 @@ pub fn advance(
         progress(&format!("结算到期预测 {} 条", settled_now));
     }
 
+    // ---- 2.5) 资金池：更新生效参数、追加每日净值（append-only，只补新日期） ----
+    if let Some(last) = ledger.folds.last() {
+        ledger.pool.params = last.selected.clone();
+    }
+    append_pool_nav(&mut ledger);
+
     // ---- 3) 汇总（只读派生） ----
     ledger.summary = compute_summary(&ledger);
     ledger
+}
+
+/// 从已结算预测重建样本外净值序列，并把尚未记录的日期追加到 `pool_nav`。
+/// 只追加、不改写：已存在的日期点原样保留。
+fn append_pool_nav(ledger: &mut Ledger) {
+    let mut settled: Vec<(String, f64, f64)> = ledger
+        .predictions
+        .iter()
+        .filter_map(|p| {
+            p.settlement
+                .as_ref()
+                .map(|s| (s.sell_date.clone(), s.ret, s.bench_ret))
+        })
+        .collect();
+    if settled.is_empty() {
+        return;
+    }
+    let first_buy = ledger
+        .predictions
+        .iter()
+        .filter_map(|p| p.settlement.as_ref().map(|s| s.buy_date.clone()))
+        .min()
+        .unwrap_or_default();
+    settled.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut known: HashSet<String> = ledger.pool_nav.iter().map(|p| p.date.clone()).collect();
+    if !first_buy.is_empty() && known.insert(first_buy.clone()) {
+        ledger.pool_nav.push(NavPoint {
+            date: first_buy,
+            nav: 1.0,
+            bench_nav: 1.0,
+            source: "walkforward".into(),
+        });
+    }
+    let mut nav = 1.0_f64;
+    let mut bnav = 1.0_f64;
+    for (date, ret, bench_ret) in settled {
+        nav *= 1.0 + ret;
+        bnav *= 1.0 + bench_ret;
+        if known.insert(date.clone()) {
+            ledger.pool_nav.push(NavPoint {
+                date,
+                nav: fin(nav),
+                bench_nav: fin(bnav),
+                source: "walkforward".into(),
+            });
+        }
+    }
 }
 
 #[derive(Default)]

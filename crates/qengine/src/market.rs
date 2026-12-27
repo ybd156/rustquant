@@ -158,6 +158,19 @@ impl MarketData {
         }
     }
 
+    /// 只从 DuckDB 数据库载入（自动增量同步），**不回落** Parquet 直读。
+    /// 供滚动验证等引擎任务使用：数据必须来自数据库/快照，数据库不可用时直接报错。
+    /// 忽略 `RUSTQUANT_NO_DB`（不会因此切到慢速 Parquet 路径）。
+    pub fn load_from_db_only(
+        store: &Store,
+        start: Date,
+        end: Date,
+        index_codes: &[String],
+    ) -> Result<MarketData> {
+        let path = qdata::db::default_db_path();
+        Self::load_from_db_path(store, &path, start, end, index_codes)
+    }
+
     /// 打开（必要时增量同步）指定路径的 DuckDB 库并从库中载入行情。
     pub fn load_from_db_path(
         store: &Store,
