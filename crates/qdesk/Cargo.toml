@@ -12,5 +12,7 @@ path = "src/main.rs"
 qcore = { path = "../qcore" }
 qdata = { path = "../qdata" }
 qengine = { path = "../qengine" }
+qths = { path = "../qths" }
+serde_json = "1"
 eframe = "0.38"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -562,6 +562,7 @@ pub enum NavIcon {
     Library,
     History,
     Settings,
+    Link,
 }
 
 fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
@@ -623,6 +624,15 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
                 );
                 p.circle_filled(Pos2::new(c.x + kx, c.y + dy), 1.9, color);
             }
+        }
+        NavIcon::Link => {
+            // 链环：同花顺连接（两个环 + 中间连接线）
+            p.circle_stroke(Pos2::new(c.x - 3.6, c.y), 2.8, s);
+            p.circle_stroke(Pos2::new(c.x + 3.6, c.y), 2.8, s);
+            p.line_segment(
+                [Pos2::new(c.x - 0.8, c.y), Pos2::new(c.x + 0.8, c.y)],
+                Stroke::new(1.6, color),
+            );
         }
     }
 }

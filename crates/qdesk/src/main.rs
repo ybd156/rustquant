@@ -14,6 +14,7 @@ mod analysis;
 mod charts;
 mod pages;
 mod params;
+mod ths;
 mod theme;
 
 use std::fs;
@@ -85,6 +86,8 @@ pub struct App {
     /// 截屏模式下要保留的页面页签与报告子页签（回测完成时不被重置）。
     pub shot_tab: usize,
     pub shot_report_tab: usize,
+    /// 同花顺连接页状态（tab = 6）。
+    pub ths: crate::ths::ThsState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -183,6 +186,7 @@ impl App {
             shot_ready_since: None,
             shot_tab: tab,
             shot_report_tab: report_tab,
+            ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -203,6 +207,10 @@ impl App {
             match tab {
                 1 => app.start_screen(),
                 4 => app.start_bt(),
+                6 => {
+                    app.ths.auto_test = true;
+                    app.ths.start_test();
+                }
                 2..=5 => {}
                 _ => app.start_bt(),
             }
@@ -215,7 +223,7 @@ impl App {
         let Some(path) = self.shot.clone() else {
             return;
         };
-        if self.busy || self.db_busy {
+        if self.busy || self.db_busy || self.ths.is_busy() {
             return;
         }
         if let Some(err) = &self.error {
@@ -226,6 +234,7 @@ impl App {
             0 => self.out.is_some(),
             1 => self.scr.is_some(),
             4 => self.out.is_some(),
+            6 => self.ths.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -537,6 +546,7 @@ impl App {
                 }
             }
         }
+        self.ths.poll();
     }
 
     // ==================== 导出 ====================
@@ -766,6 +776,7 @@ impl App {
             (3, NavIcon::Library, "策略库", Some(STRATEGIES.len().to_string())),
             (4, NavIcon::History, "运行记录", hist_badge),
             (5, NavIcon::Settings, "设置", None),
+            (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
         ];
         for (idx, icon, name, badge) in nav {
             if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
@@ -805,7 +816,8 @@ impl App {
                 "运行记录",
                 format!("{} 条实验记录 · 本次会话", self.history.len()),
             ),
-            _ => ("设置", "外观、数据目录与命令行参数".to_string()),
+            5 => ("设置", "外观、数据目录与命令行参数".to_string()),
+            _ => ("同花顺连接", self.ths.topbar_summary()),
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 46.0),
@@ -829,6 +841,12 @@ impl App {
                         4 => {
                             if primary_button_sized(ui, "＋新建回测", !self.busy, 104.0, 30.0) {
                                 self.tab = 0;
+                            }
+                        }
+                        6 => {
+                            let busy = self.ths.is_busy();
+                            if primary_button_sized(ui, "连接测试", !busy, 96.0, 30.0) {
+                                self.ths.start_test();
                             }
                         }
                         _ => {}
@@ -1373,7 +1391,8 @@ impl eframe::App for App {
                                 2 => self.data_view(ui),
                                 3 => self.library_view(ui),
                                 4 => self.history_view(ui),
-                                _ => self.settings_view(ui),
+                                5 => self.settings_view(ui),
+                                _ => self.ths.ui(ui),
                             }
                         });
                     });
@@ -1482,7 +1501,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(5);
+            tab = args[i + 1].parse().unwrap_or(0).min(6);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
