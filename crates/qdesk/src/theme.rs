@@ -564,6 +564,7 @@ pub enum NavIcon {
     Forecast,
     Settings,
     Link,
+    Realtime,
 }
 
 fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
@@ -649,6 +650,18 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
                 [Pos2::new(c.x - 0.8, c.y), Pos2::new(c.x + 0.8, c.y)],
                 Stroke::new(1.6, color),
             );
+        }
+        NavIcon::Realtime => {
+            // 脉冲折线：实时行情
+            let pts = [
+                Pos2::new(c.x - 6.0, c.y + 1.5),
+                Pos2::new(c.x - 3.0, c.y + 1.5),
+                Pos2::new(c.x - 1.2, c.y - 4.5),
+                Pos2::new(c.x + 1.4, c.y + 4.5),
+                Pos2::new(c.x + 3.2, c.y + 1.5),
+                Pos2::new(c.x + 6.0, c.y + 1.5),
+            ];
+            p.add(egui::Shape::line(pts.to_vec(), s));
         }
     }
 }
