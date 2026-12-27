@@ -1189,7 +1189,7 @@ impl Db {
 
         Ok(DbStatus {
             path: self.dir.clone(),
-            exists: Db::exists(&self.dir),
+            exists: exists(&self.dir),
             bytes,
             shard_files,
             max_shard_bytes: max_shard,
