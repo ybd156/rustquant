@@ -784,7 +784,10 @@ mod tests {
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));
                         }
-                        Err(_) => break,
+                        // Windows 非阻塞 accept 可能因对端已关闭返回 WSAECONNRESET，不能因此退出整个服务线程
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
                 }
             });
