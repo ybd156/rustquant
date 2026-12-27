@@ -1369,6 +1369,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3383,6 +3389,18 @@ dependencies = [
  "anyhow",
  "qcore",
  "qdata",
+]
+
+[[package]]
+name = "qrealtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "duckdb",
+ "encoding_rs",
+ "qcore",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

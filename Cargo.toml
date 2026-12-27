@@ -6,6 +6,7 @@ members = [
     "crates/qengine",
     "crates/qcli",
     "crates/qdesk",
+    "crates/qrealtime",
 ]
 
 [workspace.package]

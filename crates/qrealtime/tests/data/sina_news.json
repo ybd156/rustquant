@@ -1,0 +1,64 @@
+{
+  "result": {
+    "status": {
+      "code": 0,
+      "msg": "OK"
+    },
+    "timestamp": "Mon Dec 28 02:48:18 +0800 2026",
+    "data": {
+      "zhibo": [],
+      "focus": [],
+      "top": {
+        "list": [],
+        "html": "",
+        "top_ids": "",
+        "survey_id": []
+      },
+      "feed": {
+        "list": [
+          {
+            "id": 5304742,
+            "rich_text": "【伊拉克北部一处伊朗库尔德反对派营地遭袭】当地时间27日晚，伊拉克北部库尔德自治区（库区）安全部门消息人士称，一架无人机当晚袭击了伊库区首府埃尔比勒西北部的一处伊朗库尔德反对派组织营地。（央视新闻）",
+            "create_time": "2026-12-28 02:37:12",
+            "docurl": "https://finance.sina.cn/7x24/2026-12-28/detail-inkfreut4948200.d.html",
+            "ext": "{\"stocks\":[{\"market\":\"foreign\",\"symbol\":\"fx_shsusdirr\",\"key\":\"\\u4f0a\\u6717\",\"hot\":20},{\"market\":\"foreign\",\"symbol\":\"fx_susdirr\",\"key\":\"\\u4f0a\\u6717\",\"hot\":8}],\"needPushWB\":false,\"needCMSLink\":true,\"needCalender\":false,\"terms\":[],\"docurl\":\"https:\\/\\/finance.sina.com.cn\\/7x24\\/2026-12-28\\/doc-inkfreut4948200.shtml\",\"docid\":\"nkfreut4948200\"}",
+            "tag": [
+              {
+                "id": "102",
+                "name": "国际"
+              }
+            ]
+          },
+          {
+            "id": 5304741,
+            "rich_text": "印度阿克西斯银行：检测到一起网络安全事件，已迅速启动必要的预防和补救措施，该事件对银行的运营或业务连续性没有影响。",
+            "create_time": "2026-12-28 02:26:04",
+            "docurl": "https://finance.sina.cn/7x24/2026-12-28/detail-inkfreut4944649.d.html",
+            "ext": "{\"stocks\":[{\"market\":\"foreign\",\"symbol\":\"fx_susdinr\",\"key\":\"\\u5370\\u5ea6\",\"hot\":7},{\"market\":\"foreign\",\"symbol\":\"fx_shsusdinr\",\"key\":\"\\u5370\\u5ea6\",\"hot\":3}],\"needPushWB\":false,\"needCMSLink\":true,\"needCalender\":false,\"terms\":[],\"docurl\":\"https:\\/\\/finance.sina.com.cn\\/7x24\\/2026-12-28\\/doc-inkfreut4944649.shtml\",\"docid\":\"nkfreut4944649\"}",
+            "tag": [
+              {
+                "id": "102",
+                "name": "国际"
+              }
+            ]
+          }
+        ],
+        "html": "",
+        "page_info": {
+          "totalPage": 450,
+          "pageSize": 2,
+          "prePage": 1,
+          "nextPage": 2,
+          "firstPage": 1,
+          "lastPage": 450,
+          "totalNum": 900,
+          "pName": "page",
+          "page": 1
+        },
+        "max_id": 5304742,
+        "min_id": 5304741,
+        "survey_id": []
+      }
+    }
+  }
+}

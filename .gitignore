@@ -3,6 +3,7 @@
 report.json
 *.json
 !Cargo.lock
+!crates/qrealtime/tests/data/*.json
 /.cache
 *.duckdb
 *.duckdb.wal

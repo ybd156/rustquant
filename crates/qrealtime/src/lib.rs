@@ -1,0 +1,138 @@
+//! # qrealtime — 实时行情 + 实时新闻采集后端
+//!
+//! 独立于桌面端 UI 的 Rust crate：抓取免费公开源 → 解析 → 去重 → 写入 DuckDB（`realtime.duckdb`）。
+//!
+//! ## 公开 API
+//!
+//! ```text
+//! // 行情（东方财富 → 腾讯 → 新浪 三源自动降级；支持批量代码）
+//! qrealtime::fetch_quotes(&codes) -> anyhow::Result<Vec<Quote>>
+//! qrealtime::fetch_quotes_with(&client, &codes) -> anyhow::Result<Vec<Quote>>
+//! qrealtime::fetch_quotes_from(&client, QuoteSource::Tencent, &codes) -> anyhow::Result<Vec<Quote>>
+//! qrealtime::parse_eastmoney / parse_tencent / parse_sina (text, fetched_at) -> Result<Vec<Quote>>
+//!
+//! // 新闻（财联社电报 + 东方财富快讯 + 新浪财经7x24；按内容哈希去重）
+//! qrealtime::fetch_news(limit) -> anyhow::Result<Vec<NewsItem>>
+//! qrealtime::fetch_news_with(&client, limit) -> anyhow::Result<Vec<NewsItem>>
+//! qrealtime::fetch_news_from(&client, NewsSource::Cls, limit) -> anyhow::Result<Vec<NewsItem>>
+//!
+//! // 存储（DuckDB：<workspace>/.cache/db/realtime.duckdb，RUSTQUANT_DB 可覆盖目录）
+//! let store = qrealtime::RealtimeStore::open_default()?; // 或 ::open(path) / ::open_in_memory()
+//! store.upsert_quotes(&quotes)?;   // 主键 (code, ts)，覆盖更新
+//! store.insert_news(&news)?;       // 主键 hash，幂等忽略重复
+//! store.latest_quotes()?;          // 每个代码最新一条
+//! store.quote_history("600000.SH", 20)?;
+//! store.latest_news(50)?;          // 最近 N 条（ts 倒序）
+//! store.counts()?;                 // (行情行数, 新闻行数)
+//!
+//! // 组合：采集一轮并落库（行情/新闻错误隔离）
+//! let report = qrealtime::sync_once(&store, &client, &codes, 50);
+//! ```
+//!
+//! 详细接口实测记录见 crate 内 `README.md`；`time` 模块提供北京时间、交易日/交易时段判断
+//! （09:15–15:05 工作日，含 2026 年节假日表）。
+//!
+//! 设计约束：抓取带超时（默认 5s）、UA、重试 2 次（指数退避）、错误隔离（单源失败自动降级/跳过）；
+//! 解析函数为纯函数，单元测试用 `tests/data/` 固定样例，不依赖网络。
+
+#![forbid(unsafe_code)]
+
+pub mod crypto;
+pub mod http;
+pub mod model;
+pub mod news;
+pub mod quotes;
+pub mod store;
+pub mod time;
+
+pub use http::{HttpClient, HttpConfig};
+pub use model::{content_hash, default_watchlist, normalize_code, NewsItem, Quote, DEFAULT_WATCHLIST};
+pub use news::{
+    fetch_news, fetch_news_from, fetch_news_with, parse_cls, parse_eastmoney_news, parse_sina_news,
+    NewsSource, NEWS_SOURCES,
+};
+pub use quotes::{
+    fetch_quotes, fetch_quotes_from, fetch_quotes_with, parse_eastmoney, parse_sina, parse_tencent,
+    QuoteSource, QUOTE_SOURCE_CHAIN,
+};
+pub use store::{default_realtime_db_path, RealtimeStore};
+pub use time::{is_trading_day, is_trading_session, market_session};
+
+/// 一轮采集的结果摘要（`sync_once` 返回）。
+#[derive(Debug, Default, Clone)]
+pub struct SyncReport {
+    /// 本次抓取到的行情条数。
+    pub quotes_fetched: usize,
+    /// 成功写入实时库的行情行数（覆盖更新也计数）。
+    pub quotes_written: usize,
+    /// 本次抓取到的新闻条数（已去重）。
+    pub news_fetched: usize,
+    /// 新增写入实时库的新闻行数（重复 hash 不计）。
+    pub news_written: usize,
+    /// 行情链路错误（若有；不影响新闻写入）。
+    pub quotes_error: Option<String>,
+    /// 新闻链路错误（若有；不影响行情写入）。
+    pub news_error: Option<String>,
+}
+
+impl SyncReport {
+    /// 是否两条链路都成功。
+    pub fn ok(&self) -> bool {
+        self.quotes_error.is_none() && self.news_error.is_none()
+    }
+}
+
+/// 采集一轮：批量行情 + 实时新闻 → 增量写入 `store`。行情与新闻错误互相隔离。
+pub fn sync_once(
+    store: &RealtimeStore,
+    client: &HttpClient,
+    codes: &[String],
+    news_limit: usize,
+) -> SyncReport {
+    let mut rep = SyncReport::default();
+
+    match fetch_quotes_with(client, codes) {
+        Ok(quotes) => {
+            rep.quotes_fetched = quotes.len();
+            match store.upsert_quotes(&quotes) {
+                Ok(n) => rep.quotes_written = n,
+                Err(e) => rep.quotes_error = Some(format!("写入行情失败: {e:#}")),
+            }
+        }
+        Err(e) => rep.quotes_error = Some(format!("抓取行情失败: {e:#}")),
+    }
+
+    match fetch_news_with(client, news_limit) {
+        Ok(items) => {
+            rep.news_fetched = items.len();
+            match store.insert_news(&items) {
+                Ok(n) => rep.news_written = n,
+                Err(e) => rep.news_error = Some(format!("写入新闻失败: {e:#}")),
+            }
+        }
+        Err(e) => rep.news_error = Some(format!("抓取新闻失败: {e:#}")),
+    }
+
+    rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_report_ok_flag() {
+        let mut r = SyncReport::default();
+        assert!(r.ok());
+        r.news_error = Some("x".into());
+        assert!(!r.ok());
+    }
+
+    #[test]
+    fn default_watchlist_is_re_exported() {
+        let codes = default_watchlist();
+        assert!(codes.contains(&"000300.SH".to_string()));
+        assert!(codes.contains(&"399006.SZ".to_string()));
+        assert_eq!(codes.len(), DEFAULT_WATCHLIST.len());
+    }
+}
