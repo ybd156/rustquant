@@ -1,6 +1,7 @@
 //! 选股策略：动量、低波动、微盘（最小总市值）。全部为等权目标组合。
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use qcore::{classify_board, is_main_board, Board, Date};
 
@@ -88,10 +89,27 @@ impl StrategyKind {
 
     /// 在 date 收盘后选股，返回 (symbol_id, weight) 等权列表。
     pub fn select(&self, md: &MarketData, date: Date, p: &SelectParams) -> Vec<(u32, f64)> {
+        self.select_in(md, date, p, None)
+    }
+
+    /// 同 [`select`](Self::select)，但可限定股票池：`universe = Some(ids)` 时只在这些
+    /// symbol_id 里选股（问财等外部选股池），`None` 等价于 `select`。
+    pub fn select_in(
+        &self,
+        md: &MarketData,
+        date: Date,
+        p: &SelectParams,
+        universe: Option<&HashSet<u32>>,
+    ) -> Vec<(u32, f64)> {
         let empty: Vec<u32> = Vec::new();
         let ids = md.day_symbols.get(&date).unwrap_or(&empty);
         let mut cands: Vec<(u32, f64)> = Vec::new();
         for &id in ids {
+            if let Some(u) = universe {
+                if !u.contains(&id) {
+                    continue;
+                }
+            }
             let Some(s) = md.series.get(id as usize).and_then(|x| x.as_ref()) else {
                 continue;
             };
@@ -156,5 +174,62 @@ impl StrategyKind {
         }
         let w = 1.0 / cands.len() as f64;
         cands.into_iter().map(|(id, _)| (id, w)).collect()
+    }
+}
+
+/// 把 6 位代码（问财/同花顺口径，如 `600519`、`300750`）补成行情库的 symbol 格式
+/// （`600519.XSHG`、`300750.XSHE`）；已带后缀的原样返回。无法判定时返回 `None`。
+pub fn to_store_symbol(code: &str) -> Option<String> {
+    let c = code.trim();
+    if c.is_empty() {
+        return None;
+    }
+    if c.contains('.') {
+        return Some(c.to_ascii_uppercase());
+    }
+    let digits: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.len() != 6 {
+        return None;
+    }
+    let suffix = match digits.as_bytes()[0] {
+        b'6' | b'9' => "XSHG",
+        b'0' | b'2' | b'3' => "XSHE",
+        b'4' | b'8' => "XBSE",
+        _ => return None,
+    };
+    Some(format!("{digits}.{suffix}"))
+}
+
+/// 把代码列表解析为行情库里的 symbol_id 集合（找不到的代码忽略）。
+pub fn universe_ids(md: &MarketData, codes: &[String]) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for c in codes {
+        if let Some(id) = md.id_of(c.trim()) {
+            out.insert(id);
+            continue;
+        }
+        if let Some(sym) = to_store_symbol(c) {
+            if let Some(id) = md.id_of(&sym) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_store_symbol;
+
+    #[test]
+    fn store_symbol_mapping() {
+        assert_eq!(to_store_symbol("600519").as_deref(), Some("600519.XSHG"));
+        assert_eq!(to_store_symbol("688981").as_deref(), Some("688981.XSHG"));
+        assert_eq!(to_store_symbol("000001").as_deref(), Some("000001.XSHE"));
+        assert_eq!(to_store_symbol("300750").as_deref(), Some("300750.XSHE"));
+        assert_eq!(to_store_symbol("430047").as_deref(), Some("430047.XBSE"));
+        assert_eq!(to_store_symbol("600519.xshg").as_deref(), Some("600519.XSHG"));
+        assert_eq!(to_store_symbol("ABC"), None);
+        assert_eq!(to_store_symbol("12345"), None);
     }
 }

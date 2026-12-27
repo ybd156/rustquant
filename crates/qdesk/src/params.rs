@@ -9,7 +9,10 @@ use eframe::egui;
 use qcore::{format_date, parse_date, Date, FeeConfig, Metrics, Side};
 use qdata::Store;
 use qdata::db::{DbStatus, ShardInfo};
-use qengine::{run, BacktestConfig, BoardFilter, MarketData, SelectParams, StrategyKind};
+use qengine::{
+    run, run_with_universe, universe_ids, BacktestConfig, BoardFilter, MarketData, SelectParams,
+    StrategyKind,
+};
 
 use crate::analysis::{self, Analytics, BENCH_CODE};
 
@@ -41,6 +44,10 @@ pub struct BtParams {
     pub min_amount_wan: f64,
     pub board_all: bool,
     pub filter: usize,
+    /// 问财选股池名称（空 = 不使用问财池，按 `board_all` 全市场/主板）。
+    pub pool: String,
+    /// 问财选股池代码（派发任务时由 UI 从 `WqState` 回填；非空即启用池内 universe）。
+    pub pool_codes: Vec<String>,
 }
 
 impl BtParams {
@@ -60,6 +67,8 @@ impl BtParams {
             min_amount_wan: 5000.0,
             board_all: false,
             filter: 0,
+            pool: String::new(),
+            pool_codes: Vec::new(),
         }
     }
 
@@ -82,6 +91,10 @@ pub struct ScreenParams {
     pub date: String,
     pub board_all: bool,
     pub min_amount_wan: f64,
+    /// 问财选股池名称（空 = 不使用问财池）。
+    pub pool: String,
+    /// 问财选股池代码（派发任务时由 UI 回填）。
+    pub pool_codes: Vec<String>,
 }
 
 impl ScreenParams {
@@ -93,6 +106,8 @@ impl ScreenParams {
             date: date.to_string(),
             board_all: false,
             min_amount_wan: 5000.0,
+            pool: String::new(),
+            pool_codes: Vec::new(),
         }
     }
 }
@@ -463,6 +478,33 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
             None => format!("基准指数 {} 已载入（收益对比）", BENCH_CODE),
         },
     ));
+    // 问财选股池（外部 universe）：每个调仓日只在该池代码里按策略打分；池内不套用板块/成交额/上市天数/ST 过滤。
+    let mut pool_note = String::new();
+    let universe: Option<std::collections::HashSet<u32>> = if p.pool_codes.is_empty() {
+        None
+    } else {
+        let u = universe_ids(&md, &p.pool_codes);
+        if u.is_empty() {
+            return Err(format!(
+                "问财选股池「{}」的 {} 个代码在行情库中均无匹配（请检查问财查询结果是否含 A 股代码列，或到「问财选股」页重新查询）",
+                p.pool,
+                p.pool_codes.len()
+            ));
+        }
+        logs.push((
+            0,
+            format!(
+                "问财选股池「{}」：{} 个代码，行情库匹配 {} 只；每个调仓日只在该池内按策略打分取前 {}",
+                p.pool,
+                p.pool_codes.len(),
+                u.len(),
+                p.top
+            ),
+        ));
+        pool_note = format!(" · 问财池:{}", p.pool);
+        Some(u)
+    };
+    let pool_mode = universe.is_some();
     let fee = p.fee();
     let cfg = BacktestConfig {
         start,
@@ -471,20 +513,23 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         rebalance_days: p.rebalance.max(1),
         select: SelectParams {
             top_k: p.top,
-            board: if p.board_all {
+            board: if pool_mode || p.board_all {
                 BoardFilter::All
             } else {
                 BoardFilter::MainOnly
             },
-            min_amount: p.min_amount_wan * 10_000.0,
-            min_list_days: 120,
-            exclude_st: true,
+            min_amount: if pool_mode { 0.0 } else { p.min_amount_wan * 10_000.0 },
+            min_list_days: if pool_mode { 0 } else { 120 },
+            exclude_st: !pool_mode,
         },
         fee,
         market_filter: filter,
     };
     let t0 = Instant::now();
-    let res = run(&md, &strategy, &cfg);
+    let res = match &universe {
+        Some(u) => run_with_universe(&md, &strategy, &cfg, Some(u)),
+        None => run(&md, &strategy, &cfg),
+    };
     let bt_secs = t0.elapsed().as_secs_f64();
     let n_symbols = md.symbols.len();
     let n_days = res.dates.len();
@@ -542,7 +587,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         n_days,
         cached,
         label: format!(
-            "{} · 回看{}日 · Top{} · {}日调仓{}",
+            "{} · 回看{}日 · Top{} · {}日调仓{}{}",
             disp,
             p.lookback,
             p.top,
@@ -552,7 +597,8 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
                 2 => " · 沪深300:60",
                 3 => " · 创业板指:20",
                 _ => "",
-            }
+            },
+            pool_note
         ),
         strategy_disp: disp.to_string(),
         start,
@@ -591,18 +637,41 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
             load_secs
         ),
     ));
+    let pool_mode = !p.pool_codes.is_empty();
+    let universe: Option<std::collections::HashSet<u32>> = if pool_mode {
+        let u = universe_ids(&md, &p.pool_codes);
+        if u.is_empty() {
+            return Err(format!(
+                "问财选股池「{}」的 {} 个代码在行情库中均无匹配",
+                p.pool,
+                p.pool_codes.len()
+            ));
+        }
+        logs.push((
+            0,
+            format!(
+                "问财选股池「{}」：{} 个代码，行情库匹配 {} 只",
+                p.pool,
+                p.pool_codes.len(),
+                u.len()
+            ),
+        ));
+        Some(u)
+    } else {
+        None
+    };
     let sp = SelectParams {
         top_k: p.top.max(1),
-        board: if p.board_all {
+        board: if pool_mode || p.board_all {
             BoardFilter::All
         } else {
             BoardFilter::MainOnly
         },
-        min_amount: p.min_amount_wan * 10_000.0,
-        min_list_days: 120,
-        exclude_st: true,
+        min_amount: if pool_mode { 0.0 } else { p.min_amount_wan * 10_000.0 },
+        min_list_days: if pool_mode { 0 } else { 120 },
+        exclude_st: !pool_mode,
     };
-    let targets = strategy.select(&md, date, &sp);
+    let targets = strategy.select_in(&md, date, &sp, universe.as_ref());
     let rows = targets
         .iter()
         .enumerate()
@@ -635,7 +704,17 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
         rows,
         secs: load_secs,
         cached,
-        label: format!("{} · 回看{}日 · Top{}", disp, p.lookback, p.top),
+        label: format!(
+            "{} · 回看{}日 · Top{}{}",
+            disp,
+            p.lookback,
+            p.top,
+            if pool_mode {
+                format!(" · 问财池:{}", p.pool)
+            } else {
+                String::new()
+            }
+        ),
         logs,
     })
 }

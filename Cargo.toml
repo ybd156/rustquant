@@ -8,6 +8,7 @@ members = [
     "crates/qdesk",
     "crates/qrealtime",
     "crates/qths",
+    "crates/qwencai",
 ]
 
 [workspace.package]
