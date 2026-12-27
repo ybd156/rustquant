@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(a.repo, "jyApiZx/thsapi");
         let tag = a.release_tag.unwrap();
         assert!(tag.starts_with('v'));
-        let x64 = a.assets.x64.unwrap();
+        let x64 = a.assets.x64.as_ref().unwrap();
         assert_eq!(x64.sha256.len(), 64);
         assert!(x64.name.contains("x64"));
         assert!(x64.url.contains("/releases/download/"));
@@ -912,10 +912,10 @@ mod tests {
         assert_eq!(t.sdk_sha256.as_deref(), Some(sdk_sha.as_str()));
         let a = c.thsapi.unwrap();
         assert_eq!(a.release_tag.as_deref(), Some("v1.0.7.31"));
-        let x64 = a.assets.x64.unwrap();
+        let x64 = a.assets.x64.as_ref().unwrap();
         assert_eq!(x64.name, "thsapi_1.0.7.31_x64.zip");
         assert_eq!(x64.sha256, "968fc483d5417c50f9c5ef8c9ac1165298613aaa679da87ac34b4d557e8b3f85");
-        assert_eq!(a.assets.x32.unwrap().sha256.len(), 64);
+        assert_eq!(a.assets.x32.as_ref().unwrap().sha256.len(), 64);
         // diff：commit 与 README 指纹变化应被报告；相同清单无变化
         let bundled = UpstreamManifest::bundled().unwrap();
         let mut newm = bundled.clone();
