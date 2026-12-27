@@ -7,3 +7,4 @@ report.json
 /.cache
 *.duckdb
 *.duckdb.wal
+!crates/qths/UPSTREAM.json

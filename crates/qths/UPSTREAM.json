@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-28T03:50:00Z",
+  "ths_trade": {
+    "repo": "luffy953/ths-trade",
+    "branch": "main",
+    "commit": "acb783b1ae7ddc40c5e6c68fdfe212fbbc811a5a",
+    "commit_date": "2026-09-29T12:40:13Z",
+    "commit_message": "Initial commit",
+    "readme_sha256": "a34123b2f4c906113f203dfc101387ab00187faae64b8dd55ba4a000133e1e63",
+    "sdk_sha256": "54b9204fdaba15b8c8a30af8a18d02c14cd1fa7ae0ad9d4955e2899acac4e96c",
+    "gateway_default_url": "http://127.0.0.1:19312",
+    "gateway_distributed_by_author": true,
+    "endpoints": [
+      "GET /v1/health",
+      "POST /v1/buy",
+      "POST /v1/sell",
+      "POST /v1/cancel",
+      "GET /v1/balance",
+      "GET /v1/positions",
+      "GET /v1/entrusts",
+      "GET /v1/deals"
+    ],
+    "checked_at": "2026-12-28T03:50:00Z"
+  },
+  "thsapi": {
+    "repo": "jyApiZx/thsapi",
+    "release_tag": "v1.0.7.31",
+    "published_at": "2026-12-03T11:02:35Z",
+    "assets": {
+      "x64": {
+        "name": "thsapi_1.0.7.31_x64.zip",
+        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.31/thsapi_1.0.7.31_x64.zip",
+        "sha256": "968fc483d5417c50f9c5ef8c9ac1165298613aaa679da87ac34b4d557e8b3f85",
+        "size": 17165964
+      },
+      "x32": {
+        "name": "thsapi_1.0.7.31_x32.zip",
+        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.31/thsapi_1.0.7.31_x32.zip",
+        "sha256": "1044230b5430fe70ac5e7fa2f87bfed52eb5287fe97cbff4bc0da957beb349b8",
+        "size": 17170979
+      }
+    },
+    "checked_at": "2026-12-28T03:50:00Z"
+  }
+}
