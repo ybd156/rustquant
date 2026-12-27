@@ -59,7 +59,7 @@ fn usage() {
                        [--cash 1000000] [--min-amount 50000000]
                        [--board main|all] [--exclude-st true|false]
                        [--min-list-days 120]
-                       [--commission 0.0003] [--stamp 0.0005] [--slippage-bps 5]
+                       [--commission 0.0003] [--commission-min 5] [--stamp 0.0005] [--slippage-bps 5]
                        [--market-filter 000300.SH:20] [--out report.json]
   rustquant screen     [--data-root PATH] [--strategy lowvol] [--lookback 250]
                        [--top 10] [--date YYYY-MM-DD] [--board main|all]
@@ -757,6 +757,7 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
     let d = FeeConfig::default();
     let fee = FeeConfig {
         commission_rate: opt_f64(args, "--commission", d.commission_rate)?,
+        commission_min: opt_f64(args, "--commission-min", d.commission_min)?,
         stamp_duty_rate: opt_f64(args, "--stamp", d.stamp_duty_rate)?,
         slippage_bps: opt_f64(args, "--slippage-bps", d.slippage_bps)?,
         ..d
