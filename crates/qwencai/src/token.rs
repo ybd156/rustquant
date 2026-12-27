@@ -33,9 +33,11 @@ pub fn token_script(hexin_v_js: &str) -> &str {
 
 /// 拼出交给 JS 引擎的完整脚本：DOM 垫片 + token 算法段 + 末尾取 `__hexin_token()` 的值。
 pub fn build_script(hexin_v_js: &str) -> String {
+    // Windows CI 的 checkout 可能把 LF 转成 CRLF，统一成 LF，保证插桩文本匹配与脚本稳定。
+    let prelude = PRELUDE_JS.replace("\r\n", "\n");
+    let slice = token_script(hexin_v_js).replace("\r\n", "\n");
     format!(
-        "{PRELUDE_JS}\n{}\n;__hexin_token();\n",
-        token_script(hexin_v_js)
+        "{prelude}\n{slice}\n;__hexin_token();\n"
     )
 }
 
@@ -44,18 +46,19 @@ pub fn build_script(hexin_v_js: &str) -> String {
 ///
 /// 纯诊断用途：vendor 文本不匹配时对应替换是 no-op，不影响正常路径。
 pub fn instrument_script(script: &str) -> String {
+    let script = script.replace("\r\n", "\n");
     const INIT_CATCH: &str = "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    return n\n                }\n            }";
     const INIT_STEPS: &str = "            function c() {\n                Qn.Init(),\n                    Zn.Init(),\n                    rt.Init(),\n                    et.Init(),\n                    i()\n            }";
     const LS_PROBE: &str = "                if (i = m(),\n                    i)\n                    f = a[65][o];";
 
-    let mut s = script.to_string();
+    let mut s = script;
     s = s.replace(
         INIT_CATCH,
         "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    console.log(\"__hexin_init_error:\" + (n && n.stack ? n.stack : n));\n                    return n\n                }\n            }",
     );
     s = s.replace(
         INIT_STEPS,
-        "            function c() {\n                console.log(\"__hexin_init_step:Qn\");\n                Qn.Init();\n                console.log(\"__hexin_init_step:Zn\");\n                Zn.Init();\n                console.log(\"__hexin_init_step:rt\");\n                rt.Init();\n                console.log(\"__hexin_init_step:et\");\n                et.Init();\n                console.log(\"__hexin_init_step:i\");\n                i();\n                console.log(\"__hexin_init_step:done\");\n            }",
+        "            function c() {\n                var __st = [[\"Qn\", Qn], [\"Zn\", Zn], [\"rt\", rt], [\"et\", et]];\n                for (var __i = 0; __i < __st.length; __i++) {\n                    try {\n                        __st[__i][1].Init();\n                        console.log(\"__hexin_init_ok:\" + __st[__i][0]);\n                    } catch (e) {\n                        console.log(\"__hexin_init_err:\" + __st[__i][0] + \":\" + (e && e.stack ? e.stack : e));\n                        throw e;\n                    }\n                }\n                try {\n                    i();\n                    console.log(\"__hexin_init_ok:i\");\n                } catch (e) {\n                    console.log(\"__hexin_init_err:i:\" + (e && e.stack ? e.stack : e));\n                    throw e;\n                }\n                console.log(\"__hexin_init_ok:done\");\n            }",
     );
     s = s.replace(
         LS_PROBE,
@@ -179,7 +182,7 @@ mod tests {
     fn generates_token_with_instrumented_script() {
         let script = instrument_script(&build_script(HEXIN_V_JS));
         assert!(
-            script.contains("__hexin_init_step:Qn"),
+            script.contains("__hexin_init_ok:"),
             "instrumentation did not apply (vendor text changed?)"
         );
         let t = eval_script(&script).expect("instrumented script should generate a token");
