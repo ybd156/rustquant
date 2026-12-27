@@ -27,6 +27,17 @@
 //!
 //! // 组合：采集一轮并落库（行情/新闻错误隔离）
 //! let report = qrealtime::sync_once(&store, &client, &codes, 50);
+//!
+//! // 政策 / 官方资讯（国务院、证监会、央行、发改委、财政部、沪深交易所、东方财富宏观、财联社）
+//! qrealtime::fetch_policy(30) -> anyhow::Result<Vec<PolicyItem>>   // 分类/标签/关联股/情绪/重要度
+//! qrealtime::fetch_policy_from(&client, PolicySource::GovCn, 30)
+//! qrealtime::classify_item(source, title, content) -> Classification // 规则分类（纯函数）
+//! store.insert_policy(&items)?;   // 主键 hash，幂等忽略重复
+//! store.latest_policy(30)?;       // 最近 N 条（ts 倒序）
+//! store.policy_by_category(Category::Policy, 20)?;
+//! store.policy_by_tag("货币政策", 20)?;
+//! store.policy_by_stock("600519", 20)?;  // 代码归一化后整词匹配
+//! let rep = qrealtime::sync_policy_once(&store, &client, 30);  // 采集一轮政策并落库
 //! ```
 //!
 //! 详细接口实测记录见 crate 内 `README.md`；`time` 模块提供北京时间、交易日/交易时段判断
@@ -38,18 +49,30 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod classify;
 pub mod http;
 pub mod model;
 pub mod news;
+pub mod policy;
 pub mod quotes;
 pub mod store;
 pub mod time;
 
+pub use classify::{
+    classify_category, classify_item, extract_tags, match_stocks, score_importance, score_sentiment,
+    Category, Classification, CATEGORIES, MAX_TAGS,
+};
 pub use http::{HttpClient, HttpConfig};
 pub use model::{content_hash, default_watchlist, normalize_code, NewsItem, Quote, DEFAULT_WATCHLIST};
 pub use news::{
     fetch_news, fetch_news_from, fetch_news_with, parse_cls, parse_eastmoney_news, parse_sina_news,
     NewsSource, NEWS_SOURCES,
+};
+pub use policy::{
+    dedupe_policy, fetch_policy, fetch_policy_from, fetch_policy_with, parse_csrc_list,
+    parse_csrc_policy_list, parse_eastmoney_policy, parse_govcn_policy, parse_mof_list,
+    parse_ndrc_list, parse_pbc_list, parse_sse_list, parse_szse_list, PolicyItem, PolicySource,
+    POLICY_SOURCES,
 };
 pub use quotes::{
     fetch_quotes, fetch_quotes_from, fetch_quotes_with, parse_eastmoney, parse_sina, parse_tencent,
@@ -80,6 +103,40 @@ impl SyncReport {
     pub fn ok(&self) -> bool {
         self.quotes_error.is_none() && self.news_error.is_none()
     }
+}
+
+/// 一轮政策采集的结果摘要（`sync_policy_once` 返回）。
+#[derive(Debug, Default, Clone)]
+pub struct PolicySyncReport {
+    /// 本次抓取到的政策资讯条数（已去重）。
+    pub fetched: usize,
+    /// 新增写入实时库的政策行数（重复 hash 不计）。
+    pub written: usize,
+    /// 抓取或写入错误（若有）。
+    pub error: Option<String>,
+}
+
+impl PolicySyncReport {
+    /// 是否成功（无错误）。
+    pub fn ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// 采集一轮政策资讯 → 增量写入 `store`（错误不 panic，记录在 `PolicySyncReport::error`）。
+pub fn sync_policy_once(store: &RealtimeStore, client: &HttpClient, limit: usize) -> PolicySyncReport {
+    let mut rep = PolicySyncReport::default();
+    match fetch_policy_with(client, limit) {
+        Ok(items) => {
+            rep.fetched = items.len();
+            match store.insert_policy(&items) {
+                Ok(n) => rep.written = n,
+                Err(e) => rep.error = Some(format!("写入政策失败: {e:#}")),
+            }
+        }
+        Err(e) => rep.error = Some(format!("抓取政策失败: {e:#}")),
+    }
+    rep
 }
 
 /// 采集一轮：批量行情 + 实时新闻 → 增量写入 `store`。行情与新闻错误互相隔离。
@@ -134,5 +191,36 @@ mod tests {
         assert!(codes.contains(&"000300.SH".to_string()));
         assert!(codes.contains(&"399006.SZ".to_string()));
         assert_eq!(codes.len(), DEFAULT_WATCHLIST.len());
+    }
+
+    #[test]
+    fn policy_sync_report_ok_flag() {
+        let mut r = PolicySyncReport::default();
+        assert!(r.ok());
+        r.error = Some("x".into());
+        assert!(!r.ok());
+    }
+
+    #[test]
+    fn policy_and_classify_are_re_exported() {
+        let c = classify_item("govcn", "国务院常务会议研究部署", "");
+        assert_eq!(c.category, Category::Policy);
+        assert!(POLICY_SOURCES.contains(&PolicySource::GovCn));
+        assert!(CATEGORIES.contains(&Category::Macro));
+        assert_eq!(MAX_TAGS, 5);
+        // sync_policy_once 在网络不可用（1ms 超时、0 重试）时不 panic：错误被记录在报告中
+        let client = HttpClient::new(HttpConfig {
+            timeout: std::time::Duration::from_millis(1),
+            retries: 0,
+            backoff: std::time::Duration::from_millis(1),
+            ..HttpConfig::default()
+        })
+        .unwrap();
+        let store = RealtimeStore::open_in_memory().unwrap();
+        let rep = sync_policy_once(&store, &client, 5);
+        assert!(!rep.ok());
+        assert_eq!(rep.fetched, 0);
+        assert_eq!(rep.written, 0);
+        assert_eq!(store.policy_count().unwrap(), 0);
     }
 }

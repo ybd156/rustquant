@@ -7,15 +7,32 @@
 //!   ，主键 `(code, ts)`，同一代码同一时间戳重复写入覆盖更新（`INSERT OR REPLACE`）。
 //! - `news(ts, source, id, title, content, url, hash)`，主键 `hash`（FNV-1a 64 内容哈希），
 //!   重复内容 `INSERT OR IGNORE` 幂等忽略。
+//! - `policy(ts, id, source, title, content, url, hash, category, tags, stocks, sentiment,
+//!   sentiment_label, importance, fetched_at)`，主键 `hash`（标题+正文哈希），重复内容幂等忽略；
+//!   `tags` / `stocks` 为逗号分隔字符串（`货币政策,财政政策` / `600519.SH,000858.SZ`）。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use duckdb::{params, Connection};
 
+use crate::classify::Category;
 use crate::model::{normalize_code, NewsItem, Quote};
+use crate::policy::PolicyItem;
 
 pub const REALTIME_DB_FILE: &str = "realtime.duckdb";
+
+/// 逗号分隔字符串 → Vec（过滤空项）。
+fn split_csv(s: Option<&str>) -> Vec<String> {
+    s.map(|v| {
+        v.split(',')
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string())
+            .collect()
+    })
+    .unwrap_or_default()
+}
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS realtime_quotes (
@@ -42,6 +59,22 @@ CREATE TABLE IF NOT EXISTS news (
     content     VARCHAR,
     url         VARCHAR,
     hash        VARCHAR PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS policy (
+    ts              BIGINT NOT NULL,
+    id              VARCHAR NOT NULL,
+    source          VARCHAR NOT NULL,
+    title           VARCHAR,
+    content         VARCHAR,
+    url             VARCHAR,
+    hash            VARCHAR PRIMARY KEY,
+    category        VARCHAR,
+    tags            VARCHAR,
+    stocks          VARCHAR,
+    sentiment       DOUBLE,
+    sentiment_label VARCHAR,
+    importance      INTEGER,
+    fetched_at      BIGINT
 );
 "#;
 
@@ -209,6 +242,169 @@ impl RealtimeStore {
         })
     }
 
+    /// 增量写入政策 / 官方资讯：按 `hash` 主键幂等忽略重复；整批事务化。返回新增行数。
+    ///
+    /// 与 `insert_news` 一致：新增行数用提交前后的 `COUNT(*)` 差值计算。
+    pub fn insert_policy(&self, items: &[PolicyItem]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let before: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM policy", [], |r| r.get(0))?;
+        self.conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = (|| -> Result<()> {
+            let mut stmt = self.conn.prepare(
+                "INSERT OR IGNORE INTO policy \
+                 (ts, id, source, title, content, url, hash, category, tags, stocks, sentiment, sentiment_label, importance, fetched_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for it in items {
+                stmt.execute(params![
+                    it.ts,
+                    it.id,
+                    it.source,
+                    it.title,
+                    it.content,
+                    it.url,
+                    it.hash,
+                    it.category.name(),
+                    it.tags.join(","),
+                    it.stocks.join(","),
+                    it.sentiment,
+                    it.sentiment_label,
+                    it.importance as i32,
+                    it.fetched_at
+                ])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                let after: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM policy", [], |r| r.get(0))?;
+                Ok((after - before).max(0) as usize)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    const POLICY_COLS: &'static str = "ts, id, source, title, content, url, hash, category, tags, stocks, sentiment, sentiment_label, importance, fetched_at";
+
+    fn row_to_policy(row: &duckdb::Row<'_>) -> duckdb::Result<PolicyItem> {
+        let category: Option<String> = row.get(7)?;
+        let tags: Option<String> = row.get(8)?;
+        let stocks: Option<String> = row.get(9)?;
+        Ok(PolicyItem {
+            ts: row.get(0)?,
+            id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            source: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            content: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            hash: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            category: category
+                .as_deref()
+                .and_then(Category::parse)
+                .unwrap_or(Category::Other),
+            tags: split_csv(tags.as_deref()),
+            stocks: split_csv(stocks.as_deref()),
+            sentiment: row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
+            sentiment_label: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            importance: row.get::<_, Option<i32>>(12)?.unwrap_or(0).clamp(0, 100) as u8,
+            fetched_at: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+        })
+    }
+
+    /// 最近 `limit` 条政策资讯（按时间倒序，同时间按 id 倒序）。
+    pub fn latest_policy(&self, limit: usize) -> Result<Vec<PolicyItem>> {
+        let sql = format!(
+            "SELECT {} FROM policy ORDER BY ts DESC, id DESC LIMIT ?",
+            Self::POLICY_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], Self::row_to_policy)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 按分类取最近 `limit` 条。
+    pub fn policy_by_category(&self, category: Category, limit: usize) -> Result<Vec<PolicyItem>> {
+        let sql = format!(
+            "SELECT {} FROM policy WHERE category = ? ORDER BY ts DESC, id DESC LIMIT ?",
+            Self::POLICY_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![category.name(), limit as i64], Self::row_to_policy)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 按主题标签取最近 `limit` 条（`tags` 为逗号分隔列表，整词匹配）。
+    pub fn policy_by_tag(&self, tag: &str, limit: usize) -> Result<Vec<PolicyItem>> {
+        let sql = format!(
+            "SELECT {} FROM policy WHERE ',' || COALESCE(tags, '') || ',' LIKE '%,' || ? || ',%' \
+             ORDER BY ts DESC, id DESC LIMIT ?",
+            Self::POLICY_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![tag, limit as i64], Self::row_to_policy)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 按关联股票取最近 `limit` 条（代码先归一化，如 `600519` → `600519.SH`）。
+    pub fn policy_by_stock(&self, code: &str, limit: usize) -> Result<Vec<PolicyItem>> {
+        let code = normalize_code(code).unwrap_or_else(|_| code.trim().to_string());
+        let sql = format!(
+            "SELECT {} FROM policy WHERE ',' || COALESCE(stocks, '') || ',' LIKE '%,' || ? || ',%' \
+             ORDER BY ts DESC, id DESC LIMIT ?",
+            Self::POLICY_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![code, limit as i64], Self::row_to_policy)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 政策表总行数。
+    pub fn policy_count(&self) -> Result<i64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM policy", [], |r| r.get(0))?;
+        Ok(n)
+    }
+
+    /// 各分类条数（按条数倒序，同数按分类名升序）。
+    pub fn policy_counts_by_category(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COALESCE(category, '其他'), COUNT(*) AS n FROM policy GROUP BY 1 ORDER BY 2 DESC, 1")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// 每个代码最新的一条行情（按代码升序）。
     pub fn latest_quotes(&self) -> Result<Vec<Quote>> {
         let mut stmt = self.conn.prepare(
@@ -316,6 +512,130 @@ mod tests {
             url: format!("https://example.com/{id}"),
             hash: content_hash(title, content),
         }
+    }
+
+    fn policy(
+        id: &str,
+        source: &str,
+        ts: i64,
+        title: &str,
+        category: Category,
+        tags: &[&str],
+        stocks: &[&str],
+    ) -> PolicyItem {
+        PolicyItem {
+            id: id.to_string(),
+            ts,
+            source: source.to_string(),
+            title: title.to_string(),
+            content: format!("{title}的正文"),
+            url: format!("https://example.com/{id}"),
+            hash: content_hash(title, &format!("{title}的正文")),
+            category,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            stocks: stocks.iter().map(|s| s.to_string()).collect(),
+            sentiment: 0.5,
+            sentiment_label: "利好".to_string(),
+            importance: 70,
+            fetched_at: ts + 10,
+        }
+    }
+
+    #[test]
+    fn policy_insert_is_idempotent_and_orders_desc() {
+        let store = RealtimeStore::open_in_memory().unwrap();
+        let a = policy("a", "govcn", 100, "政策A", Category::Policy, &["货币政策"], &[]);
+        let b = policy("b", "pbc", 300, "政策B", Category::Macro, &["货币政策", "财政政策"], &["600519.SH"]);
+        let c = policy("c", "eastmoney", 200, "政策C", Category::Industry, &["人工智能"], &["000858.SZ"]);
+        assert_eq!(store.insert_policy(&[a.clone(), b.clone(), c.clone()]).unwrap(), 3);
+        assert_eq!(store.policy_count().unwrap(), 3);
+
+        // 重复写入（同 hash）被忽略
+        assert_eq!(store.insert_policy(&[a.clone(), b.clone()]).unwrap(), 0);
+        assert_eq!(store.policy_count().unwrap(), 3);
+
+        // 同内容不同 id/来源（哈希相同）也被忽略
+        let dup = policy("z", "other", 999, "政策A", Category::Policy, &[], &[]);
+        assert_eq!(store.insert_policy(&[dup]).unwrap(), 0);
+
+        let latest = store.latest_policy(10).unwrap();
+        assert_eq!(latest.len(), 3);
+        assert_eq!(latest[0].ts, 300);
+        assert_eq!(latest[1].ts, 200);
+        assert_eq!(latest[2].ts, 100);
+        assert_eq!(latest[0].id, "b");
+        assert_eq!(latest[0].source, "pbc");
+        assert_eq!(latest[0].category, Category::Macro);
+        assert_eq!(latest[0].tags, vec!["货币政策".to_string(), "财政政策".to_string()]);
+        assert_eq!(latest[0].stocks, vec!["600519.SH".to_string()]);
+        assert_eq!(latest[0].sentiment, 0.5);
+        assert_eq!(latest[0].sentiment_label, "利好");
+        assert_eq!(latest[0].importance, 70);
+        assert_eq!(latest[0].fetched_at, 310);
+        assert_eq!(latest[0].hash, b.hash);
+
+        let top2 = store.latest_policy(2).unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].ts, 300);
+        assert_eq!(top2[1].ts, 200);
+    }
+
+    #[test]
+    fn policy_filters_by_category_tag_stock() {
+        let store = RealtimeStore::open_in_memory().unwrap();
+        let a = policy("a", "govcn", 100, "政策A", Category::Policy, &["货币政策"], &["600519.SH"]);
+        let b = policy("b", "pbc", 300, "政策B", Category::Macro, &["货币政策", "财政政策"], &["600519.SH", "000858.SZ"]);
+        let c = policy("c", "eastmoney", 200, "政策C", Category::Industry, &["人工智能"], &["000858.SZ"]);
+        store.insert_policy(&[a, b, c]).unwrap();
+
+        let pol = store.policy_by_category(Category::Policy, 10).unwrap();
+        assert_eq!(pol.len(), 1);
+        assert_eq!(pol[0].id, "a");
+        let ind = store.policy_by_category(Category::Industry, 10).unwrap();
+        assert_eq!(ind.len(), 1);
+        assert_eq!(ind[0].id, "c");
+        assert!(store.policy_by_category(Category::Company, 10).unwrap().is_empty());
+
+        // 标签整词匹配："货币政策" 命中 a、b；"财政政策" 只命中 b；"货币" 不算命中
+        let m = store.policy_by_tag("货币政策", 10).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].id, "b");
+        assert_eq!(m[1].id, "a");
+        let f = store.policy_by_tag("财政政策", 10).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].id, "b");
+        assert!(store.policy_by_tag("货币", 10).unwrap().is_empty());
+        assert!(store.policy_by_tag("不存在", 10).unwrap().is_empty());
+
+        // 股票：归一化 600519 → 600519.SH 命中 a、b
+        let s = store.policy_by_stock("600519", 10).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].id, "b");
+        assert_eq!(s[1].id, "a");
+        let s2 = store.policy_by_stock("sz000858", 10).unwrap();
+        assert_eq!(s2.len(), 2);
+        assert_eq!(s2[0].id, "b");
+        assert_eq!(s2[1].id, "c");
+        assert!(store.policy_by_stock("601318", 10).unwrap().is_empty());
+
+        let counts = store.policy_counts_by_category().unwrap();
+        assert_eq!(counts.len(), 3);
+        assert_eq!(counts[0].1, 1);
+        assert!(counts.iter().any(|(c, n)| c == "政策" && *n == 1));
+        assert!(counts.iter().any(|(c, n)| c == "宏观" && *n == 1));
+        assert!(counts.iter().any(|(c, n)| c == "行业" && *n == 1));
+    }
+
+    #[test]
+    fn policy_empty_writes_are_noops() {
+        let store = RealtimeStore::open_in_memory().unwrap();
+        assert_eq!(store.insert_policy(&[]).unwrap(), 0);
+        assert_eq!(store.policy_count().unwrap(), 0);
+        assert!(store.latest_policy(5).unwrap().is_empty());
+        assert!(store.policy_by_category(Category::Policy, 5).unwrap().is_empty());
+        assert!(store.policy_by_tag("货币政策", 5).unwrap().is_empty());
+        assert!(store.policy_by_stock("600519", 5).unwrap().is_empty());
+        assert!(store.policy_counts_by_category().unwrap().is_empty());
     }
 
     #[test]

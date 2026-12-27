@@ -110,6 +110,32 @@ curl -s --max-time 8 -H "Referer: https://finance.sina.com.cn/7x24/" \
 
 去重：三源并发抓取（线程级 `parallel_map`，单源失败隔离），按 `content_hash`（FNV-1a 64，标题 + 去标题前缀正文的规范化文本）与 `(source, id)` 去重，按时间倒序取前 `limit` 条（`limit` 限制在 1..=50）。
 
+### 1.3 政策/财经要闻（10 源，ISO 8601 北京时间）
+
+政策流面向「消息面研究」，统一产出 `PolicyItem`（含分类/标签/个股/情绪/重要度）。各源均用 `curl` 实测，原始响应存为 `tests/data/policy_*.{json,html}` 固定样例：
+
+| 源 | URL | 解析要点 |
+|---|---|---|
+| 中国政府网·最新政策 | `https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json`（需 `Referer: https://www.gov.cn/zhengce/zuixin/`） | JSON 列表，`TITLE / URL / DOCRELPUBTIME` |
+| 证监会·证监会要闻 | `https://www.csrc.gov.cn/csrc/c100027/common_list.shtml` | `<a href="/csrc/c100027/content_XXXX.shtml" title=...>`，日期在锚后 |
+| 证监会·政策文件 | `https://www.csrc.gov.cn/csrc/c100039/common_list.shtml` | 列表在 JS 里用 `var curHref='/csrc/c100028/cXXXX/content.shtml'` 输出，按 `content.shtml` 回退到目录 ID |
+| 央行·沟通交流 | `https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html` | `<td>` 行，`title` 属性为完整标题（锚文本会被截断成「…」），日期 `<span class="hui12">` |
+| 发改委·新闻发布 | `https://www.ndrc.gov.cn/xwdt/xwfb/` | `<li>` 列表，`./202612/t20261225_1410824.html`，日期 `2026/12/25` |
+| 财政部·财政新闻 | `https://www.mof.gov.cn/zhengwuxinxi/caizhengxinwen/` | `<li>` 列表，`title='单引号'`、`&nbsp;` 实体、绝对/相对链接混用 |
+| 上交所·新闻 | `https://www.sse.com.cn/aboutus/mediacenter/hotandd/` | `<dd>` 列表，`<span>日期</span>` 在 `<a>` 之前 |
+| 深交所·新闻 | `https://www.szse.cn/aboutus/trends/news/index.html` | 标题/链接藏在 `<script>` 的 `var curTitle/curHref` 里（含 `//` 注释行需跳过），日期在 `<span class="time">` |
+| 东方财富·政策快讯 | `https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=346&order=1&needInteractData=0&page_index=1&page_size=20&req_trace=...` | JSON `data.list[]`：`code / title / summary / showTime / url`；分类非 政策/宏观 的条目丢弃 |
+
+分类与抽取（`classify.rs`，纯函数、离线可测）：
+
+- `Category`：政策 / 宏观 / 行业 / 公司 / 市场 / 其他；用词典打分（标题权重 ×2）+ 否定词翻转，`classify_category` 给出最高分分类。
+- `extract_tags`：最多 5 个主题标签（货币政策 / 财政政策 / 资本市场监管 / 房地产 / 人工智能 / 汽车 / 医药 / 能源 / 基建 / 数据要素 / 新能源 / 消费 / 汇率 / 外贸 / 就业 / 农业 / 科技 / 电力 …）。
+- `match_stocks`：从标题/正文匹配 A 股简称与公司名（去「股份/集团/科技/银行」等后缀）得到 `600519.SH` 形式的代码。
+- `score_sentiment` → `sentiment`（-1..1）与 `sentiment_label`（利好/偏多/中性/偏空/利空）；`score_importance` → `importance` 0..100。
+- `category`/`tags`/`stocks` 以英文逗号分隔写入 DuckDB；`sentiment` 为 0 或空串在写入时归一化为 `NULL`。
+
+去重：官方源按 URL 归一化出的 `id`（`content_XXXX` / 文件名 / 末段路径），东财按 `code`；同一 URL 仅保留一条；`hash = fnv1a64(source|url|title)` 作为表主键，重复抓取幂等（`INSERT OR IGNORE`）。
+
 ## 2. 公开 API
 
 ```rust
@@ -119,6 +145,12 @@ use qrealtime::{
     HttpClient, HttpConfig, RealtimeStore, default_realtime_db_path,
     sync_once, SyncReport,
     is_trading_session, is_trading_day, market_session,
+    // 政策流
+    Category, Classification, classify_item, classify_category, extract_tags, match_stocks, score_sentiment, score_importance,
+    PolicyItem, PolicySource, POLICY_SOURCES, fetch_policy, fetch_policy_with, fetch_policy_from,
+    parse_govcn_policy, parse_csrc_list, parse_csrc_policy_list, parse_pbc_list, parse_ndrc_list,
+    parse_mof_list, parse_sse_list, parse_szse_list, parse_eastmoney_policy, dedupe_policy,
+    sync_policy_once, PolicySyncReport,
 };
 
 // 行情：批量代码（自选股/指数）
@@ -138,6 +170,15 @@ let latest_news = store.latest_news(20)?;
 
 // 一步组合（错误隔离，失败原因进 SyncReport，不丢已成功的一半）
 let report: SyncReport = sync_once(&store, &HttpClient::default_client(), &qrealtime::default_watchlist(), 20);
+
+// 政策/要闻：10 源并发抓取（单源失败隔离），只保留 政策/宏观 两个分类
+let items: Vec<PolicyItem> = fetch_policy(30)?;
+// PolicyItem { id, ts, source, title, content, url, hash, category, tags, stocks, sentiment, sentiment_label, importance, fetched_at }
+store.insert_policy(&items)?;                       // INSERT OR IGNORE，主键 hash
+let latest = store.latest_policy(20)?;              // 时间倒序
+let monetary = store.policy_by_tag("货币政策", 20)?;
+let by_cat = store.policy_counts_by_category()?;    // [(分类, 条数)]
+let report = sync_policy_once(&store, &HttpClient::default_client(), 30); // PolicySyncReport { fetched, written, error }
 ```
 
 其它辅助：`normalize_code`（`sh600000` / `600000.SH` / 裸 6 位 → `600000.SH`）、`default_watchlist()`（默认 000300.SH、399006.SZ、000001.SH、399001.SZ + 600519.SH、000858.SZ、601318.SH、600036.SH、300750.SZ、000001.SZ）、`parse_eastmoney / parse_tencent / parse_sina`、`parse_cls / parse_eastmoney_news / parse_sina_news`（可离线调用，便于固定样例测试）。
@@ -147,6 +188,7 @@ let report: SyncReport = sync_once(&store, &HttpClient::default_client(), &qreal
 - 库文件：`<workspace>/.cache/db/realtime.duckdb`（与 qdata 的 `meta.duckdb` 同目录；环境变量 `RUSTQUANT_DB` 可覆盖目录，便于隔离测试）。
 - 表 `realtime_quotes(ts, code, name, price, pct, volume, amount, prev_close, open, high, low, source, fetched_at)`，主键 `(code, ts)`。
 - 表 `news(ts, source, id, title, content, url, hash)`，主键 `hash`。
+- 表 `policy(ts, source, id, title, content, url, hash, category, tags, stocks, sentiment, sentiment_label, importance, fetched_at)`，主键 `hash`；查询 `latest_policy(limit)`、`policy_by_category(cat, limit)`、`policy_by_tag(tag, limit)`（`,`||tags||`,` LIKE `%,tag,%`）、`policy_by_stock(code, limit)`、`policy_count()`、`policy_counts_by_category()`。
 - 写入均走事务（`BEGIN` / `COMMIT`，出错 `ROLLBACK`）；提供 `quote_history(code, limit)`、`prune_quotes_before(cutoff_ts)`、`counts()`。
 
 ## 4. 抓取封装
@@ -165,9 +207,10 @@ let report: SyncReport = sync_once(&store, &HttpClient::default_client(), &qreal
 - 哈希与签名：`md5`/`sha1` 标准向量、`fnv1a64` 稳定性、财联社签名串；
 - 时间：北京时间换算（与 Node `Date` 对照值）、`weekday`、交易时段边界（09:14 / 09:15 / 15:05 / 15:06 / 周末 / 节假日）；
 - 存储：内存 DuckDB 建表、行情 upsert 覆盖、新闻幂等写入、最近 N 条排序、prune、空写入；
+- 政策：10 个固定样例的解析（gov.cn JSON、证监会列表/政策、央行 title 属性、发改委/财政部/上交所/深交所列表、东财 JSON）、分类/标签/个股/情绪/重要度、去重与 `limit`、存储幂等与按分类/标签/个股过滤；
 - HTTP：重试/错误隔离/并发保序（本地 mock 闭包，无网络）；
 - 组合：`SyncReport::ok()` 语义、`default_watchlist()` 重导出（含 000300.SH / 399006.SZ）。
 
 ## 6. CI
 
-只通过 GitHub Actions 编译（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`），本机不执行 `cargo`。
+推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（68 个单测，不依赖网络）。
