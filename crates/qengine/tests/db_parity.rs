@@ -48,9 +48,16 @@ fn db_matches_parquet() {
     let end = 20250630;
     let index_codes = vec!["000300.SH".to_string()];
 
-    let tmp = std::env::temp_dir().join(format!("rustquant-db-parity-{}.duckdb", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let md_db = MarketData::load_from_db_path(&store, &tmp, start, end, &index_codes)
+    let tmp = std::env::temp_dir().join(format!("rustquant-db-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db = qdata::db::Db::open(&tmp).expect("分片库初始化失败");
+    db.sync_datasets(
+        &store,
+        &["daily", "limits", "mv", "adj", "st", "master", "calendar", "index_daily"],
+        |_| {},
+    )
+    .expect("分片库同步失败");
+    let md_db = MarketData::load_from_db(&db, start, end, &index_codes)
         .expect("DuckDB 路径载入失败");
     let md_pq = MarketData::load_parquet(&store, start, end, &index_codes)
         .expect("Parquet 路径载入失败");
@@ -160,7 +167,7 @@ fn db_matches_parquet() {
         );
     }
 
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
     eprintln!(
         "db_matches_parquet 通过：{} 只标的，{} 个交易日",
         md_db.symbols.len(),

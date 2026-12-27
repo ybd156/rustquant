@@ -1,229 +1,70 @@
-//! DuckDB 本地列式缓存库（从 quant_data_v2 原始 Parquet 派生，原始数据只读不写）。
+//! 分片 DuckDB 本地列式缓存库（从原始 Parquet 派生，原始数据只读不写）。
 //!
-//! 设计目标：
-//! - 性能：向量化扫描 + Arrow 零拷贝导出，载入全市场 4~5 年日线约 1 秒内；
-//! - 占用少：列式 + 压缩（date/sym 排序后压缩率很高），单文件；
-//! - 容易迁移：单个 `.duckdb` 文件，可整体拷贝；也可随时从原始 Parquet 重建（几秒）；
-//! - 增量：按源文件 (size, mtime) 指纹只重导变化的年份/表。
+//! 设计：
+//! - **分片**：每个分片是一个独立的 `.duckdb` 文件，单文件 ≤ 100 MiB（`MAX_SHARD_BYTES`）；
+//!   大表按年份 / 月份 / 源文件切分，单个分片仍超限时再按行拆成 `__pNN` 多片。
+//! - **元数据**：`meta.duckdb` 保存 schema 版本、源文件指纹、分片目录、符号表、证券主表。
+//! - **可迁移**：整个缓存目录可整体拷贝；也可随时从原始 Parquet 增量重建。
+//! - **增量**：按源文件 (size, mtime) 指纹只重导变化的分片。
 //!
-//! 默认路径：`<rustquant>/.cache/quant.duckdb`（可用环境变量 `RUSTQUANT_DB` 覆盖）。
+//! 默认目录：`<rustquant>/.cache/db`（可用环境变量 `RUSTQUANT_DB` 覆盖）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use duckdb::arrow::array::{Array, Float64Array, Int32Array};
 use duckdb::arrow::record_batch::RecordBatch;
-use duckdb::Connection;
+use duckdb::{AccessMode, Config, Connection};
 use qcore::{Date, Limit};
 
 use crate::Store;
 
 /// 库结构版本；变化时整库重建。
-pub const SCHEMA_VERSION: &str = "1";
-
-const TABLES: &[&str] = &[
-    "meta",
-    "source_files",
-    "symbols",
-    "master",
+pub const SCHEMA_VERSION: &str = "2";
+/// 单个分片文件大小上限（100 MiB）。
+pub const MAX_SHARD_BYTES: u64 = 100 * 1024 * 1024;
+/// 回测 / 选股 / 桌面端自动同步所需的核心数据集（不含分钟线、新闻等大表）。
+pub const CORE_DATASETS: &[&str] = &[
     "daily",
     "limits",
     "mv",
-    "st",
     "adj",
-    "index_daily",
+    "st",
+    "master",
     "calendar",
+    "index_daily",
 ];
 
-const DDL: &str = r#"
+const META_FILE: &str = "meta.duckdb";
+
+const META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(k VARCHAR PRIMARY KEY, v VARCHAR);
-CREATE TABLE IF NOT EXISTS source_files(path VARCHAR PRIMARY KEY, size BIGINT, mtime BIGINT);
+CREATE TABLE IF NOT EXISTS source_files(rel VARCHAR PRIMARY KEY, size BIGINT, mtime BIGINT, dataset VARCHAR, part_key VARCHAR, shard VARCHAR);
+CREATE TABLE IF NOT EXISTS shards(logical VARCHAR, part_name VARCHAR, dataset VARCHAR, part_key VARCHAR, row_count BIGINT, bytes BIGINT);
 CREATE TABLE IF NOT EXISTS symbols(sym INTEGER PRIMARY KEY, symbol VARCHAR);
 CREATE TABLE IF NOT EXISTS master(symbol VARCHAR PRIMARY KEY, list_date INTEGER, delist_date INTEGER);
-CREATE TABLE IF NOT EXISTS daily(date INTEGER, sym INTEGER, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, amount DOUBLE);
-CREATE TABLE IF NOT EXISTS limits(date INTEGER, sym INTEGER, up DOUBLE, down DOUBLE);
-CREATE TABLE IF NOT EXISTS mv(date INTEGER, sym INTEGER, total_mv DOUBLE);
-CREATE TABLE IF NOT EXISTS st(sym INTEGER, start_date INTEGER, end_date INTEGER);
-CREATE TABLE IF NOT EXISTS adj(sym INTEGER, date INTEGER, factor DOUBLE);
-CREATE TABLE IF NOT EXISTS index_daily(code VARCHAR, date INTEGER, close DOUBLE);
-CREATE TABLE IF NOT EXISTS calendar(date INTEGER);
 "#;
 
-/// 默认数据库路径（`RUSTQUANT_DB` 优先）。
-///
-/// 与启动目录无关：只要能从工作目录、程序目录或数据目录定位到 rustquant 工作区，
-/// 缓存库就固定落在 `<工作区>/.cache/quant.duckdb`，避免双击 exe 时另建一份缓存。
-pub fn default_db_path() -> PathBuf {
-    if let Ok(p) = std::env::var("RUSTQUANT_DB") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Some(ws) = qcore::workspace_root() {
-        return ws.join(".cache").join("quant.duckdb");
-    }
-    #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("RustQuant").join("quant.duckdb");
-    }
-    std::env::temp_dir().join("rustquant").join("quant.duckdb")
+// ---------------------------------------------------------------------------
+// 公共类型
+// ---------------------------------------------------------------------------
+
+/// 元数据库 + 分片文件所在目录。
+pub struct Db {
+    pub dir: PathBuf,
+    meta: Connection,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Daily,
-    Limits,
-    Mv,
-    Adj,
-    Index,
-    St,
-    Master,
-    Calendar,
-}
-
-#[derive(Clone, Debug)]
-struct SrcFile {
-    rel: String,
-    kind: Kind,
-    year: Option<i32>,
-    code: Option<String>,
-    size: i64,
-    mtime: i64,
-    path: PathBuf,
-}
-
-fn file_meta(path: &Path) -> Option<(i64, i64)> {
-    let md = std::fs::metadata(path).ok()?;
-    let size = md.len() as i64;
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    Some((size, mtime))
-}
-
-fn list_parquet(dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with(".parquet") && !name.contains('(') {
-                out.push((name, e.path()));
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-fn collect_source_files(store: &Store) -> Vec<SrcFile> {
-    let mut out = Vec::new();
-    let mut push = |rel: String, kind: Kind, year: Option<i32>, code: Option<String>, path: PathBuf| {
-        if let Some((size, mtime)) = file_meta(&path) {
-            out.push(SrcFile {
-                rel,
-                kind,
-                year,
-                code,
-                size,
-                mtime,
-                path,
-            });
-        }
-    };
-
-    let root = &store.root;
-    for (name, path) in list_parquet(&root.join("stock/1d")) {
-        let year = name.trim_end_matches(".parquet").parse::<i32>().ok();
-        if year.is_some() {
-            push(format!("stock/1d/{name}"), Kind::Daily, year, None, path);
-        }
-    }
-    for (name, path) in list_parquet(&root.join("reference/price_limits")) {
-        let year = name.trim_end_matches(".parquet").parse::<i32>().ok();
-        if year.is_some() {
-            push(format!("reference/price_limits/{name}"), Kind::Limits, year, None, path);
-        }
-    }
-    for (name, path) in list_parquet(&root.join("reference/share_capital_daily")) {
-        let year = name.trim_end_matches(".parquet").parse::<i32>().ok();
-        if year.is_some() {
-            push(format!("reference/share_capital_daily/{name}"), Kind::Mv, year, None, path);
-        }
-    }
-    for (name, path) in list_parquet(&root.join("stock/adj_factor")) {
-        let year = name.trim_end_matches(".parquet").parse::<i32>().ok();
-        if year.is_some() {
-            push(format!("stock/adj_factor/{name}"), Kind::Adj, year, None, path);
-        }
-    }
-    for (name, path) in list_parquet(&root.join("index/1d")) {
-        let code = name.trim_end_matches(".parquet").to_string();
-        push(format!("index/1d/{name}"), Kind::Index, None, Some(code), path);
-    }
-    for (rel, kind) in [
-        ("reference/st_history.parquet", Kind::St),
-        ("reference/securities_master.parquet", Kind::Master),
-        ("reference/trade_calendar.parquet", Kind::Calendar),
-    ] {
-        push(rel.to_string(), kind, None, None, root.join(rel));
-    }
-    out
-}
-
-/// 日线列式批次（sym 为库内整数 id）。
-#[derive(Default, Debug)]
-pub struct DbDaily {
-    pub sym: Vec<i32>,
-    pub date: Vec<i32>,
-    pub open: Vec<f64>,
-    pub high: Vec<f64>,
-    pub low: Vec<f64>,
-    pub close: Vec<f64>,
-    pub volume: Vec<f64>,
-    pub amount: Vec<f64>,
-}
-
-#[derive(Default, Debug)]
-pub struct DbLimits {
-    pub sym: Vec<i32>,
-    pub date: Vec<i32>,
-    /// NaN 表示空。
-    pub up: Vec<f64>,
-    pub down: Vec<f64>,
-}
-
-#[derive(Default, Debug)]
-pub struct DbMv {
-    pub sym: Vec<i32>,
-    pub date: Vec<i32>,
-    pub mv: Vec<f64>,
-}
-
-#[derive(Default, Debug)]
-pub struct DbAdj {
-    pub sym: Vec<i32>,
-    pub date: Vec<i32>,
-    pub factor: Vec<f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct DbSymbol {
-    pub sym: i32,
-    pub symbol: String,
-    pub list_date: Option<Date>,
-    pub delist_date: Option<Date>,
-}
-
+/// 分片库状态（`rustquant data status`）。
 #[derive(Clone, Debug)]
 pub struct DbStatus {
     pub path: PathBuf,
     pub exists: bool,
     pub bytes: u64,
+    pub shard_files: usize,
+    pub max_shard_bytes: u64,
     pub schema_version: Option<String>,
     pub synced: bool,
     pub changed_files: usize,
@@ -233,382 +74,1080 @@ pub struct DbStatus {
     pub rows: Vec<(String, i64)>,
 }
 
+/// 一次同步的结果。
 #[derive(Clone, Debug, Default)]
 pub struct SyncReport {
     pub total_files: usize,
     pub changed_files: usize,
+    pub shards_rebuilt: usize,
     pub imported: Vec<String>,
     pub elapsed_ms: u128,
     pub db_bytes: u64,
+    pub shard_files: usize,
+    pub max_shard_bytes: u64,
 }
 
-pub struct Db {
-    conn: Connection,
-    pub path: PathBuf,
+/// 单个分片文件信息（`rustquant data shards`）。
+#[derive(Clone, Debug)]
+pub struct ShardInfo {
+    pub logical: String,
+    pub part: String,
+    pub dataset: String,
+    pub part_key: String,
+    pub rows: i64,
+    pub bytes: u64,
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct DbSymbol {
+    pub sym: i32,
+    pub symbol: String,
+    pub list_date: Option<Date>,
+    pub delist_date: Option<Date>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbDaily {
+    pub sym: Vec<i32>,
+    pub date: Vec<Date>,
+    pub open: Vec<f64>,
+    pub high: Vec<f64>,
+    pub low: Vec<f64>,
+    pub close: Vec<f64>,
+    pub volume: Vec<f64>,
+    pub amount: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbLimits {
+    pub sym: Vec<i32>,
+    pub date: Vec<Date>,
+    pub up: Vec<f64>,
+    pub down: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbMv {
+    pub sym: Vec<i32>,
+    pub date: Vec<Date>,
+    pub mv: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbAdj {
+    pub sym: Vec<i32>,
+    pub date: Vec<Date>,
+    pub factor: Vec<f64>,
+}
+
+/// 默认分片库目录：`<workspace>/.cache/db`。
+pub fn default_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("RUSTQUANT_DB") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    qcore::workspace_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".cache")
+        .join("db")
+}
+
+/// 分片库是否已经建立（存在 meta.duckdb）。
+pub fn exists(dir: &Path) -> bool {
+    dir.join(META_FILE).is_file()
+}
+
+// ---------------------------------------------------------------------------
+// 源文件清单
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ds {
+    Daily,
+    Limits,
+    Mv,
+    Adj,
+    IndexDaily,
+    Index1m,
+    Stock1m,
+    St,
+    Master,
+    Calendar,
+    NameHistory,
+    ShareCapital,
+    Suspensions,
+    ShareholderTrades,
+    ShareUnlock,
+    Chip,
+    SwMember2014,
+    SwMember2021,
+    BseCodeMap,
+    Gaps,
+    CbDaily,
+    EtfDaily,
+    FinQuarterly,
+    NewsFlash,
+    NewsHeadlines,
+    NewsAnnouncements,
+    NewsCctv,
+}
+
+impl Ds {
+    fn name(self) -> &'static str {
+        match self {
+            Ds::Daily => "daily",
+            Ds::Limits => "limits",
+            Ds::Mv => "mv",
+            Ds::Adj => "adj",
+            Ds::IndexDaily => "index_daily",
+            Ds::Index1m => "index_1m",
+            Ds::Stock1m => "stock_1m",
+            Ds::St => "st",
+            Ds::Master => "master",
+            Ds::Calendar => "calendar",
+            Ds::NameHistory => "name_history",
+            Ds::ShareCapital => "share_capital",
+            Ds::Suspensions => "suspensions",
+            Ds::ShareholderTrades => "shareholder_trades",
+            Ds::ShareUnlock => "share_unlock",
+            Ds::Chip => "chip",
+            Ds::SwMember2014 => "sw_member_2014",
+            Ds::SwMember2021 => "sw_member_2021",
+            Ds::BseCodeMap => "bse_code_map",
+            Ds::Gaps => "gaps",
+            Ds::CbDaily => "cb_daily",
+            Ds::EtfDaily => "etf_daily",
+            Ds::FinQuarterly => "fin_quarterly",
+            Ds::NewsFlash => "news_flash",
+            Ds::NewsHeadlines => "news_headlines",
+            Ds::NewsAnnouncements => "news_announcements",
+            Ds::NewsCctv => "news_cctv",
+        }
+    }
+
+    fn needs_symbols(self) -> bool {
+        matches!(self, Ds::Daily | Ds::Limits | Ds::Mv | Ds::Adj | Ds::St)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SrcFile {
+    rel: String,
+    ds: Ds,
+    part_key: String,
+    shard: String,
+    path: PathBuf,
+    size: i64,
+    mtime: i64,
+}
+
+#[derive(Clone, Debug)]
+struct PartInfo {
+    stem: String,
+    rows: i64,
+    bytes: u64,
+}
+
+fn file_meta(path: &Path) -> Option<(i64, i64)> {
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some((md.len() as i64, mtime))
+}
+
+/// 列出目录下的 `*.parquet` 文件（文件名, 绝对路径），按文件名排序。
+fn list_parquet(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".parquet") {
+                out.push((name, e.path()));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn news_root(store: &Store) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RUSTQUANT_NEWS_ROOT") {
+        let pb = PathBuf::from(p.trim());
+        if !p.trim().is_empty() && pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let p = store.root.parent()?.join("A股财经新闻语料库");
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn collect_source_files(store: &Store) -> Vec<SrcFile> {
+    let mut out: Vec<SrcFile> = Vec::new();
+    let root = store.root.clone();
+    {
+        let mut push = |rel: String, ds: Ds, part_key: String, shard: String, path: PathBuf| {
+            if let Some((size, mtime)) = file_meta(&path) {
+                out.push(SrcFile {
+                    rel,
+                    ds,
+                    part_key,
+                    shard,
+                    path,
+                    size,
+                    mtime,
+                });
+            }
+        };
+
+        // ---- quant_data_v2 ----
+        for (name, path) in list_parquet(&root.join("stock/1d")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/stock/1d/{name}"),
+                    Ds::Daily,
+                    y.to_string(),
+                    format!("daily__{y}"),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("reference/price_limits")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/reference/price_limits/{name}"),
+                    Ds::Limits,
+                    y.to_string(),
+                    format!("limits__{y}"),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("reference/share_capital_daily")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/reference/share_capital_daily/{name}"),
+                    Ds::Mv,
+                    y.to_string(),
+                    format!("mv__{y}"),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("stock/adj_factor")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/stock/adj_factor/{name}"),
+                    Ds::Adj,
+                    y.to_string(),
+                    format!("adj__{y}"),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("index/1d")) {
+            let code = name.trim_end_matches(".parquet").to_string();
+            push(
+                format!("quant/index/1d/{name}"),
+                Ds::IndexDaily,
+                code.clone(),
+                "index_daily".to_string(),
+                path,
+            );
+        }
+        // index/1m/<code>/<year>.parquet
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(root.join("index/1m")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    dirs.push((e.file_name().to_string_lossy().to_string(), e.path()));
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (code, d) in dirs {
+            for (name, path) in list_parquet(&d) {
+                if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                    push(
+                        format!("quant/index/1m/{code}/{name}"),
+                        Ds::Index1m,
+                        format!("{code}|{y}"),
+                        format!("index_1m__{code}__{y}"),
+                        path,
+                    );
+                }
+            }
+        }
+        // stock/1m/<year>/<year>-<mm>.part-NN.parquet
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(root.join("stock/1m")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    dirs.push((e.file_name().to_string_lossy().to_string(), e.path()));
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (year, d) in dirs {
+            for (name, path) in list_parquet(&d) {
+                let stem = name.trim_end_matches(".parquet").to_string();
+                let month = stem.split('.').next().unwrap_or("").to_string();
+                push(
+                    format!("quant/stock/1m/{year}/{name}"),
+                    Ds::Stock1m,
+                    month.clone(),
+                    format!("stock_1m__{stem}"),
+                    path,
+                );
+            }
+        }
+        // 单文件参考表
+        for (rel, ds, shard) in [
+            ("reference/st_history.parquet", Ds::St, "st"),
+            ("reference/securities_master.parquet", Ds::Master, "master"),
+            ("reference/trade_calendar.parquet", Ds::Calendar, "calendar"),
+            ("reference/name_history.parquet", Ds::NameHistory, "name_history"),
+            ("reference/share_capital.parquet", Ds::ShareCapital, "share_capital"),
+            ("reference/suspensions.parquet", Ds::Suspensions, "suspensions"),
+            (
+                "reference/shareholder_trades.parquet",
+                Ds::ShareholderTrades,
+                "shareholder_trades",
+            ),
+            ("reference/sw_member_2014.parquet", Ds::SwMember2014, "sw_member_2014"),
+            ("reference/sw_member_2021.parquet", Ds::SwMember2021, "sw_member_2021"),
+            ("reference/bse_code_map.parquet", Ds::BseCodeMap, "bse_code_map"),
+        ] {
+            push(
+                format!("quant/{rel}"),
+                ds,
+                String::new(),
+                shard.to_string(),
+                root.join(rel),
+            );
+        }
+        // gaps：两个文件合并到一个分片
+        for (name, path) in list_parquet(&root.join("reference")) {
+            if name.starts_with("stock_1m_gaps") {
+                push(
+                    format!("quant/reference/{name}"),
+                    Ds::Gaps,
+                    String::new(),
+                    "gaps".to_string(),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("reference/share_unlock_schedule")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/reference/share_unlock_schedule/{name}"),
+                    Ds::ShareUnlock,
+                    y.to_string(),
+                    format!("share_unlock__{y}"),
+                    path,
+                );
+            }
+        }
+        for (name, path) in list_parquet(&root.join("reference/chip_distribution_daily")) {
+            if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                push(
+                    format!("quant/reference/chip_distribution_daily/{name}"),
+                    Ds::Chip,
+                    y.to_string(),
+                    format!("chip__{y}"),
+                    path,
+                );
+            }
+        }
+        // ext_data
+        for (name, path) in list_parquet(&root.join("ext_data/cb/1d")) {
+            push(
+                format!("quant/ext_data/cb/1d/{name}"),
+                Ds::CbDaily,
+                String::new(),
+                "cb_daily".to_string(),
+                path,
+            );
+        }
+        for (name, path) in list_parquet(&root.join("ext_data/etf/1d")) {
+            push(
+                format!("quant/ext_data/etf/1d/{name}"),
+                Ds::EtfDaily,
+                String::new(),
+                "etf_daily".to_string(),
+                path,
+            );
+        }
+        push(
+            "quant/ext_data/fin/fin_quarterly.parquet".to_string(),
+            Ds::FinQuarterly,
+            String::new(),
+            "fin_quarterly".to_string(),
+            root.join("ext_data/fin/fin_quarterly.parquet"),
+        );
+
+        // ---- 新闻语料库 ----
+        if let Some(nr) = news_root(store) {
+            let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(nr.join("flash_news")) {
+                for e in rd.flatten() {
+                    if e.path().is_dir() {
+                        dirs.push((e.file_name().to_string_lossy().to_string(), e.path()));
+                    }
+                }
+            }
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (year, d) in dirs {
+                for (name, path) in list_parquet(&d) {
+                    let stem = name.trim_end_matches(".parquet").to_string();
+                    push(
+                        format!("news/flash_news/{year}/{name}"),
+                        Ds::NewsFlash,
+                        stem.clone(),
+                        format!("news_flash__{stem}"),
+                        path,
+                    );
+                }
+            }
+            for (sub, ds, prefix) in [
+                ("headlines", Ds::NewsHeadlines, "news_headlines"),
+                ("announcements", Ds::NewsAnnouncements, "news_announcements"),
+                ("cctv_news", Ds::NewsCctv, "news_cctv"),
+            ] {
+                for (name, path) in list_parquet(&nr.join(sub)) {
+                    if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+                        push(
+                            format!("news/{sub}/{name}"),
+                            ds,
+                            y.to_string(),
+                            format!("{prefix}__{y}"),
+                            path,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 只收集核心数据集（CORE_DATASETS）的源文件，跳过年份/分钟/新闻等大量无关目录，
+/// 用于回测/选股启动时的核心同步与状态检查，避免每次全量扫描。
+fn collect_core_source_files(store: &Store) -> Vec<SrcFile> {
+    let mut out: Vec<SrcFile> = Vec::new();
+    let root = store.root.clone();
+    let mut push = |rel: String, ds: Ds, part_key: String, shard: String, path: PathBuf| {
+        if let Some((size, mtime)) = file_meta(&path) {
+            out.push(SrcFile {
+                rel,
+                ds,
+                part_key,
+                shard,
+                path,
+                size,
+                mtime,
+            });
+        }
+    };
+    for (name, path) in list_parquet(&root.join("stock/1d")) {
+        if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+            push(
+                format!("quant/stock/1d/{name}"),
+                Ds::Daily,
+                y.to_string(),
+                format!("daily__{y}"),
+                path,
+            );
+        }
+    }
+    for (name, path) in list_parquet(&root.join("reference/price_limits")) {
+        if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+            push(
+                format!("quant/reference/price_limits/{name}"),
+                Ds::Limits,
+                y.to_string(),
+                format!("limits__{y}"),
+                path,
+            );
+        }
+    }
+    for (name, path) in list_parquet(&root.join("reference/share_capital_daily")) {
+        if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+            push(
+                format!("quant/reference/share_capital_daily/{name}"),
+                Ds::Mv,
+                y.to_string(),
+                format!("mv__{y}"),
+                path,
+            );
+        }
+    }
+    for (name, path) in list_parquet(&root.join("stock/adj_factor")) {
+        if let Ok(y) = name.trim_end_matches(".parquet").parse::<i32>() {
+            push(
+                format!("quant/stock/adj_factor/{name}"),
+                Ds::Adj,
+                y.to_string(),
+                format!("adj__{y}"),
+                path,
+            );
+        }
+    }
+    for (name, path) in list_parquet(&root.join("index/1d")) {
+        let code = name.trim_end_matches(".parquet").to_string();
+        push(
+            format!("quant/index/1d/{name}"),
+            Ds::IndexDaily,
+            code.clone(),
+            "index_daily".to_string(),
+            path,
+        );
+    }
+    for (rel, ds, shard) in [
+        ("reference/st_history.parquet", Ds::St, "st"),
+        ("reference/securities_master.parquet", Ds::Master, "master"),
+        ("reference/trade_calendar.parquet", Ds::Calendar, "calendar"),
+    ] {
+        push(
+            format!("quant/{rel}"),
+            ds,
+            String::new(),
+            shard.to_string(),
+            root.join(rel),
+        );
+    }
+    out
+}
+
+/// 核心源文件的轻量指纹（只列核心目录，不遍历整棵数据树）。
+fn core_source_sig(store: &Store) -> String {
+    let mut files = collect_core_source_files(store);
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    for f in &files {
+        mix(f.rel.as_bytes());
+        mix(b"|");
+        mix(f.size.to_le_bytes().as_slice());
+        mix(b"|");
+        mix(f.mtime.to_le_bytes().as_slice());
+        mix(b";");
+    }
+    format!("{:016x}:{}", h, files.len())
+}
+
+// ---------------------------------------------------------------------------
+// SQL 小工具
+// ---------------------------------------------------------------------------
+
+fn sql_str(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn sql_path(p: &Path) -> String {
+    sql_str(&p.to_string_lossy().replace('\\', "/"))
+}
+
+fn parquet_list(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        return format!("read_parquet('{}')", sql_path(&paths[0]));
+    }
+    let items: Vec<String> = paths.iter().map(|p| format!("'{}'", sql_path(p))).collect();
+    format!("read_parquet([{}])", items.join(", "))
+}
+
+fn open_ro(path: &Path) -> Result<Connection> {
+    let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+    Connection::open_with_flags(path, cfg)
+        .with_context(|| format!("无法打开分片 {}", path.display()))
+}
+
+/// 判断 DuckDB 错误是否属于多进程文件锁竞争（可重试）。
+fn is_lock_err(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_lowercase();
+    s.contains("lock")
+        || s.contains("使用此文件")
+        || s.contains("另一个程序")
+        || s.contains("busy")
+        || s.contains("conflict")
+}
+
+fn count_rows(path: &Path) -> Result<i64> {
+    let conn = open_ro(path)?;
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM data", [], |r| r.get(0))?;
+    Ok(n)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn to_ymd(d: Date) -> i32 {
+    let (y, m, dd) = qcore::civil_from_days(d);
+    y * 10000 + m as i32 * 100 + dd as i32
+}
+
+fn from_ymd(v: i32) -> Date {
+    let (y, m, d) = (v / 10000, (v / 100) % 100, v % 100);
+    qcore::days_from_civil(y, m as u32, d as u32)
+}
+
+/// ST 区间的「至今」哨兵：999999 原样保留，其余按 YYYYMMDD 解析。
+fn st_end(v: i32) -> Date {
+    if v == 999999 {
+        999999
+    } else {
+        from_ymd(v)
+    }
+}
+
+fn col_i32(batch: &RecordBatch, name: &str) -> Result<Vec<i32>> {
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| anyhow!("缺少列 {name}"))?;
+    let arr = col
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| anyhow!("列 {name} 不是 Int32"))?;
+    Ok((0..arr.len())
+        .map(|i| if arr.is_null(i) { 0 } else { arr.value(i) })
+        .collect())
+}
+
+fn extend_f64(batch: &RecordBatch, name: &str, out: &mut Vec<f64>) -> Result<()> {
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| anyhow!("缺少列 {name}"))?;
+    let arr = col
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| anyhow!("列 {name} 不是 Float64"))?;
+    for i in 0..arr.len() {
+        out.push(if arr.is_null(i) { f64::NAN } else { arr.value(i) });
+    }
+    Ok(())
+}
+
+fn col_f64(batch: &RecordBatch, name: &str) -> Result<Vec<f64>> {
+    let mut v = Vec::new();
+    extend_f64(batch, name, &mut v)?;
+    Ok(v)
+}
+
+fn decode_daily(batch: &RecordBatch, out: &mut DbDaily) -> Result<()> {
+    out.sym.extend_from_slice(&col_i32(batch, "sym")?);
+    out.date.extend_from_slice(&col_i32(batch, "date")?);
+    out.open.extend_from_slice(&col_f64(batch, "open")?);
+    out.high.extend_from_slice(&col_f64(batch, "high")?);
+    out.low.extend_from_slice(&col_f64(batch, "low")?);
+    out.close.extend_from_slice(&col_f64(batch, "close")?);
+    out.volume.extend_from_slice(&col_f64(batch, "volume")?);
+    out.amount.extend_from_slice(&col_f64(batch, "amount")?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Db 实现
+// ---------------------------------------------------------------------------
 
 impl Db {
-    /// 打开（不存在则创建）并确保表结构就绪。
-    pub fn open(path: &Path) -> Result<Db> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建缓存目录 {}", parent.display()))?;
-        }
-        let conn = Connection::open(path)
-            .with_context(|| format!("无法打开 DuckDB 库 {}", path.display()))?;
+    /// 打开（必要时初始化）分片库目录。
+    pub fn open(dir: &Path) -> Result<Db> {
+        std::fs::create_dir_all(dir).with_context(|| format!("无法创建缓存目录 {}", dir.display()))?;
+        let meta_path = dir.join(META_FILE);
+        let conn = Connection::open(&meta_path)
+            .with_context(|| format!("无法打开元数据库 {}", meta_path.display()))?;
         conn.execute_batch("SET TimeZone='UTC';")?;
         let db = Db {
-            conn,
-            path: path.to_path_buf(),
+            dir: dir.to_path_buf(),
+            meta: conn,
         };
         db.ensure_schema()?;
         Ok(db)
     }
 
-    fn get_meta(&self, key: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare("SELECT v FROM meta WHERE k = ?")?;
-        let mut rows = stmt.query_map([key], |r| r.get::<_, String>(0))?;
-        match rows.next() {
-            Some(v) => Ok(Some(v?)),
-            None => Ok(None),
-        }
+    fn meta_path(&self) -> PathBuf {
+        self.dir.join(META_FILE)
     }
 
-    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM meta WHERE k = ?", [key])?;
-        self.conn.execute("INSERT INTO meta(k, v) VALUES (?, ?)", [key, value])?;
-        Ok(())
+    /// 只读打开已存在的分片库（不创建、不初始化、不持有写锁，支持多进程并发只读）。
+    pub fn open_readonly(dir: &Path) -> Result<Db> {
+        let meta_path = dir.join(META_FILE);
+        if !meta_path.exists() {
+            bail!("分片库尚未建立: {}", dir.display());
+        }
+        let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+        let conn = Connection::open_with_flags(&meta_path, cfg)
+            .with_context(|| format!("无法只读打开元数据库 {}", meta_path.display()))?;
+        Ok(Db {
+            dir: dir.to_path_buf(),
+            meta: conn,
+        })
+    }
+
+    /// 快速判断核心库是否需要同步：只比较库内记录的版本与 manifest 版本，不扫描源文件。
+    pub fn needs_sync_fast(&self, store: &Store) -> bool {
+        if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
+            return true;
+        }
+        let cur = match store.manifest_version() {
+            Ok(v) => v,
+            Err(_) => return true,
+        };
+        if self.get_meta("raw_version").ok().flatten().as_deref() != Some(cur.as_str()) {
+            return true;
+        }
+        // 核心源文件指纹：只列核心目录，避免每次全量遍历；源文件变化但 manifest 未变也能发现
+        let sig = core_source_sig(store);
+        self.get_meta("core_sig").ok().flatten().as_deref() != Some(sig.as_str())
+    }
+
+    /// 取得只读连接：必要时短暂持有写锁同步核心数据集，同步完成后立即释放写锁，
+    /// 最终返回只读连接供多进程并发载入。若其它进程正在同步则等待重试。
+    pub fn open_core_readonly(
+        store: &Store,
+        dir: &Path,
+        mut progress: impl FnMut(&str),
+    ) -> Result<Db> {
+        if let Ok(db) = Db::open_readonly(dir) {
+            if !db.needs_sync_fast(store) {
+                return Ok(db);
+            }
+        }
+        // 需要建库或同步：短暂持写锁，完成后立即释放。
+        // 其它进程可能正在只读载入（共享锁），遇到锁冲突时短暂等待重试。
+        let mut last_err = None;
+        let mut synced = false;
+        for attempt in 0..40 {
+            match Db::open(dir) {
+                Ok(db) => {
+                    let r = db.sync_datasets(store, CORE_DATASETS, |s| progress(s));
+                    drop(db); // 释放写锁后再只读打开
+                    match r {
+                        Ok(_) => {
+                            synced = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let retry = attempt < 39 && is_lock_err(&e);
+                            last_err = Some(e);
+                            if retry {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let retry = attempt < 39 && is_lock_err(&e);
+                    last_err = Some(e);
+                    if retry {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if !synced {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        let mut last_err = None;
+        for attempt in 0..15 {
+            match Db::open_readonly(dir) {
+                Ok(db) => return Ok(db),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 14 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("无法只读打开分片库 {}", dir.display())))
     }
 
     fn ensure_schema(&self) -> Result<()> {
-        // 全新库没有 meta 表：查询失败按“无版本”处理，走建表分支。
         let ver = self.get_meta("schema_version").unwrap_or(None);
         if ver.as_deref() != Some(SCHEMA_VERSION) {
-            if ver.is_some() {
-                // 结构版本变化：整库重建
-                for t in TABLES {
-                    self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+            for t in ["meta", "source_files", "shards", "symbols", "master"] {
+                self.meta.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+            }
+            if let Ok(rd) = std::fs::read_dir(&self.dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name == META_FILE {
+                        continue;
+                    }
+                    if name.ends_with(".duckdb") || name.ends_with(".duckdb.wal") {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                 }
             }
-            self.conn.execute_batch(DDL)?;
+            self.meta.execute_batch(META_DDL)?;
             self.set_meta("schema_version", SCHEMA_VERSION)?;
         }
         Ok(())
     }
 
-    /// 增量同步：只重导指纹（size, mtime）变化的源文件。
-    pub fn sync(&self, store: &Store, mut progress: impl FnMut(&str)) -> Result<SyncReport> {
+    fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self.meta.prepare("SELECT v FROM meta WHERE k = ?")?;
+        let mut rows = stmt.query([key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, String>(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.meta
+            .execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", duckdb::params![key, value])?;
+        Ok(())
+    }
+
+    /// 打开并同步：分片库缺失或与原始数据不一致时增量重建。
+    pub fn open_synced(store: &Store, dir: &Path) -> Result<Db> {
+        let db = Db::open(dir)?;
+        db.sync(store, |_| {})?;
+        Ok(db)
+    }
+
+    /// 增量同步：只重建源文件发生变化的分片。
+    pub fn sync(&self, store: &Store, progress: impl FnMut(&str)) -> Result<SyncReport> {
+        self.sync_impl(store, None, progress)
+    }
+
+    /// 只同步指定数据集（`Ds::name()`），用于测试或按需构建。
+    pub fn sync_datasets(
+        &self,
+        store: &Store,
+        datasets: &[&str],
+        progress: impl FnMut(&str),
+    ) -> Result<SyncReport> {
+        self.sync_impl(store, Some(datasets), progress)
+    }
+
+    fn sync_impl(
+        &self,
+        store: &Store,
+        filter: Option<&[&str]>,
+        mut progress: impl FnMut(&str),
+    ) -> Result<SyncReport> {
         let t0 = std::time::Instant::now();
-        let files = collect_source_files(store);
-        let mut known: HashMap<String, (i64, i64)> = HashMap::new();
+        let allow = |ds: &str| filter.map(|f| f.contains(&ds)).unwrap_or(true);
+        let files: Vec<SrcFile> = if filter == Some(CORE_DATASETS) {
+            collect_core_source_files(store)
+        } else {
+            collect_source_files(store)
+                .into_iter()
+                .filter(|f| allow(f.ds.name()))
+                .collect()
+        };
+
+        let mut groups: BTreeMap<String, Vec<&SrcFile>> = BTreeMap::new();
+        for f in &files {
+            groups.entry(f.shard.clone()).or_default().push(f);
+        }
+
+        // 已登记源文件指纹
+        let mut known: HashMap<String, (i64, i64, String)> = HashMap::new();
         {
             let mut stmt = self
-                .conn
-                .prepare("SELECT path, size, mtime FROM source_files")?;
+                .meta
+                .prepare("SELECT rel, size, mtime, shard, dataset FROM source_files")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?;
             for r in rows {
-                let (p, s, m) = r?;
-                known.insert(p, (s, m));
+                let (rel, s, m, sh, ds) = r?;
+                if allow(&ds) {
+                    known.insert(rel, (s, m, sh));
+                }
+            }
+        }
+        // 已有分片
+        let mut existing: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.meta.prepare("SELECT DISTINCT logical, dataset FROM shards")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (logical, ds) = r?;
+                if allow(&ds) {
+                    existing.push(logical);
+                }
             }
         }
 
-        let current: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let removed: Vec<String> = known
-            .keys()
-            .filter(|p| !current.contains(p.as_str()))
+        // 判定需要重建的分片
+        let mut changed: Vec<String> = Vec::new();
+        for (shard, fs) in &groups {
+            let any_changed = fs.iter().any(|f| match known.get(&f.rel) {
+                Some((s, m, sh)) => *s != f.size || *m != f.mtime || sh != &f.shard,
+                None => true,
+            });
+            let any_removed = known
+                .iter()
+                .any(|(rel, (_, _, sh))| sh == shard && !fs.iter().any(|f| &f.rel == rel));
+            if any_changed || any_removed {
+                changed.push(shard.clone());
+            }
+        }
+        let vanished: Vec<String> = existing
+            .iter()
+            .filter(|s| !groups.contains_key(*s))
             .cloned()
             .collect();
-        let changed: Vec<&SrcFile> = files
+
+        // 源文件变化数
+        let changed_src = files
             .iter()
-            .filter(|f| known.get(&f.rel) != Some(&(f.size, f.mtime)))
-            .collect();
+            .filter(|f| match known.get(&f.rel) {
+                Some((s, m, sh)) => *s != f.size || *m != f.mtime || sh != &f.shard,
+                None => true,
+            })
+            .count()
+            + known
+                .keys()
+                .filter(|rel| !files.iter().any(|f| &f.rel == *rel))
+                .count();
 
-        if changed.is_empty() && removed.is_empty() {
-            return Ok(SyncReport {
-                total_files: files.len(),
-                changed_files: 0,
-                imported: Vec::new(),
-                elapsed_ms: t0.elapsed().as_millis(),
-                db_bytes: file_meta(&self.path).map(|x| x.0 as u64).unwrap_or(0),
-            });
-        }
-
-        // 是否需要重排 daily（改动了较早年份 → 行序不再按 date 全局有序）
-        let max_daily_year: Option<i32> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT MAX(date) / 10000 FROM daily")?;
-            let mut rows = stmt.query_map([], |r| r.get::<_, Option<i32>>(0))?;
-            rows.next().and_then(|x| x.ok()).flatten()
-        };
-
-        self.conn.execute_batch("BEGIN TRANSACTION;")?;
-        let mut imported = Vec::new();
-        let mut need_reorder = false;
-
-        // 删除已消失的源文件对应的数据
-        for rel in &removed {
-            if let Some(kind) = kind_of_rel(rel) {
-                if let Err(e) = self.purge_by_rel(rel, kind) {
-                    let _ = self.conn.execute_batch("ROLLBACK;");
-                    return Err(e);
-                }
-                self.conn
-                    .execute("DELETE FROM source_files WHERE path = ?", [rel.as_str()])?;
-            }
-        }
-
-        let mut changed_sorted = changed.clone();
-        changed_sorted.sort_by_key(|f| {
-            (
-                match f.kind {
-                    Kind::Daily => 0,
-                    Kind::Limits => 1,
-                    Kind::Mv => 2,
-                    Kind::Adj => 3,
-                    Kind::Index => 4,
-                    Kind::St => 5,
-                    Kind::Master => 6,
-                    Kind::Calendar => 7,
-                },
-                f.year.unwrap_or(0),
-                f.rel.clone(),
-            )
-        });
-
-        for f in changed_sorted {
-            progress(&f.rel);
-            if f.kind == Kind::Daily {
-                if let Some(y) = f.year {
-                    if max_daily_year.map(|m| y < m).unwrap_or(false) {
-                        need_reorder = true;
-                    }
+        // 1) 先为新/变更的源文件补齐符号表（daily/limits/mv/adj/st 分片依赖它）
+        for shard in &changed {
+            let Some(fs) = groups.get(shard) else { continue };
+            for f in fs {
+                if f.ds.needs_symbols() {
+                    self.ensure_symbols_from(&f.path)
+                        .with_context(|| format!("登记符号失败 {}", f.rel))?;
                 }
             }
-            if let Err(e) = self.import_file(f) {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                return Err(e).with_context(|| format!("导入 {} 失败", f.rel));
+        }
+
+        // 2) 逐个分片重建
+        let mut imported: Vec<String> = Vec::new();
+        let mut rebuilt = 0usize;
+        for shard in &changed {
+            let Some(fs) = groups.get(shard) else { continue };
+            let ds = fs[0].ds;
+            progress(&format!("{shard}（{} 个源文件）", fs.len()));
+            if ds == Ds::Master {
+                self.rebuild_master(fs)?;
+            } else {
+                let parts = self.build_shard(shard, ds, fs)?;
+                self.replace_catalog(shard, ds, &fs[0].part_key, &parts)?;
             }
-            self.conn
-                .execute("DELETE FROM source_files WHERE path = ?", [f.rel.as_str()])?;
-            self.conn.execute(
-                "INSERT INTO source_files(path, size, mtime) VALUES (?, ?, ?)",
-                duckdb::params![f.rel.as_str(), f.size, f.mtime],
-            )?;
-            imported.push(f.rel.clone());
+            self.meta
+                .execute("DELETE FROM source_files WHERE shard = ?", [shard.as_str()])?;
+            for f in fs {
+                self.meta.execute(
+                    "INSERT INTO source_files(rel, size, mtime, dataset, part_key, shard) VALUES (?, ?, ?, ?, ?, ?)",
+                    duckdb::params![
+                        f.rel.as_str(),
+                        f.size,
+                        f.mtime,
+                        ds.name(),
+                        f.part_key.as_str(),
+                        shard.as_str()
+                    ],
+                )?;
+            }
+            rebuilt += 1;
+            imported.push(shard.clone());
         }
 
-        if need_reorder {
-            self.conn
-                .execute_batch("CREATE OR REPLACE TABLE daily AS SELECT * FROM daily ORDER BY date, sym;")?;
+        // 3) 删除已消失的分片
+        for shard in &vanished {
+            self.drop_logical(shard)?;
+            self.meta
+                .execute("DELETE FROM source_files WHERE shard = ?", [shard.as_str()])?;
+            imported.push(format!("-{shard}"));
         }
 
-        // meta
         if let Ok(v) = store.manifest_version() {
             self.set_meta("raw_version", &v)?;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.set_meta("synced_at", &now.to_string())?;
+        self.set_meta("core_sig", &core_source_sig(store))?;
+        self.set_meta("synced_at", &now_secs().to_string())?;
+        let _ = self.meta.execute_batch("CHECKPOINT;");
 
-        self.conn.execute_batch("COMMIT;")?;
-        // 落盘合并 WAL，保持单文件形态
-        let _ = self.conn.execute_batch("CHECKPOINT;");
-
-        let report = SyncReport {
+        let (shard_files, db_bytes, max_shard) = self.dir_stats();
+        Ok(SyncReport {
             total_files: files.len(),
-            changed_files: changed.len() + removed.len(),
+            changed_files: changed_src,
+            shards_rebuilt: rebuilt,
             imported,
             elapsed_ms: t0.elapsed().as_millis(),
-            db_bytes: file_meta(&self.path).map(|x| x.0 as u64).unwrap_or(0),
-        };
-        Ok(report)
+            db_bytes,
+            shard_files,
+            max_shard_bytes: max_shard,
+        })
     }
 
-    fn purge_by_rel(&self, rel: &str, kind: Kind) -> Result<()> {
-        match kind {
-            Kind::Daily | Kind::Limits | Kind::Mv | Kind::Adj => {
-                let stem = rel.rsplit('/').next().unwrap_or("");
-                if let Ok(y) = stem.trim_end_matches(".parquet").parse::<i32>() {
-                    let (table, col) = match kind {
-                        Kind::Daily => ("daily", "date"),
-                        Kind::Limits => ("limits", "date"),
-                        Kind::Mv => ("mv", "date"),
-                        _ => ("adj", "date"),
-                    };
-                    self.conn.execute(
-                        &format!("DELETE FROM {table} WHERE {col} >= ? AND {col} < ?"),
-                        [y * 10000, (y + 1) * 10000],
-                    )?;
-                }
-            }
-            Kind::Index => {
-                if let Some(code) = index_code_of(rel) {
-                    self.conn
-                        .execute("DELETE FROM index_daily WHERE code = ?", [code])?;
-                }
-            }
-            Kind::St => {
-                self.conn.execute_batch("DELETE FROM st;")?;
-            }
-            Kind::Master => {
-                self.conn.execute_batch("DELETE FROM master;")?;
-            }
-            Kind::Calendar => {
-                self.conn.execute_batch("DELETE FROM calendar;")?;
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_symbols_from(&self, path: &Path) -> Result<()> {
-        let p = path.to_string_lossy().to_string();
-        self.conn.execute(
-            "INSERT INTO symbols(sym, symbol) \
-             SELECT COALESCE((SELECT MAX(sym) FROM symbols), 0) + ROW_NUMBER() OVER (ORDER BY symbol), symbol \
-             FROM (SELECT DISTINCT symbol FROM read_parquet(?) WHERE symbol IS NOT NULL \
-                   AND symbol NOT IN (SELECT symbol FROM symbols))",
-            [p.as_str()],
-        )?;
-        Ok(())
-    }
-
-    fn import_file(&self, f: &SrcFile) -> Result<()> {
-        let p = f.path.to_string_lossy().to_string();
-        match f.kind {
-            Kind::Daily => {
-                let y = f.year.ok_or_else(|| anyhow!("日线文件名缺年份"))?;
-                self.ensure_symbols_from(&f.path)?;
-                self.conn.execute(
-                    "DELETE FROM daily WHERE date >= ? AND date < ?",
-                    [y * 10000, (y + 1) * 10000],
-                )?;
-                self.conn.execute(
-                    "INSERT INTO daily(date, sym, open, high, low, close, volume, amount) \
-                     SELECT CAST(strftime(epoch_ms(d.ts), '%Y%m%d') AS INTEGER) AS dt, s.sym, \
-                            d.open, d.high, d.low, d.close, d.volume, d.amount \
-                     FROM read_parquet(?) d JOIN symbols s ON s.symbol = d.symbol \
-                     ORDER BY 1, 2",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Limits => {
-                let y = f.year.ok_or_else(|| anyhow!("涨跌停文件名缺年份"))?;
-                self.ensure_symbols_from(&f.path)?;
-                self.conn.execute(
-                    "DELETE FROM limits WHERE date >= ? AND date < ?",
-                    [y * 10000, (y + 1) * 10000],
-                )?;
-                self.conn.execute(
-                    "INSERT INTO limits(date, sym, up, down) \
-                     SELECT CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS dt, s.sym, d.limit_up, d.limit_down \
-                     FROM read_parquet(?) d JOIN symbols s ON s.symbol = d.symbol \
-                     WHERE d.limit_up IS NOT NULL OR d.limit_down IS NOT NULL \
-                     ORDER BY 1, 2",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Mv => {
-                let y = f.year.ok_or_else(|| anyhow!("市值文件名缺年份"))?;
-                self.ensure_symbols_from(&f.path)?;
-                self.conn.execute(
-                    "DELETE FROM mv WHERE date >= ? AND date < ?",
-                    [y * 10000, (y + 1) * 10000],
-                )?;
-                self.conn.execute(
-                    "INSERT INTO mv(date, sym, total_mv) \
-                     SELECT CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS dt, s.sym, d.total_mv \
-                     FROM read_parquet(?) d JOIN symbols s ON s.symbol = d.symbol \
-                     WHERE d.total_mv IS NOT NULL AND NOT isnan(d.total_mv) AND NOT isinf(d.total_mv) \
-                     ORDER BY 1, 2",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Adj => {
-                let y = f.year.ok_or_else(|| anyhow!("复权因子文件名缺年份"))?;
-                self.conn.execute(
-                    "DELETE FROM adj WHERE date >= ? AND date < ?",
-                    [y * 10000, (y + 1) * 10000],
-                )?;
-                self.conn.execute(
-                    "INSERT INTO adj \
-                     SELECT s.sym, CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS dt, d.adj_factor \
-                     FROM (SELECT CASE WHEN right(symbol, 3) = '.SH' THEN replace(symbol, '.SH', '.XSHG') \
-                                       WHEN right(symbol, 3) = '.SZ' THEN replace(symbol, '.SZ', '.XSHE') \
-                                       WHEN right(symbol, 3) = '.BJ' THEN replace(symbol, '.BJ', '.XBSE') \
-                                  END AS symbol, date, adj_factor \
-                           FROM read_parquet(?)) d \
-                     JOIN symbols s ON s.symbol = d.symbol \
-                     WHERE d.adj_factor IS NOT NULL AND d.adj_factor > 0 \
-                       AND NOT isnan(d.adj_factor) AND NOT isinf(d.adj_factor) \
-                     ORDER BY 2, 1",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Index => {
-                let code = f.code.clone().unwrap_or_default();
-                self.conn
-                    .execute("DELETE FROM index_daily WHERE code = ?", [code.as_str()])?;
-                self.conn.execute(
-                    "INSERT INTO index_daily \
-                     SELECT ?, CAST(strftime(d.date, '%Y%m%d') AS INTEGER), d.close \
-                     FROM read_parquet(?) d WHERE d.close IS NOT NULL ORDER BY 2",
-                    duckdb::params![code.as_str(), p.as_str()],
-                )?;
-            }
-            Kind::St => {
-                self.conn.execute_batch("DELETE FROM st;")?;
-                self.conn.execute(
-                    "INSERT INTO st \
-                     SELECT s.sym, CAST(strftime(d.start_date, '%Y%m%d') AS INTEGER), \
-                            COALESCE(CAST(strftime(d.end_date, '%Y%m%d') AS INTEGER), 999999) \
-                     FROM read_parquet(?) d JOIN symbols s ON s.symbol = d.symbol \
-                     WHERE d.start_date IS NOT NULL",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Master => {
-                self.conn.execute_batch("DELETE FROM master;")?;
-                self.conn.execute(
-                    "INSERT INTO master \
-                     SELECT symbol, CAST(strftime(list_date, '%Y%m%d') AS INTEGER), \
-                            CAST(strftime(delist_date, '%Y%m%d') AS INTEGER) \
-                     FROM read_parquet(?)",
-                    [p.as_str()],
-                )?;
-            }
-            Kind::Calendar => {
-                self.conn.execute_batch("DELETE FROM calendar;")?;
-                self.conn.execute(
-                    "INSERT INTO calendar \
-                     SELECT CAST(strftime(date, '%Y%m%d') AS INTEGER) FROM read_parquet(?) \
-                     WHERE is_open ORDER BY 1",
-                    [p.as_str()],
-                )?;
-            }
-        }
-        Ok(())
-    }
-
+    /// 分片库状态（全部数据集）。
     pub fn status(&self, store: &Store) -> Result<DbStatus> {
-        let files = collect_source_files(store);
+        self.status_impl(store, None)
+    }
+
+    /// 只统计指定数据集的状态（如 `CORE_DATASETS`），用于桌面端显示核心数据是否最新。
+    pub fn status_datasets(&self, store: &Store, datasets: &[&str]) -> Result<DbStatus> {
+        self.status_impl(store, Some(datasets))
+    }
+
+    fn status_impl(&self, store: &Store, filter: Option<&[&str]>) -> Result<DbStatus> {
+        let allow = |ds: &str| filter.map(|f| f.contains(&ds)).unwrap_or(true);
+        let files: Vec<SrcFile> = if filter == Some(CORE_DATASETS) {
+            collect_core_source_files(store)
+        } else {
+            collect_source_files(store)
+                .into_iter()
+                .filter(|f| allow(f.ds.name()))
+                .collect()
+        };
         let mut known: HashMap<String, (i64, i64)> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare("SELECT path, size, mtime FROM source_files")?;
+            let mut stmt = self.meta.prepare("SELECT rel, size, mtime, dataset FROM source_files")?;
             let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })?;
             for r in rows {
-                let (p, s, m) = r?;
-                known.insert(p, (s, m));
+                let (p, s, m, ds) = r?;
+                if allow(&ds) {
+                    known.insert(p, (s, m));
+                }
             }
         }
         let current: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
@@ -618,18 +1157,42 @@ impl Db {
             .filter(|f| known.get(&f.rel) != Some(&(f.size, f.mtime)))
             .count()
             + removed;
-        let mut rows = Vec::new();
-        for t in ["daily", "limits", "mv", "adj", "st", "master", "symbols", "index_daily", "calendar"] {
-            let n: i64 = self
-                .conn
-                .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
-                .unwrap_or(-1);
-            rows.push((t.to_string(), n));
+
+        let (shard_files, bytes, max_shard) = self.dir_stats();
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        {
+            let mut stmt = self.meta.prepare(
+                "SELECT dataset, COALESCE(SUM(row_count), 0) FROM shards GROUP BY dataset ORDER BY dataset",
+            )?;
+            let rs = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rs {
+                let (ds, n) = r?;
+                if allow(&ds) {
+                    rows.push((ds, n));
+                }
+            }
         }
+        let n_symbols: i64 = self
+            .meta
+            .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))
+            .unwrap_or(0);
+        let n_master: i64 = self
+            .meta
+            .query_row("SELECT COUNT(*) FROM master", [], |r| r.get(0))
+            .unwrap_or(0);
+        if allow("master") {
+            rows.push(("symbols".to_string(), n_symbols));
+            rows.push(("master".to_string(), n_master));
+        }
+        rows.sort();
+
         Ok(DbStatus {
-            path: self.path.clone(),
-            exists: self.path.is_file(),
-            bytes: file_meta(&self.path).map(|x| x.0 as u64).unwrap_or(0),
+            path: self.dir.clone(),
+            exists: Db::exists(&self.dir),
+            bytes,
+            shard_files,
+            max_shard_bytes: max_shard,
             schema_version: self.get_meta("schema_version")?,
             synced: changed == 0,
             changed_files: changed,
@@ -640,17 +1203,331 @@ impl Db {
         })
     }
 
-    /// 打开数据库（若需要则增量同步）。读路径失败时由调用方回退 Parquet。
-    pub fn open_synced(store: &Store, path: &Path) -> Result<Db> {
-        let db = Db::open(path)?;
-        db.sync(store, |_| {})?;
-        Ok(db)
+    /// 分片清单（按体积降序）。
+    pub fn shard_list(&self) -> Result<Vec<ShardInfo>> {
+        let mut stmt = self.meta.prepare(
+            "SELECT logical, part_name, dataset, part_key, row_count, bytes FROM shards ORDER BY bytes DESC, part_name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ShardInfo {
+                logical: r.get::<_, String>(0)?,
+                part: r.get::<_, String>(1)?,
+                dataset: r.get::<_, String>(2)?,
+                part_key: r.get::<_, String>(3)?,
+                rows: r.get::<_, i64>(4)?,
+                bytes: r.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
-    // ---------- 查询（Arrow 列式导出） ----------
+    fn dir_stats(&self) -> (usize, u64, u64) {
+        let mut n = 0usize;
+        let mut bytes = 0u64;
+        let mut max = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".duckdb") || name == META_FILE {
+                    continue;
+                }
+                if let Ok(md) = e.metadata() {
+                    let l = md.len();
+                    n += 1;
+                    bytes += l;
+                    if l > max {
+                        max = l;
+                    }
+                }
+            }
+        }
+        (n, bytes, max)
+    }
+
+    fn ensure_symbols_from(&self, parquet: &Path) -> Result<()> {
+        let sql = format!(
+            "INSERT INTO symbols(sym, symbol) \
+             SELECT COALESCE((SELECT MAX(sym) FROM symbols), 0) + ROW_NUMBER() OVER (ORDER BY symbol), symbol \
+             FROM (SELECT DISTINCT symbol FROM read_parquet('{}') WHERE symbol IS NOT NULL AND symbol NOT IN (SELECT symbol FROM symbols))",
+            sql_path(parquet)
+        );
+        self.meta.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    fn rebuild_master(&self, sources: &[&SrcFile]) -> Result<()> {
+        let paths: Vec<PathBuf> = sources.iter().map(|f| f.path.clone()).collect();
+        let list = parquet_list(&paths);
+        self.meta.execute_batch("DELETE FROM master;")?;
+        self.meta.execute_batch(&format!(
+            "INSERT INTO master SELECT symbol, CAST(strftime(list_date, '%Y%m%d') AS INTEGER), CAST(strftime(delist_date, '%Y%m%d') AS INTEGER) FROM {list}"
+        ))?;
+        Ok(())
+    }
+
+    fn shard_sql(&self, ds: Ds, sources: &[&SrcFile]) -> Result<String> {
+        let paths: Vec<PathBuf> = sources.iter().map(|f| f.path.clone()).collect();
+        let list = parquet_list(&paths);
+        let sql = match ds {
+            Ds::Daily => format!(
+                "CREATE TABLE data AS SELECT CAST(strftime(epoch_ms(d.ts), '%Y%m%d') AS INTEGER) AS date, \
+                 s.sym, d.open, d.high, d.low, d.close, d.volume, d.amount \
+                 FROM {list} d JOIN symbols s ON s.symbol = d.symbol ORDER BY 1, 2"
+            ),
+            Ds::Limits => format!(
+                "CREATE TABLE data AS SELECT CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS date, \
+                 s.sym, d.limit_up, d.limit_down \
+                 FROM {list} d JOIN symbols s ON s.symbol = d.symbol \
+                 WHERE d.limit_up IS NOT NULL OR d.limit_down IS NOT NULL ORDER BY 1, 2"
+            ),
+            Ds::Mv => format!(
+                "CREATE TABLE data AS SELECT CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS date, \
+                 s.sym, d.total_mv \
+                 FROM {list} d JOIN symbols s ON s.symbol = d.symbol \
+                 WHERE d.total_mv IS NOT NULL AND NOT isnan(d.total_mv) AND NOT isinf(d.total_mv) ORDER BY 1, 2"
+            ),
+            Ds::Adj => format!(
+                "CREATE TABLE data AS SELECT s.sym, CAST(strftime(d.date, '%Y%m%d') AS INTEGER) AS date, d.adj_factor AS factor \
+                 FROM {list} d JOIN symbols s ON s.symbol = CASE \
+                     WHEN d.symbol LIKE '%.SH' THEN replace(d.symbol, '.SH', '.XSHG') \
+                     WHEN d.symbol LIKE '%.SZ' THEN replace(d.symbol, '.SZ', '.XSHE') \
+                     WHEN d.symbol LIKE '%.BJ' THEN replace(d.symbol, '.BJ', '.XBSE') \
+                     ELSE d.symbol END \
+                 WHERE d.adj_factor IS NOT NULL AND d.adj_factor > 0 ORDER BY 2, 1"
+            ),
+            Ds::St => format!(
+                "CREATE TABLE data AS SELECT s.sym, CAST(strftime(d.start_date, '%Y%m%d') AS INTEGER) AS start_date, \
+                 COALESCE(CAST(strftime(d.end_date, '%Y%m%d') AS INTEGER), 999999) AS end_date \
+                 FROM {list} d JOIN symbols s ON s.symbol = d.symbol \
+                 WHERE d.start_date IS NOT NULL ORDER BY 1, 2"
+            ),
+            Ds::Calendar => format!(
+                "CREATE TABLE data AS SELECT CAST(strftime(date, '%Y%m%d') AS INTEGER) AS date FROM {list} WHERE is_open ORDER BY 1"
+            ),
+            Ds::IndexDaily => {
+                let mut parts: Vec<String> = Vec::new();
+                for f in sources {
+                    let code = f
+                        .path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    parts.push(format!(
+                        "SELECT '{}' AS code, CAST(strftime(date, '%Y%m%d') AS INTEGER) AS date, close FROM read_parquet('{}') WHERE close IS NOT NULL",
+                        sql_str(&code),
+                        sql_path(&f.path)
+                    ));
+                }
+                format!("CREATE TABLE data AS {} ORDER BY 2, 1", parts.join(" UNION ALL "))
+            }
+            Ds::Index1m
+            | Ds::Stock1m
+            | Ds::NameHistory
+            | Ds::ShareCapital
+            | Ds::Suspensions
+            | Ds::ShareholderTrades
+            | Ds::ShareUnlock
+            | Ds::Chip
+            | Ds::SwMember2014
+            | Ds::SwMember2021
+            | Ds::BseCodeMap
+            | Ds::Gaps
+            | Ds::CbDaily
+            | Ds::EtfDaily
+            | Ds::FinQuarterly
+            | Ds::NewsFlash
+            | Ds::NewsHeadlines
+            | Ds::NewsAnnouncements
+            | Ds::NewsCctv => format!("CREATE TABLE data AS SELECT * FROM {list}"),
+            Ds::Master => return Err(anyhow!("master 不生成分片文件")),
+        };
+        Ok(sql)
+    }
+
+    /// 构建一个逻辑分片（可能拆成多个 ≤100MiB 的文件）。
+    ///
+    /// 所有 ATTACH 都复用 `self.meta` 这一个连接：DuckDB 同一进程内不允许用不同配置
+    /// 重复打开同一个库文件，因此不再另开连接去 ATTACH `meta.duckdb`。
+    fn build_shard(&self, shard: &str, ds: Ds, sources: &[&SrcFile]) -> Result<Vec<PartInfo>> {
+        let tmp = self.dir.join(format!(".tmp_{shard}.duckdb"));
+        let _ = self.meta.execute_batch("DETACH build;");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(self.dir.join(format!(".tmp_{shard}.duckdb.wal")));
+        let sql = self.shard_sql(ds, sources)?;
+        let build_sql = sql.replacen("CREATE TABLE data AS", "CREATE TABLE build.data AS", 1);
+        self.meta
+            .execute_batch(&format!("ATTACH '{}' AS build;", sql_path(&tmp)))
+            .with_context(|| format!("无法创建临时分片 {}", tmp.display()))?;
+        if let Err(e) = self.meta.execute_batch(&build_sql) {
+            let _ = self.meta.execute_batch("DETACH build;");
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("构建分片 {shard} 失败"));
+        }
+        let _ = self.meta.execute_batch("CHECKPOINT build;");
+        self.meta
+            .execute_batch("DETACH build;")
+            .with_context(|| format!("无法关闭临时分片 {shard}"))?;
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if size <= MAX_SHARD_BYTES {
+            let final_path = self.dir.join(format!("{shard}.duckdb"));
+            std::fs::rename(&tmp, &final_path)
+                .with_context(|| format!("无法落盘分片 {shard}"))?;
+            let rows = count_rows(&final_path)?;
+            Ok(vec![PartInfo {
+                stem: shard.to_string(),
+                rows,
+                bytes: size,
+            }])
+        } else {
+            let total_rows = count_rows(&tmp)?;
+            let target = MAX_SHARD_BYTES * 85 / 100;
+            let mut parts = ((size + target - 1) / target).max(2) as usize;
+            let mut last_err: Option<anyhow::Error> = None;
+            for _ in 0..8 {
+                let res = self.split_shard(&tmp, shard, parts, total_rows)?;
+                let max = res.iter().map(|p| p.bytes).max().unwrap_or(0);
+                if max <= MAX_SHARD_BYTES {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(res);
+                }
+                for p in &res {
+                    let _ = std::fs::remove_file(self.dir.join(format!("{}.duckdb", p.stem)));
+                }
+                parts *= 2;
+                last_err = Some(anyhow!(
+                    "{shard} 拆分后仍有分片 {max} 字节 > {MAX_SHARD_BYTES}"
+                ));
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(last_err.unwrap_or_else(|| anyhow!("{shard} 无法拆分")))
+        }
+    }
+
+    /// 把超限分片按行拆成 `parts` 个 `__pNN` 文件（复用 `self.meta` 连接）。
+    fn split_shard(
+        &self,
+        tmp: &Path,
+        logical: &str,
+        parts: usize,
+        total_rows: i64,
+    ) -> Result<Vec<PartInfo>> {
+        let rows_per = ((total_rows + parts as i64 - 1) / parts as i64).max(1);
+        let _ = self.meta.execute_batch("DETACH src;");
+        self.meta
+            .execute_batch(&format!("ATTACH '{}' AS src (READ_ONLY);", sql_path(tmp)))?;
+        let mut out = Vec::new();
+        let mut off = 0i64;
+        for i in 0..parts {
+            let stem = format!("{logical}__p{i:02}");
+            let path = self.dir.join(format!("{stem}.duckdb"));
+            let _ = self.meta.execute_batch("DETACH part;");
+            let _ = std::fs::remove_file(&path);
+            self.meta
+                .execute_batch(&format!("ATTACH '{}' AS part;", sql_path(&path)))?;
+            let res = self.meta.execute_batch(&format!(
+                "CREATE TABLE part.data AS SELECT * FROM src.data ORDER BY ALL LIMIT {rows_per} OFFSET {off};"
+            ));
+            if let Err(e) = res {
+                let _ = self.meta.execute_batch("DETACH part;");
+                let _ = self.meta.execute_batch("DETACH src;");
+                let _ = std::fs::remove_file(&path);
+                return Err(e).with_context(|| format!("拆分分片 {logical} 第 {i} 片失败"));
+            }
+            let _ = self.meta.execute_batch("CHECKPOINT part;");
+            let _ = self.meta.execute_batch("DETACH part;");
+            let n = count_rows(&path).unwrap_or(0);
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if n == 0 {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                out.push(PartInfo {
+                    stem,
+                    rows: n,
+                    bytes,
+                });
+            }
+            off += rows_per;
+        }
+        let _ = self.meta.execute_batch("DETACH src;");
+        Ok(out)
+    }
+
+    fn replace_catalog(&self, logical: &str, ds: Ds, part_key: &str, parts: &[PartInfo]) -> Result<()> {
+        let mut old: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.meta.prepare("SELECT part_name FROM shards WHERE logical = ?")?;
+            let rows = stmt.query_map([logical], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                old.push(r?);
+            }
+        }
+        let new_stems: HashSet<&str> = parts.iter().map(|p| p.stem.as_str()).collect();
+        for p in &old {
+            if !new_stems.contains(p.as_str()) {
+                let _ = std::fs::remove_file(self.dir.join(format!("{p}.duckdb")));
+            }
+        }
+        if !new_stems.contains(logical) {
+            let _ = std::fs::remove_file(self.dir.join(format!("{logical}.duckdb")));
+        }
+        self.meta
+            .execute("DELETE FROM shards WHERE logical = ?", [logical])?;
+        for p in parts {
+            self.meta.execute(
+                "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) VALUES (?, ?, ?, ?, ?, ?)",
+                duckdb::params![logical, p.stem.as_str(), ds.name(), part_key, p.rows, p.bytes as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn drop_logical(&self, logical: &str) -> Result<()> {
+        let mut old: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.meta.prepare("SELECT part_name FROM shards WHERE logical = ?")?;
+            let rows = stmt.query_map([logical], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                old.push(r?);
+            }
+        }
+        for p in &old {
+            let _ = std::fs::remove_file(self.dir.join(format!("{p}.duckdb")));
+        }
+        let _ = std::fs::remove_file(self.dir.join(format!("{logical}.duckdb")));
+        self.meta
+            .execute("DELETE FROM shards WHERE logical = ?", [logical])?;
+        Ok(())
+    }
+
+    /// 按数据集取分片（part_key, part_name 排序）。
+    fn shard_parts(&self, dataset: &str) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.meta.prepare(
+            "SELECT logical, part_name, part_key FROM shards WHERE dataset = ? ORDER BY part_key, part_name",
+        )?;
+        let rows = stmt.query_map([dataset], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // 查询接口
+    // -----------------------------------------------------------------------
 
     pub fn symbols_with_master(&self) -> Result<Vec<DbSymbol>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.meta.prepare(
             "SELECT s.sym, s.symbol, m.list_date, m.delist_date \
              FROM symbols s LEFT JOIN master m ON m.symbol = s.symbol ORDER BY s.sym",
         )?;
@@ -670,15 +1547,23 @@ impl Db {
     }
 
     pub fn daily_range(&self, start: Date, end: Date) -> Result<DbDaily> {
-        let mut stmt = self.conn.prepare(
-            "SELECT sym, date, open, high, low, close, volume, amount \
-             FROM daily WHERE date BETWEEN ? AND ?",
-        )?;
-        let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+        let (y0, _, _) = qcore::civil_from_days(start);
+        let (y1, _, _) = qcore::civil_from_days(end);
         let mut out = DbDaily::default();
-        for b in stream {
-            let b = b?;
-            decode_daily(&b, &mut out)?;
+        for (_logical, part, key) in self.shard_parts("daily")? {
+            let Some(y) = key.parse::<i32>().ok() else { continue };
+            if y < y0 || y > y1 {
+                continue;
+            }
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare(
+                "SELECT sym, date, open, high, low, close, volume, amount FROM data WHERE date BETWEEN ? AND ? ORDER BY date, sym",
+            )?;
+            let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                decode_daily(&b, &mut out)?;
+            }
         }
         for d in &mut out.date {
             *d = from_ymd(*d);
@@ -687,19 +1572,26 @@ impl Db {
     }
 
     pub fn limits_range(&self, start: Date, end: Date) -> Result<DbLimits> {
-        let mut stmt = self.conn.prepare(
-            "SELECT sym, date, up, down FROM limits WHERE date BETWEEN ? AND ?",
-        )?;
-        let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+        let (y0, _, _) = qcore::civil_from_days(start);
+        let (y1, _, _) = qcore::civil_from_days(end);
         let mut out = DbLimits::default();
-        for b in stream {
-            let b = b?;
-            let sym = col_i32(&b, "sym")?;
-            let date = col_i32(&b, "date")?;
-            out.sym.extend_from_slice(&sym);
-            out.date.extend_from_slice(&date);
-            extend_f64(&b, "up", &mut out.up)?;
-            extend_f64(&b, "down", &mut out.down)?;
+        for (_logical, part, key) in self.shard_parts("limits")? {
+            let Some(y) = key.parse::<i32>().ok() else { continue };
+            if y < y0 || y > y1 {
+                continue;
+            }
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare(
+                "SELECT sym, date, limit_up, limit_down FROM data WHERE date BETWEEN ? AND ? ORDER BY date, sym",
+            )?;
+            let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                out.sym.extend_from_slice(&col_i32(&b, "sym")?);
+                out.date.extend_from_slice(&col_i32(&b, "date")?);
+                out.up.extend_from_slice(&col_f64(&b, "limit_up")?);
+                out.down.extend_from_slice(&col_f64(&b, "limit_down")?);
+            }
         }
         for d in &mut out.date {
             *d = from_ymd(*d);
@@ -708,18 +1600,24 @@ impl Db {
     }
 
     pub fn mv_range(&self, start: Date, end: Date) -> Result<DbMv> {
-        let mut stmt = self.conn.prepare(
-            "SELECT sym, date, total_mv FROM mv WHERE date BETWEEN ? AND ?",
-        )?;
-        let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+        let (y0, _, _) = qcore::civil_from_days(start);
+        let (y1, _, _) = qcore::civil_from_days(end);
         let mut out = DbMv::default();
-        for b in stream {
-            let b = b?;
-            let sym = col_i32(&b, "sym")?;
-            let date = col_i32(&b, "date")?;
-            out.sym.extend_from_slice(&sym);
-            out.date.extend_from_slice(&date);
-            extend_f64(&b, "total_mv", &mut out.mv)?;
+        for (_logical, part, key) in self.shard_parts("mv")? {
+            let Some(y) = key.parse::<i32>().ok() else { continue };
+            if y < y0 || y > y1 {
+                continue;
+            }
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn
+                .prepare("SELECT sym, date, total_mv FROM data WHERE date BETWEEN ? AND ? ORDER BY date, sym")?;
+            let stream = stmt.stream_arrow(duckdb::params![to_ymd(start), to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                out.sym.extend_from_slice(&col_i32(&b, "sym")?);
+                out.date.extend_from_slice(&col_i32(&b, "date")?);
+                out.mv.extend_from_slice(&col_f64(&b, "total_mv")?);
+            }
         }
         for d in &mut out.date {
             *d = from_ymd(*d);
@@ -727,38 +1625,45 @@ impl Db {
         Ok(out)
     }
 
+    /// 全部 ST 区间：`(sym, start, end)`，`end == 999999` 表示至今。
     pub fn st_all(&self) -> Result<Vec<(i32, Date, Date)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT sym, start_date, end_date FROM st ORDER BY sym, start_date")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i32>(0)?,
-                r.get::<_, i32>(1)?,
-                r.get::<_, i32>(2)?,
-            ))
-        })?;
         let mut out = Vec::new();
-        for r in rows {
-            let (sym, s, e) = r?;
-            out.push((sym, from_ymd(s), st_end(e)));
+        for (_logical, part, _key) in self.shard_parts("st")? {
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare("SELECT sym, start_date, end_date FROM data ORDER BY sym, start_date")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i32>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, i32>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (sym, s, e) = r?;
+                out.push((sym, from_ymd(s), st_end(e)));
+            }
         }
         Ok(out)
     }
 
+    /// 截至 `end` 的复权因子事件：`(sym, date, factor)` 按日期升序。
     pub fn adj_upto(&self, end: Date) -> Result<DbAdj> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT sym, date, factor FROM adj WHERE date <= ?")?;
-        let stream = stmt.stream_arrow(duckdb::params![to_ymd(end)])?;
+        let (y1, _, _) = qcore::civil_from_days(end);
         let mut out = DbAdj::default();
-        for b in stream {
-            let b = b?;
-            let sym = col_i32(&b, "sym")?;
-            let date = col_i32(&b, "date")?;
-            out.sym.extend_from_slice(&sym);
-            out.date.extend_from_slice(&date);
-            extend_f64(&b, "factor", &mut out.factor)?;
+        for (_logical, part, key) in self.shard_parts("adj")? {
+            let y = key.parse::<i32>().unwrap_or(i32::MAX);
+            if y > y1 {
+                continue;
+            }
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare("SELECT sym, date, factor FROM data WHERE date <= ? ORDER BY date, sym")?;
+            let stream = stmt.stream_arrow(duckdb::params![to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                out.sym.extend_from_slice(&col_i32(&b, "sym")?);
+                out.date.extend_from_slice(&col_i32(&b, "date")?);
+                extend_f64(&b, "factor", &mut out.factor)?;
+            }
         }
         for d in &mut out.date {
             *d = from_ymd(*d);
@@ -767,171 +1672,80 @@ impl Db {
     }
 
     pub fn index_range(&self, code: &str, start: Date, end: Date) -> Result<Vec<(Date, f64)>> {
-        let all = self.index_upto(code, end)?;
-        Ok(all.into_iter().filter(|(d, _)| *d >= start).collect())
-    }
-
-    /// 指数全量历史（截至 end），与 Parquet 路径 `read_index_daily` 语义一致。
-    pub fn index_upto(&self, code: &str, end: Date) -> Result<Vec<(Date, f64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT date, close FROM index_daily WHERE code = ? AND date <= ? ORDER BY date",
-        )?;
-        let stream = stmt.stream_arrow(duckdb::params![code, to_ymd(end)])?;
         let mut out = Vec::new();
-        for b in stream {
-            let b = b?;
-            let date = col_i32(&b, "date")?;
-            let close = col_f64(&b, "close")?;
-            for i in 0..date.len() {
-                out.push((from_ymd(date[i]), close[i]));
+        for (_logical, part, _key) in self.shard_parts("index_daily")? {
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare(
+                "SELECT date, close FROM data WHERE code = ? AND date BETWEEN ? AND ? ORDER BY date",
+            )?;
+            let stream = stmt.stream_arrow(duckdb::params![code, to_ymd(start), to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                let date = col_i32(&b, "date")?;
+                let close = col_f64(&b, "close")?;
+                for i in 0..date.len() {
+                    out.push((from_ymd(date[i]), close[i]));
+                }
             }
         }
+        out.sort_by_key(|x| x.0);
+        Ok(out)
+    }
+
+    pub fn index_upto(&self, code: &str, end: Date) -> Result<Vec<(Date, f64)>> {
+        let mut out = Vec::new();
+        for (_logical, part, _key) in self.shard_parts("index_daily")? {
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare("SELECT date, close FROM data WHERE code = ? AND date <= ? ORDER BY date")?;
+            let stream = stmt.stream_arrow(duckdb::params![code, to_ymd(end)])?;
+            for b in stream {
+                let b = b?;
+                let date = col_i32(&b, "date")?;
+                let close = col_f64(&b, "close")?;
+                for i in 0..date.len() {
+                    out.push((from_ymd(date[i]), close[i]));
+                }
+            }
+        }
+        out.sort_by_key(|x| x.0);
         Ok(out)
     }
 
     pub fn index_codes(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT code FROM index_daily ORDER BY code")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        for (_logical, part, _key) in self.shard_parts("index_daily")? {
+            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+            let mut stmt = conn.prepare("SELECT DISTINCT code FROM data ORDER BY code")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
         }
+        out.sort();
+        out.dedup();
         Ok(out)
     }
 }
 
-fn kind_of_rel(rel: &str) -> Option<Kind> {
-    if rel.starts_with("stock/1d/") {
-        Some(Kind::Daily)
-    } else if rel.starts_with("reference/price_limits/") {
-        Some(Kind::Limits)
-    } else if rel.starts_with("reference/share_capital_daily/") {
-        Some(Kind::Mv)
-    } else if rel.starts_with("stock/adj_factor/") {
-        Some(Kind::Adj)
-    } else if rel.starts_with("index/1d/") {
-        Some(Kind::Index)
-    } else if rel == "reference/st_history.parquet" {
-        Some(Kind::St)
-    } else if rel == "reference/securities_master.parquet" {
-        Some(Kind::Master)
-    } else if rel == "reference/trade_calendar.parquet" {
-        Some(Kind::Calendar)
-    } else {
-        None
-    }
-}
-
-fn index_code_of(rel: &str) -> Option<String> {
-    rel.strip_prefix("index/1d/")
-        .and_then(|s| s.strip_suffix(".parquet"))
-        .map(|s| s.to_string())
-}
-
-fn col_i32(b: &RecordBatch, name: &str) -> Result<Vec<i32>> {
-    let c = b
-        .column_by_name(name)
-        .ok_or_else(|| anyhow!("缺少列 {name}"))?;
-    let a = c
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .ok_or_else(|| anyhow!("列 {name} 不是 INT32"))?;
-    let mut out = Vec::with_capacity(a.len());
-    if a.null_count() == 0 {
-        out.extend_from_slice(a.values());
-    } else {
-        for i in 0..a.len() {
-            out.push(if a.is_null(i) { 0 } else { a.value(i) });
-        }
-    }
-    Ok(out)
-}
-
-fn extend_f64(b: &RecordBatch, name: &str, out: &mut Vec<f64>) -> Result<()> {
-    let c = b
-        .column_by_name(name)
-        .ok_or_else(|| anyhow!("缺少列 {name}"))?;
-    let a = c
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .ok_or_else(|| anyhow!("列 {name} 不是 DOUBLE"))?;
-    if a.null_count() == 0 {
-        out.extend_from_slice(a.values());
-    } else {
-        for i in 0..a.len() {
-            out.push(if a.is_null(i) { f64::NAN } else { a.value(i) });
-        }
-    }
-    Ok(())
-}
-
-fn col_f64(b: &RecordBatch, name: &str) -> Result<Vec<f64>> {
-    let mut out = Vec::new();
-    extend_f64(b, name, &mut out)?;
-    Ok(out)
-}
-
-fn decode_daily(b: &RecordBatch, out: &mut DbDaily) -> Result<()> {
-    let sym = col_i32(b, "sym")?;
-    let date = col_i32(b, "date")?;
-    out.sym.extend_from_slice(&sym);
-    out.date.extend_from_slice(&date);
-    extend_f64(b, "open", &mut out.open)?;
-    extend_f64(b, "high", &mut out.high)?;
-    extend_f64(b, "low", &mut out.low)?;
-    extend_f64(b, "close", &mut out.close)?;
-    extend_f64(b, "volume", &mut out.volume)?;
-    extend_f64(b, "amount", &mut out.amount)?;
-    Ok(())
-}
-
-/// 引擎 `Date`（自 1970-01-01 起的天数）→ 库内日期整数 `YYYYMMDD`。
-fn to_ymd(d: Date) -> i32 {
-    let (y, m, dd) = qcore::civil_from_days(d);
-    y * 10000 + m as i32 * 100 + dd as i32
-}
-
-/// 库内日期整数 `YYYYMMDD` → 引擎 `Date`。
-fn from_ymd(v: i32) -> Date {
-    qcore::days_from_civil(v / 10000, ((v / 100) % 100) as u32, (v % 100) as u32)
-}
-
-/// ST 区间终点：999999 表示「仍处于 ST」，不转日期。
-fn st_end(v: i32) -> Date {
-    if v == 999_999 {
-        v
-    } else {
-        from_ymd(v)
-    }
-}
-
-/// 供引擎使用：把 DB 里的 sym 映射到 Limit 的辅助（up/down NaN → None）。
+/// 把 DB 里的涨跌停价转成引擎用的 `Limit`。
 pub fn to_limit(up: f64, down: f64) -> Limit {
     Limit {
-        up: if up.is_finite() && up > 0.0 { Some(up) } else { None },
-        down: if down.is_finite() && down > 0.0 {
-            Some(down)
-        } else {
-            None
-        },
+        up: if up.is_nan() || up <= 0.0 { None } else { Some(up) },
+        down: if down.is_nan() || down <= 0.0 { None } else { Some(down) },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qcore::parse_date;
 
     #[test]
     fn ymd_roundtrip_matches_engine_date() {
-        let d = parse_date("2021-01-04").unwrap();
-        assert_eq!(to_ymd(d), 20210104);
-        assert_eq!(from_ymd(20210104), d);
-        let d2 = parse_date("2026-12-25").unwrap();
-        assert_eq!(from_ymd(to_ymd(d2)), d2);
+        for ymd in [20200102, 20240229, 20250630, 20261225] {
+            let d = from_ymd(ymd);
+            assert_eq!(to_ymd(d), ymd);
+        }
         assert_eq!(st_end(999999), 999999);
-        assert_eq!(st_end(20210301), parse_date("2021-03-01").unwrap());
+        assert_eq!(to_ymd(st_end(20250102)), 20250102);
     }
 }

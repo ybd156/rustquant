@@ -210,7 +210,8 @@ fn api_backtest(root: &str, q: &HashMap<String, String>) -> Result<String> {
         }
     }
     let store = Store::new(root);
-    let md = MarketData::load(&store, start - 400, end, &index_codes)?;
+    let (md, info) = MarketData::load_with_info(&store, start - 400, end, &index_codes)?;
+    eprintln!("[server] 行情来源 {}，用时 {:.2}s", info.source, info.secs);
     let cfg = BacktestConfig {
         start,
         end,
@@ -243,7 +244,8 @@ fn api_screen(root: &str, q: &HashMap<String, String>) -> Result<String> {
     };
     let start = date - 500;
     let store = Store::new(root);
-    let md = MarketData::load(&store, start, date, &[])?;
+    let (md, info) = MarketData::load_with_info(&store, start, date, &[])?;
+    eprintln!("[server] 行情来源 {}，用时 {:.2}s", info.source, info.secs);
     let sp = SelectParams {
         top_k,
         board: BoardFilter::parse(&qs(q, "board", "main")),
@@ -325,7 +327,7 @@ th{color:var(--muted);font-weight:500}
 <button type="submit">运行回测</button>
 </form>
 </section>
-<section class="panel" id="result"><h2>结果</h2><p class="muted">填写参数后点击「运行回测」。数据首次载入约需数秒。</p></section>
+<section class="panel" id="result"><h2>结果</h2><p class="muted">填写参数后点击「运行回测」。行情优先读取本地快照，其次 DuckDB 只读库；实际来源与耗时见服务端日志。</p></section>
 </main>
 <script>
 const $=s=>document.querySelector(s);

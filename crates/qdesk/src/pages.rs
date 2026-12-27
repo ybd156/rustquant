@@ -23,7 +23,7 @@ impl App {
             busy_view(
                 ui,
                 "正在计算回测…",
-                "首次运行需载入全市场日线，约 10–20 秒；相同区间后续运行会复用内存缓存（约 2 秒）",
+                "优先读取二进制快照（不占用 DuckDB 写锁）；快照缺失或数据更新时从只读数据库载入，实际来源与耗时见运行日志",
             );
             return;
         }
@@ -613,6 +613,200 @@ impl App {
                 });
             });
         });
+
+        // ---- 数据库缓存（分片 DuckDB） ----
+        ui.add_space(10.0);
+        let core = self.db_core.clone();
+        let all = self.db_all.clone();
+        let shards = self.db_shards.clone();
+        let db_busy = self.db_busy;
+        let db_progress = self.db_progress.clone();
+        let db_error = self.db_error.clone();
+        let db_message = self.db_message.clone();
+        let show_shards = self.db_show_shards;
+        let mut do_refresh = false;
+        let mut do_sync_core = false;
+        let mut do_sync_all = false;
+        let mut toggle_shards = false;
+        card().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                section_title(ui, "数据库缓存");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("分片 DuckDB（单分片 ≤ 100 MB）· 回测/选股自动按需同步核心数据集")
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "刷新状态") && !db_busy {
+                        do_refresh = true;
+                    }
+                    if ghost_button(ui, "同步全部数据") && !db_busy {
+                        do_sync_all = true;
+                    }
+                    if ghost_button(ui, "同步核心数据") && !db_busy {
+                        do_sync_core = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let db_path = qdata::db::default_db_path();
+            kv(ui, "分片库路径", &db_path.display().to_string());
+            if db_busy {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(db_progress.as_str()).size(FS_SMALL).color(ACCENT));
+                });
+                ui.label(
+                    RichText::new("后台同步中，可切换到其他页面继续使用；完成后自动刷新状态。")
+                        .size(FS_SMALL)
+                        .color(FAINT),
+                );
+            } else {
+                if let Some(err) = &db_error {
+                    error_banner(ui, err);
+                    ui.add_space(6.0);
+                }
+                if let Some(core) = &core {
+                    let state = if !core.exists {
+                        "未建立".to_string()
+                    } else if core.synced {
+                        "已最新".to_string()
+                    } else {
+                        format!("有 {} 个源文件变更，待同步", core.changed_files)
+                    };
+                    egui::Grid::new("db_core_grid")
+                        .num_columns(2)
+                        .spacing([22.0, 7.0])
+                        .show(ui, |ui| {
+                            kv(ui, "核心数据集", &state);
+                            ui.end_row();
+                            kv(ui, "分片文件数", &format!("{}", core.shard_files));
+                            ui.end_row();
+                            kv(ui, "分片库大小", &fmt_bytes(core.bytes));
+                            ui.end_row();
+                            kv(
+                                ui,
+                                "最大分片",
+                                &format!("{}（上限 100 MB）", fmt_bytes(core.max_shard_bytes)),
+                            );
+                            ui.end_row();
+                            kv(
+                                ui,
+                                "Schema 版本",
+                                core.schema_version.as_deref().unwrap_or("-"),
+                            );
+                            ui.end_row();
+                            kv(
+                                ui,
+                                "最近同步",
+                                core.synced_at.as_deref().unwrap_or("-"),
+                            );
+                            ui.end_row();
+                        });
+                    let core_rows = core
+                        .rows
+                        .iter()
+                        .map(|(d, n)| format!("{d} {n}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if !core_rows.is_empty() {
+                        ui.add_space(5.0);
+                        ui.label(RichText::new("核心数据集行数").size(FS_SMALL).color(MUTED));
+                        ui.label(mono(core_rows, 12.0, TEXT));
+                    }
+                } else {
+                    ui.label(RichText::new("分片库状态尚未读取").size(FS_SMALL).color(MUTED));
+                }
+                if let Some(a) = &all {
+                    ui.add_space(5.0);
+                    let all_state = if !a.exists {
+                        "未建立".to_string()
+                    } else if a.synced {
+                        "已最新".to_string()
+                    } else {
+                        format!("有 {} 个源文件变更，待同步", a.changed_files)
+                    };
+                    kv(
+                        ui,
+                        "全部数据集",
+                        &format!(
+                            "{} · {} 个分片 · {}",
+                            all_state,
+                            a.shard_files,
+                            fmt_bytes(a.bytes)
+                        ),
+                    );
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("各数据集行数（{} 项）", a.rows.len()))
+                            .size(FS_SMALL)
+                            .color(MUTED),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (d, n) in &a.rows {
+                                ui.label(mono(format!("{d}: {n}"), 12.0, TEXT));
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+                if ghost_button(ui, if show_shards { "收起分片明细" } else { "查看分片明细" }) {
+                    toggle_shards = true;
+                }
+                if show_shards {
+                    ui.add_space(4.0);
+                    let mut sorted = shards.clone();
+                    sorted.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                    egui::Grid::new("db_shard_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            for h in ["数据集", "分片", "行数", "大小"] {
+                                ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                            }
+                            ui.end_row();
+                            for s in sorted.iter().take(60) {
+                                ui.label(mono(s.dataset.as_str(), 12.0, TEXT));
+                                ui.label(mono(format!("{}/{}", s.logical, s.part), 12.0, MUTED));
+                                ui.label(mono(format!("{}", s.rows), 12.0, TEXT));
+                                ui.label(mono(fmt_bytes(s.bytes), 12.0, TEXT));
+                                ui.end_row();
+                            }
+                        });
+                    if sorted.len() > 60 {
+                        ui.label(
+                            RichText::new(format!(
+                                "仅显示最大的 60 / {} 个分片",
+                                sorted.len()
+                            ))
+                            .size(FS_SMALL)
+                            .color(FAINT),
+                        );
+                    }
+                }
+                if !db_message.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(db_message.as_str()).size(FS_SMALL).color(FAINT));
+                }
+            }
+        });
+        if do_refresh {
+            self.start_db_refresh();
+        }
+        if do_sync_core {
+            self.start_db_sync(false);
+        }
+        if do_sync_all {
+            self.start_db_sync(true);
+        }
+        if toggle_shards {
+            self.db_show_shards = !self.db_show_shards;
+        }
     }
 
     // ==================== 策略库 ====================
@@ -1547,7 +1741,7 @@ fn dashed_hint(ui: &mut egui::Ui, text: &str) {
 }
 
 /// 统一风格的错误提示条（数据页与主界面共用）。
-pub(crate) fn error_banner(ui: &mut egui::Ui, err: &str) {
+    pub(crate) fn error_banner(ui: &mut egui::Ui, err: &str) {
     egui::Frame::new()
         .fill(tint(UP, 18))
         .corner_radius(R_CARD)
@@ -1560,6 +1754,23 @@ pub(crate) fn error_banner(ui: &mut egui::Ui, err: &str) {
 }
 
 // ==================== 表格与指标 ====================
+
+/// 字节数转人类可读大小（数据库缓存卡片用）。
+fn fmt_bytes(b: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let v = b as f64;
+    if v >= GB {
+        format!("{:.2} GB", v / GB)
+    } else if v >= MB {
+        format!("{:.1} MB", v / MB)
+    } else if v >= KB {
+        format!("{:.1} KB", v / KB)
+    } else {
+        format!("{b} B")
+    }
+}
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
     ui.label(RichText::new(k).size(FS_SMALL).color(MUTED));

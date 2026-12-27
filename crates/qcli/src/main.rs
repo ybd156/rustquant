@@ -35,7 +35,7 @@ fn main() {
             Ok(())
         }
         other => Err(anyhow!(
-            "未知子命令: {other}（可用: data-check | data sync|status | backtest | screen | serve）"
+            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | serve）"
         )),
     };
     if let Err(e) = res {
@@ -50,8 +50,9 @@ fn usage() {
 
 用法:
   rustquant data-check [--data-root PATH]
-  rustquant data sync  [--data-root PATH] [--db PATH]   增量同步到本地 DuckDB 缓存库
-  rustquant data status[--data-root PATH] [--db PATH]   查看缓存库状态
+  rustquant data sync  [--data-root PATH] [--db DIR]    增量同步到本地分片 DuckDB 库（单分片 ≤100MB）
+  rustquant data status[--data-root PATH] [--db DIR]    查看分片库状态
+  rustquant data shards[--data-root PATH] [--db DIR]    列出分片文件与大小
   rustquant backtest   [--data-root PATH] --strategy lowvol|microcap|momentum|reversal
                        [--lookback 250] [--top 10] [--rebalance 10]
                        [--start 2021-01-01] [--end 2026-12-24]
@@ -577,17 +578,19 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
             format_date(l.date)
         );
     }
-    // 本地 DuckDB 缓存库状态
+    // 本地分片 DuckDB 库状态
     let db_path = opt(args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(qdata::db::default_db_path);
-    if db_path.is_file() {
-        match qdata::db::Db::open(&db_path).and_then(|db| db.status(&store)) {
+    if qdata::db::exists(&db_path) {
+        match qdata::db::Db::open_readonly(&db_path).and_then(|db| db.status(&store)) {
             Ok(st) => {
                 println!(
-                    "DuckDB 缓存: {} ({:.1} MB, schema v{}, {})",
+                    "分片数据库: {} ({} 个分片, {:.1} MB, 最大分片 {:.1} MB, schema v{}, {})",
                     st.path.display(),
+                    st.shard_files,
                     st.bytes as f64 / 1_048_576.0,
+                    st.max_shard_bytes as f64 / 1_048_576.0,
                     st.schema_version.unwrap_or_default(),
                     if st.synced {
                         "已同步".to_string()
@@ -606,11 +609,11 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
                     .collect();
                 println!("  表行数: {}", rows.join(" "));
             }
-            Err(e) => println!("DuckDB 缓存: 打开失败 ({e})"),
+            Err(e) => println!("分片数据库: 打开失败 ({e})"),
         }
     } else {
         println!(
-            "DuckDB 缓存: 未创建（运行 `rustquant data sync` 构建，路径 {}）",
+            "分片数据库: 未创建（运行 `rustquant data sync` 构建，目录 {}）",
             db_path.display()
         );
     }
@@ -627,39 +630,47 @@ fn cmd_data(args: &[String]) -> Result<()> {
         .unwrap_or_else(qdata::db::default_db_path);
     match sub {
         "sync" => {
-            println!("数据库: {}", db_path.display());
+            println!("分片库目录: {}", db_path.display());
             let t0 = Instant::now();
             let db = qdata::db::Db::open(&db_path)?;
-            let rep = db.sync(&store, |p| println!("  同步 {p}"))?;
+            let rep = db.sync(&store, |p| println!("  重建 {p}"))?;
             println!(
-                "源文件 {} 个，变更 {} 个，本次导入 {} 个，用时 {:.2}s，库大小 {:.1} MB",
+                "源文件 {} 个，变更 {} 个，重建分片 {} 个，用时 {:.2}s，分片文件 {} 个，库大小 {:.1} MB，最大分片 {:.1} MB",
                 rep.total_files,
                 rep.changed_files,
-                rep.imported.len(),
+                rep.shards_rebuilt,
                 t0.elapsed().as_secs_f64(),
-                rep.db_bytes as f64 / 1_048_576.0
+                rep.shard_files,
+                rep.db_bytes as f64 / 1_048_576.0,
+                rep.max_shard_bytes as f64 / 1_048_576.0
             );
             let st = db.status(&store)?;
             for (t, n) in &st.rows {
-                println!("  {t:<12} {n:>10} 行");
+                println!("  {t:<16} {n:>10} 行");
             }
             println!("同步完成 ✓");
             Ok(())
         }
         "status" => {
-            if !db_path.is_file() {
+            if !qdata::db::exists(&db_path) {
                 println!(
-                    "数据库尚未创建: {}（运行 `rustquant data sync` 构建）",
+                    "分片库尚未创建: {}（运行 `rustquant data sync` 构建）",
                     db_path.display()
                 );
                 return Ok(());
             }
-            let db = qdata::db::Db::open(&db_path)?;
+            let db = qdata::db::Db::open_readonly(&db_path)?;
             let st = db.status(&store)?;
-            println!("数据库: {}", st.path.display());
+            println!("分片库目录: {}", st.path.display());
             println!(
-                "大小: {:.1} MB | schema v{} | 原始数据版本 {} | 上次同步时间戳 {}",
+                "分片文件 {} 个 | 库大小 {:.1} MB | 最大分片 {:.1} MB（上限 {} MB）",
+                st.shard_files,
                 st.bytes as f64 / 1_048_576.0,
+                st.max_shard_bytes as f64 / 1_048_576.0,
+                qdata::db::MAX_SHARD_BYTES / 1_048_576
+            );
+            println!(
+                "schema v{} | 原始数据版本 {} | 上次同步时间戳 {}",
                 st.schema_version.unwrap_or_default(),
                 st.raw_version.unwrap_or_else(|| "-".into()),
                 st.synced_at.unwrap_or_else(|| "-".into())
@@ -671,12 +682,43 @@ fn cmd_data(args: &[String]) -> Result<()> {
                 if st.synced { "已最新" } else { "需要同步" }
             );
             for (t, n) in &st.rows {
-                println!("  {t:<12} {n:>10} 行");
+                println!("  {t:<16} {n:>10} 行");
+            }
+            Ok(())
+        }
+        "shards" => {
+            if !qdata::db::exists(&db_path) {
+                println!("分片库尚未创建: {}", db_path.display());
+                return Ok(());
+            }
+            let db = qdata::db::Db::open_readonly(&db_path)?;
+            let list = db.shard_list()?;
+            let over = list
+                .iter()
+                .filter(|s| s.bytes > qdata::db::MAX_SHARD_BYTES)
+                .count();
+            let total: u64 = list.iter().map(|s| s.bytes).sum();
+            println!(
+                "分片 {} 个，合计 {:.1} MB，最大 {:.1} MB，超限 {} 个（上限 {} MB）",
+                list.len(),
+                total as f64 / 1_048_576.0,
+                list.first().map(|s| s.bytes).unwrap_or(0) as f64 / 1_048_576.0,
+                over,
+                qdata::db::MAX_SHARD_BYTES / 1_048_576
+            );
+            for s in list.iter().take(20) {
+                println!(
+                    "  {:>8.2} MB  {:>10} 行  {:<16} {}",
+                    s.bytes as f64 / 1_048_576.0,
+                    s.rows,
+                    s.dataset,
+                    s.part
+                );
             }
             Ok(())
         }
         _ => Err(anyhow!(
-            "用法: rustquant data sync|status [--data-root PATH] [--db PATH]"
+            "用法: rustquant data sync|status|shards [--data-root PATH] [--db PATH]"
         )),
     }
 }
@@ -736,15 +778,16 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
         }
     }
 
-    let t0 = Instant::now();
     // 预热 400 个自然日，保证起始日就有 lookback / 均额 / 因子等历史
     let load_start = start - 400;
-    let md = MarketData::load(&store, load_start, end, &index_codes)?;
+    let (md, info) = MarketData::load_with_info(&store, load_start, end, &index_codes)?;
     println!(
-        "载入 {} 只标的、{} 个交易日，用时 {:.2}s",
+        "载入 {} 只标的、{} 个交易日，来源：{}（{}），用时 {:.2}s",
         md.symbols.len(),
         md.day_symbols.len(),
-        t0.elapsed().as_secs_f64()
+        info.source,
+        info.detail,
+        info.secs
     );
 
     let cfg = BacktestConfig {
@@ -846,7 +889,8 @@ fn cmd_screen(args: &[String]) -> Result<()> {
         None => latest_date(&store).ok_or_else(|| anyhow!("无法确定最新交易日，请用 --date 指定"))?,
     };
     let start = date - 500; // 载入约 1.5 年历史用于回看
-    let md = MarketData::load(&store, start, date, &[])?;
+    let (md, info) = MarketData::load_with_info(&store, start, date, &[])?;
+    println!("行情载入：来源 {}，用时 {:.2}s", info.source, info.secs);
     let sp = SelectParams {
         top_k,
         board: BoardFilter::parse(&opt_or(args, "--board", "main")),

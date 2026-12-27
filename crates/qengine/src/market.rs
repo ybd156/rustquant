@@ -1,10 +1,51 @@
 //! 内存行情：按标的存日线序列，另含涨跌停、ST、市值、复权因子、指数。
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::time::Instant;
 
 use anyhow::Result;
 use qcore::{Date, Limit};
 use qdata::Store;
+
+/// 轻量 FNV-1a 哈希器：用于 (u32, Date) 键的大表（涨跌停/市值），
+/// 比 std 默认 SipHash 快数倍，显著缩短 DB/快照载入时间。
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher {
+    hash: u64,
+}
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.hash == 0 {
+            0xcbf29ce484222325
+        } else {
+            self.hash
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.hash = h;
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// 一次载入的来源与耗时（用于桌面端/CLI 展示真实数据源，不再假装「首次运行」）。
+#[derive(Clone, Debug)]
+pub struct LoadInfo {
+    /// 实际数据源：二进制快照 / DuckDB 数据库 / Parquet 直读
+    pub source: &'static str,
+    /// 细节：快照或数据库路径；回退时写明原因
+    pub detail: String,
+    /// 本次载入耗时（秒）
+    pub secs: f64,
+    /// 是否命中持久化快照
+    pub snapshot_hit: bool,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Series {
@@ -127,38 +168,121 @@ pub struct MarketData {
     pub series: Vec<Option<Series>>,
     /// 每个交易日有 bar 的标的列表。
     pub day_symbols: BTreeMap<Date, Vec<u32>>,
-    pub limits: HashMap<(u32, Date), Limit>,
+    pub limits: FastMap<(u32, Date), Limit>,
     pub st: HashMap<u32, Vec<(Date, Date)>>,
-    pub mv: HashMap<(u32, Date), f64>,
+    pub mv: FastMap<(u32, Date), f64>,
     pub list_dates: HashMap<u32, Date>,
     pub adj: HashMap<u32, Vec<(Date, f64)>>,
     pub index: HashMap<String, Vec<(Date, f64)>>,
 }
 
 impl MarketData {
-    /// 统一入口：优先使用本地 DuckDB 列式缓存（自动增量同步），
-    /// 不可用（未建库 / 被占用 / 出错）时回退到 Parquet 直读。
+    /// 统一入口：返回行情数据与载入来源/耗时信息。
+    ///
+    /// 顺序：
+    /// 1) 持久化二进制快照（`.cache/snapshots/`，按数据版本/区间/指数代码做 key，不碰 DuckDB 锁）；
+    /// 2) 只读打开 DuckDB 分片库（必要时短暂持写锁同步核心数据集后释放），载入成功后写快照；
+    /// 3) 数据库不可用（未建库 / 被占用 / 出错）时回退 Parquet 直读，并在 `detail` 中写明原因。
     /// 设置环境变量 `RUSTQUANT_NO_DB=1` 可强制走 Parquet。
+    pub fn load_with_info(
+        store: &Store,
+        start: Date,
+        end: Date,
+        index_codes: &[String],
+    ) -> Result<(MarketData, LoadInfo)> {
+        let t0 = Instant::now();
+        if std::env::var("RUSTQUANT_NO_DB").ok().as_deref() == Some("1") {
+            let md = Self::load_parquet(store, start, end, index_codes)?;
+            return Ok((
+                md,
+                LoadInfo {
+                    source: "Parquet 直读",
+                    detail: "环境变量 RUSTQUANT_NO_DB=1".to_string(),
+                    secs: t0.elapsed().as_secs_f64(),
+                    snapshot_hit: false,
+                },
+            ));
+        }
+        let db_path = qdata::db::default_db_path();
+        let version = store
+            .manifest_version()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let key = crate::snapshot::snapshot_key(&db_path, &version, start, end, index_codes);
+        let snap_path = crate::snapshot::snapshot_path(&db_path, &key);
+
+        // 1) 快照优先
+        if snap_path.exists() {
+            match crate::snapshot::load(&snap_path, &key) {
+                Ok(md) => {
+                    return Ok((
+                        md,
+                        LoadInfo {
+                            source: "二进制快照",
+                            detail: snap_path.display().to_string(),
+                            secs: t0.elapsed().as_secs_f64(),
+                            snapshot_hit: true,
+                        },
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("[qdata] 快照不可用（将重建）: {e:#}");
+                    let _ = std::fs::remove_file(&snap_path);
+                }
+            }
+        }
+
+        // 2) DuckDB 只读载入
+        match Self::load_from_db_path(store, &db_path, start, end, index_codes) {
+            Ok(md) => {
+                let load_secs = t0.elapsed().as_secs_f64();
+                let detail = db_path.display().to_string();
+                let ts = Instant::now();
+                if let Err(e) = crate::snapshot::save(&snap_path, &key, &md) {
+                    eprintln!("[qdata] 写入快照失败（不影响本次载入）: {e:#}");
+                } else {
+                    eprintln!(
+                        "[qdata] 已写入二进制快照 {}（{:.2}s）",
+                        snap_path.display(),
+                        ts.elapsed().as_secs_f64()
+                    );
+                }
+                Ok((
+                    md,
+                    LoadInfo {
+                        source: "DuckDB 数据库",
+                        detail,
+                        secs: load_secs,
+                        snapshot_hit: false,
+                    },
+                ))
+            }
+            Err(e) => {
+                eprintln!("[qdata] DuckDB 缓存不可用，回退 Parquet 直读: {e:#}");
+                let md = Self::load_parquet(store, start, end, index_codes)?;
+                Ok((
+                    md,
+                    LoadInfo {
+                        source: "Parquet 直读",
+                        detail: format!("DuckDB 不可用：{e:#}"),
+                        secs: t0.elapsed().as_secs_f64(),
+                        snapshot_hit: false,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// 兼容旧调用：只返回行情数据（不关心来源/耗时）。
     pub fn load(
         store: &Store,
         start: Date,
         end: Date,
         index_codes: &[String],
     ) -> Result<MarketData> {
-        if std::env::var("RUSTQUANT_NO_DB").ok().as_deref() == Some("1") {
-            return Self::load_parquet(store, start, end, index_codes);
-        }
-        let path = qdata::db::default_db_path();
-        match Self::load_from_db_path(store, &path, start, end, index_codes) {
-            Ok(md) => Ok(md),
-            Err(e) => {
-                eprintln!("[qdata] DuckDB 缓存不可用，回退 Parquet 直读: {e:#}");
-                Self::load_parquet(store, start, end, index_codes)
-            }
-        }
+        Self::load_with_info(store, start, end, index_codes).map(|(md, _)| md)
     }
 
-    /// 打开（必要时增量同步）指定路径的 DuckDB 库并从库中载入行情。
+    /// 只读打开（必要时短暂同步核心数据集后释放写锁）指定路径的 DuckDB 库并载入行情。
     pub fn load_from_db_path(
         store: &Store,
         db_path: &std::path::Path,
@@ -166,7 +290,9 @@ impl MarketData {
         end: Date,
         index_codes: &[String],
     ) -> Result<MarketData> {
-        let db = qdata::db::Db::open_synced(store, db_path)?;
+        // 回测/选股只依赖核心数据集（日线、涨跌停、市值、复权、ST、主表、日历、指数），
+        // 不同步分钟线、新闻等大表，避免首次回测在后台重建全部数据。
+        let db = qdata::db::Db::open_core_readonly(store, db_path, |_| {})?;
         Self::load_from_db(&db, start, end, index_codes)
     }
 
@@ -184,9 +310,9 @@ impl MarketData {
             symbol_id: HashMap::new(),
             series: Vec::new(),
             day_symbols: BTreeMap::new(),
-            limits: HashMap::new(),
+            limits: FastMap::default(),
             st: HashMap::new(),
-            mv: HashMap::new(),
+            mv: FastMap::default(),
             list_dates: HashMap::new(),
             adj: HashMap::new(),
             index: HashMap::new(),
@@ -384,9 +510,9 @@ impl MarketData {
             symbol_id: HashMap::new(),
             series: Vec::new(),
             day_symbols: BTreeMap::new(),
-            limits: HashMap::new(),
+            limits: FastMap::default(),
             st: HashMap::new(),
-            mv: HashMap::new(),
+            mv: FastMap::default(),
             list_dates: HashMap::new(),
             adj: HashMap::new(),
             index: HashMap::new(),

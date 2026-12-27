@@ -65,6 +65,15 @@ pub struct App {
     pub hist_seq: u32,
     pub latest_date: String,
     pub last_export: Option<String>,
+    /// 分片数据库缓存状态（数据管理页的「数据库缓存」区块）。
+    pub db_core: Option<qdata::db::DbStatus>,
+    pub db_all: Option<qdata::db::DbStatus>,
+    pub db_shards: Vec<qdata::db::ShardInfo>,
+    pub db_busy: bool,
+    pub db_progress: String,
+    pub db_message: String,
+    pub db_error: Option<String>,
+    pub db_show_shards: bool,
     /// 开发辅助：--screenshot <png> 在首屏渲染完成后自动截屏保存并退出。
     pub shot: Option<String>,
     pub shot_scroll: f32,
@@ -158,6 +167,14 @@ impl App {
             hist_seq: 1,
             latest_date: end_text.clone(),
             last_export: None,
+            db_core: None,
+            db_all: None,
+            db_shards: Vec::new(),
+            db_busy: false,
+            db_progress: String::new(),
+            db_message: String::new(),
+            db_error: None,
+            db_show_shards: false,
             history: Vec::new(),
             shot,
             shot_scroll,
@@ -178,6 +195,10 @@ impl App {
             );
         }
         app.start_info();
+        if root_found {
+            // 启动自动检查分片数据库缓存：缺失或核心数据集有变更时后台增量同步，无需命令行操作。
+            app.start_db_auto_core();
+        }
         if autorun {
             match tab {
                 1 => app.start_screen(),
@@ -194,7 +215,7 @@ impl App {
         let Some(path) = self.shot.clone() else {
             return;
         };
-        if self.busy {
+        if self.busy || self.db_busy {
             return;
         }
         if let Some(err) = &self.error {
@@ -205,7 +226,11 @@ impl App {
             0 => self.out.is_some(),
             1 => self.scr.is_some(),
             4 => self.out.is_some(),
-            _ => self.info.is_some(),
+            _ => {
+                self.info.is_some()
+                    && !self.db_busy
+                    && (self.db_core.is_some() || self.db_error.is_some())
+            }
         };
         if !ready {
             return;
@@ -305,6 +330,57 @@ impl App {
         if self.job_tx.send(Job::Screen(self.sc.clone())).is_err() {
             self.busy = false;
             self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    pub fn start_db_refresh(&mut self) {
+        if self.db_busy {
+            return;
+        }
+        self.db_busy = true;
+        self.db_error = None;
+        self.db_progress = "正在读取分片库状态…".into();
+        if self.job_tx.send(Job::DbRefresh).is_err() {
+            self.db_busy = false;
+            self.db_error = Some("后台线程已退出".into());
+        }
+    }
+
+    pub fn start_db_sync(&mut self, all: bool) {
+        if self.db_busy {
+            return;
+        }
+        self.db_busy = true;
+        self.db_error = None;
+        self.db_progress = if all {
+            "准备同步全部数据…".into()
+        } else {
+            "准备同步核心数据…".into()
+        };
+        self.log(
+            0,
+            if all {
+                "提交数据库缓存任务 · 同步全部数据"
+            } else {
+                "提交数据库缓存任务 · 同步核心数据"
+            },
+        );
+        if self.job_tx.send(Job::DbSync { all }).is_err() {
+            self.db_busy = false;
+            self.db_error = Some("后台线程已退出".into());
+        }
+    }
+
+    pub fn start_db_auto_core(&mut self) {
+        if self.db_busy {
+            return;
+        }
+        self.db_busy = true;
+        self.db_error = None;
+        self.db_progress = "正在检查核心数据缓存…".into();
+        if self.job_tx.send(Job::DbAutoCore).is_err() {
+            self.db_busy = false;
+            self.db_error = Some("后台线程已退出".into());
         }
     }
 
@@ -437,6 +513,27 @@ impl App {
                         self.log(2, format!("数据体检: {err}"));
                     }
                     self.info = Some(info);
+                }
+                Msg::DbProgress(text) => {
+                    self.db_progress = text;
+                }
+                Msg::Db(res) => {
+                    self.db_busy = false;
+                    match res {
+                        Ok(o) => {
+                            self.db_core = o.core;
+                            self.db_all = o.all;
+                            self.db_shards = o.shards;
+                            self.db_message = o.message.clone();
+                            self.db_error = None;
+                            self.log(0, format!("数据库缓存 · {}", o.message));
+                        }
+                        Err(e) => {
+                            self.log(2, format!("数据库缓存失败: {e}"));
+                            self.db_error = Some(e);
+                            self.db_message = "操作失败".into();
+                        }
+                    }
                 }
             }
         }
@@ -864,19 +961,13 @@ impl App {
                             .min_size(Vec2::new(62.0, 28.0)),
                     );
                 });
-                pfield(ui, "初始资金(万)", 74.0, |ui| {
-                    let mut wan = self.bt.cash / 10_000.0;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut wan)
-                                .range(10.0..=100_000.0)
-                                .speed(10.0)
-                                .min_size(Vec2::new(74.0, 28.0)),
-                        )
-                        .changed()
-                    {
-                        self.bt.cash = wan * 10_000.0;
-                    }
+                pfield(ui, "初始资金(元)", 108.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bt.cash_text)
+                            .desired_width(108.0)
+                            .margin(Margin::symmetric(8, 6))
+                            .hint_text("元，任意正数"),
+                    );
                 });
                 if ui.available_width() >= 230.0 {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1020,7 +1111,7 @@ impl App {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(format!(
-                    "{}  ·  首次运行需载入全市场日线（约 10–20 秒）；同一区间的后续回测复用内存缓存，约 2 秒。",
+                    "{}  ·  数据来源自动选择：二进制快照 → DuckDB 只读库 → Parquet；实际来源与耗时见运行日志。",
                     strategy_hint(self.bt.strategy)
                 ))
                 .size(FS_MICRO)
