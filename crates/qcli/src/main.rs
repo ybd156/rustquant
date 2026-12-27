@@ -243,7 +243,7 @@ pub fn analyze_benchmark(md: &MarketData, res: &BacktestResult) -> BenchStats {
         }
     }
     let mut peak = f64::MIN;
-    let mut mdd = 0.0;
+    let mut mdd: f64 = 0.0;
     for v in nav.iter().filter(|v| v.is_finite()) {
         if *v > peak {
             peak = *v;
