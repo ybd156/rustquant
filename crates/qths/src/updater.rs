@@ -197,6 +197,7 @@ impl Updater {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(0)
             .user_agent("rustquant-qths/0.1 (+https://github.com/ybd156/rustquant)")
             .build()
             .map_err(|e| ThsError::Upstream(format!("创建 HTTP 客户端失败：{e}")))?;
@@ -764,22 +765,30 @@ mod tests {
             let hits = Arc::new(Mutex::new(Vec::new()));
             let sd = shutdown.clone();
             let h = hits.clone();
+            let handler: Arc<dyn Fn(&str) -> (u16, Vec<u8>, String) + Send + Sync> = Arc::from(handler);
             let handle = std::thread::spawn(move || {
                 while !sd.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-                            if let Some(path) = read_path(&mut stream) {
-                                h.lock().unwrap().push(path.clone());
-                                let (status, body, ctype) = handler(&path);
-                                let head = format!(
-                                    "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                );
-                                let _ = stream.write_all(head.as_bytes());
-                                let _ = stream.write_all(&body);
-                                let _ = stream.flush();
-                            }
+                            // 每个连接独立线程处理：避免 keep-alive/并发请求被单线程串行阻塞
+                            let h = h.clone();
+                            let handler = handler.clone();
+                            std::thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+                                if let Some(path) = read_path(&mut stream) {
+                                    h.lock().unwrap().push(path.clone());
+                                    let (status, body, ctype) = handler(&path);
+                                    let head = format!(
+                                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.write_all(&body);
+                                    let _ = stream.flush();
+                                }
+                            });
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));

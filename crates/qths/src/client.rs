@@ -61,6 +61,7 @@ impl ThsTradeClient {
             .timeout(timeout)
             .connect_timeout(timeout)
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| ThsError::Config(format!("创建 HTTP 客户端失败：{e}")))?;
         Ok(Self {
@@ -404,28 +405,35 @@ mod tests {
             let received = Arc::new(Mutex::new(Vec::new()));
             let sd = shutdown.clone();
             let rec = received.clone();
+            let handler: Arc<dyn Fn(&str, &str, &Value) -> (u16, String) + Send + Sync> = Arc::from(handler);
             let handle = std::thread::spawn(move || {
                 while !sd.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
-                            if let Some((method, path, body)) = read_http(&mut stream) {
-                                rec.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
-                                let (status, resp) = handler(&method, &path, &body);
-                                let reason = match status {
-                                    200 => "OK",
-                                    400 => "Bad Request",
-                                    404 => "Not Found",
-                                    _ => "Internal Server Error",
-                                };
-                                let out = format!(
-                                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                                    resp.len()
-                                );
-                                let _ = stream.write_all(out.as_bytes());
-                                let _ = stream.flush();
-                            }
+                            // 每个连接独立线程处理，避免单线程串行造成超时/竞态
+                            let rec = rec.clone();
+                            let handler = handler.clone();
+                            std::thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+                                if let Some((method, path, body)) = read_http(&mut stream) {
+                                    rec.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+                                    let (status, resp) = handler(&method, &path, &body);
+                                    let reason = match status {
+                                        200 => "OK",
+                                        400 => "Bad Request",
+                                        404 => "Not Found",
+                                        _ => "Internal Server Error",
+                                    };
+                                    let out = format!(
+                                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                        resp.len()
+                                    );
+                                    let _ = stream.write_all(out.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                            });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));
