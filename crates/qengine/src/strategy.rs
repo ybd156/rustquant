@@ -86,8 +86,9 @@ impl StrategyKind {
         }
     }
 
-    /// 在 date 收盘后选股，返回 (symbol_id, weight) 等权列表。
-    pub fn select(&self, md: &MarketData, date: Date, p: &SelectParams) -> Vec<(u32, f64)> {
+    /// 在 date 收盘后按因子打分选股，返回按得分降序排列的 (symbol_id, score) 列表。
+    /// 只使用 date 当日及之前的数据（无未来函数）；score 越大越优先。
+    pub fn select_scored(&self, md: &MarketData, date: Date, p: &SelectParams) -> Vec<(u32, f64)> {
         let empty: Vec<u32> = Vec::new();
         let ids = md.day_symbols.get(&date).unwrap_or(&empty);
         let mut cands: Vec<(u32, f64)> = Vec::new();
@@ -151,6 +152,12 @@ impl StrategyKind {
                 .then_with(|| md.symbols[a.0 as usize].cmp(&md.symbols[b.0 as usize]))
         });
         cands.truncate(p.top_k);
+        cands
+    }
+
+    /// 在 date 收盘后选股，返回 (symbol_id, weight) 等权列表。
+    pub fn select(&self, md: &MarketData, date: Date, p: &SelectParams) -> Vec<(u32, f64)> {
+        let cands = self.select_scored(md, date, p);
         if cands.is_empty() {
             return Vec::new();
         }

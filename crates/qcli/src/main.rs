@@ -29,13 +29,14 @@ fn main() {
         "data" => cmd_data(&args),
         "backtest" => cmd_backtest(&args),
         "screen" => cmd_screen(&args),
+        "walkforward" => cmd_walkforward(&args),
         "serve" => cmd_serve(&args),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
         }
         other => Err(anyhow!(
-            "未知子命令: {other}（可用: data-check | data sync|status | backtest | screen | serve）"
+            "未知子命令: {other}（可用: data-check | data sync|status | backtest | screen | walkforward | serve）"
         )),
     };
     if let Err(e) = res {
@@ -63,6 +64,14 @@ fn usage() {
   rustquant screen     [--data-root PATH] [--strategy lowvol] [--lookback 250]
                        [--top 10] [--date YYYY-MM-DD] [--board main|all]
                        [--min-amount 50000000]
+  rustquant walkforward [--data-root PATH] [--train-years 3] [--test-years 1]
+                       [--step-years 1] [--start-year 2014] [--top 10]
+                       [--compact true|false] [--board main|all] [--min-amount 50000000]
+                       [--out walkforward.json] [--ledger-dir PATH] [--fresh true|false]
+                       预测账本：每个调仓日追加预测（top N+得分+参数+数据截止日），到期自动结算
+                       （T+1开盘买入→下一调仓日开盘卖出、命中率、Spearman IC、相对沪深300超额），
+                       每折仅用训练窗口选参（改进）后原样跑未见过的测试窗口；账本按数据版本追加
+                       新版本 ledger_vNNNN.json，旧版本与历史预测/评分永不改写。
   rustquant serve      [--data-root PATH] [--port 8787]
 
 默认数据根目录: 自动定位（--data-root → RUSTQUANT_DATA_ROOT → 工作目录向上 → 程序目录向上）
@@ -879,4 +888,202 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let root = data_root(args)?;
     let port = opt_usize(args, "--port", 8787)? as u16;
     server::serve(root.to_string_lossy().into_owned(), port)
+}
+
+fn cmd_walkforward(args: &[String]) -> Result<()> {
+    use qengine::walkforward::{
+        advance, build_grid, default_ledger_dir, ledger_changed, ledger_to_json,
+        load_latest_ledger, save_new_version, DataVersion, WfConfig,
+    };
+
+    let root = data_root(args)?;
+    let train_years = opt_usize(args, "--train-years", 3)?.max(1) as i32;
+    let test_years = opt_usize(args, "--test-years", 1)?.max(1) as i32;
+    let step_years = opt_usize(args, "--step-years", 1)?.max(1) as i32;
+    let start_year = opt_usize(args, "--start-year", 2014)? as i32;
+    let top = opt_usize(args, "--top", 10)?.max(1);
+    let compact = opt_or(args, "--compact", "false") != "false";
+    let d = FeeConfig::default();
+    let cfg = WfConfig {
+        train_years,
+        test_years,
+        step_years,
+        start_year,
+        grid: build_grid(top, compact),
+        board: opt_or(args, "--board", "main"),
+        min_amount: opt_f64(args, "--min-amount", 50_000_000.0)?,
+        min_list_days: opt_usize(args, "--min-list-days", 120)? as i32,
+        exclude_st: opt_or(args, "--exclude-st", "true") != "false",
+        commission_rate: opt_f64(args, "--commission", d.commission_rate)?,
+        stamp_duty_rate: opt_f64(args, "--stamp", d.stamp_duty_rate)?,
+        transfer_fee_rate: opt_f64(args, "--transfer", d.transfer_fee_rate)?,
+        slippage_bps: opt_f64(args, "--slippage-bps", d.slippage_bps)?,
+    };
+
+    let store = Store::new(root.clone());
+    let end = latest_date(&store).unwrap_or_else(|| parse_date("2026-12-24").unwrap());
+    let train_start_year = start_year - train_years;
+    let train_start = parse_date(&format!("{:04}-01-01", train_start_year))
+        .ok_or_else(|| anyhow!("起始年份非法"))?;
+    // 预热 400 个自然日，保证训练期首日就有 lookback / 均额 / 因子历史
+    let load_start = train_start - 400;
+    let t0 = Instant::now();
+    let md = MarketData::load(&store, load_start, end, &[DEFAULT_INDEX.to_string()])?;
+    println!(
+        "载入 {} 只标的、{} 个交易日（{} ~ {}），用时 {:.2}s",
+        md.symbols.len(),
+        md.day_symbols.len(),
+        format_date(load_start),
+        format_date(end),
+        t0.elapsed().as_secs_f64()
+    );
+    let dv = DataVersion {
+        data_dir: root.display().to_string(),
+        last_date: format_date(end),
+        n_days: md.day_symbols.len(),
+        n_symbols: md.symbols.len(),
+    };
+
+    let ledger_dir = match opt(args, "--ledger-dir") {
+        Some(p) => PathBuf::from(p),
+        None => default_ledger_dir(),
+    };
+    let fresh = opt_or(args, "--fresh", "false") != "false";
+    let existing = if fresh {
+        None
+    } else {
+        load_latest_ledger(&ledger_dir).map(|(_, l)| l)
+    };
+    println!(
+        "候选参数 {} 组；训练 {} 年 / 测试 {} 年 / 步长 {} 年，起始年 {}；账本目录 {}",
+        cfg.grid.len(),
+        train_years,
+        test_years,
+        step_years,
+        start_year,
+        ledger_dir.display()
+    );
+    let t1 = Instant::now();
+    let mut ledger = advance(&md, &cfg, existing.clone(), &dv, |msg| println!("  · {msg}"));
+    println!("推进用时 {:.2}s", t1.elapsed().as_secs_f64());
+
+    let changed = match &existing {
+        Some(old) => ledger_changed(old, &ledger),
+        None => true,
+    };
+    if changed {
+        let path = save_new_version(&ledger_dir, &mut ledger)?;
+        println!(
+            "账本新版本: {} (v{}, parent={:?})",
+            path.display(),
+            ledger.version,
+            ledger.parent_version
+        );
+    } else {
+        println!(
+            "数据未推进：账本保持 v{} 不变（{}），历史预测/评分未被改写",
+            ledger.version,
+            ledger_dir.display()
+        );
+    }
+    let out = opt_or(args, "--out", "walkforward.json");
+    fs::write(&out, ledger_to_json(&ledger)?)?;
+    println!("已写出 {out}");
+
+    let s = &ledger.summary;
+    println!("========== 滚动样本外验证（walk-forward） ==========");
+    println!(
+        "折数 {}  预测 {} 条（已结算 {} / 待验证 {}）  样本外区间: {} ~ {}",
+        s.n_folds,
+        s.n_predictions,
+        s.n_settled,
+        s.n_pending,
+        s.oos_start.clone().unwrap_or_default(),
+        s.oos_end.clone().unwrap_or_default()
+    );
+    println!(
+        "OOS 总收益 {:.2}%  年化 {:.2}%  Sharpe {:.2}  最大回撤 {:.2}%  Calmar {:.2}",
+        s.total_return * 100.0,
+        s.cagr * 100.0,
+        s.sharpe,
+        s.max_drawdown * 100.0,
+        s.calmar
+    );
+    println!(
+        "基准(沪深300) 总收益 {:.2}%  年化 {:.2}%  超额 总 {:.2}% / 年化 {:.2}%",
+        s.bench_total_return * 100.0,
+        s.bench_cagr * 100.0,
+        s.excess_total * 100.0,
+        s.excess_cagr * 100.0
+    );
+    println!(
+        "平均命中率 {:.1}%  平均IC {}  胜基准比例 {:.1}%",
+        s.avg_hit_rate * 100.0,
+        s.avg_ic
+            .map(|x| format!("{:.3}", x))
+            .unwrap_or_else(|| "-".into()),
+        s.beat_rate * 100.0
+    );
+    println!("逐折:");
+    for f in &s.fold_stats {
+        println!(
+            "  折{} 训练 {}~{} 选 {} | 测试 {}~{} 预测{}/结算{} 收益 {:.2}% 超额 {:.2}% Sharpe {:.2} 回撤 {:.2}% 命中率 {:.1}% IC {} {}",
+            f.fold_id,
+            f.train_start,
+            f.train_end,
+            f.selected.label(),
+            f.test_start,
+            f.test_end,
+            f.n_predictions,
+            f.n_settled,
+            f.total_return * 100.0,
+            f.excess * 100.0,
+            f.sharpe,
+            f.max_drawdown * 100.0,
+            f.hit_rate * 100.0,
+            f.ic.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "-".into()),
+            if f.beat_bench { "胜基准" } else { "跑输基准" }
+        );
+    }
+    if !s.yearly.is_empty() {
+        println!("逐年度:");
+        for y in &s.yearly {
+            println!(
+                "  {} 策略 {:.2}% 基准 {:.2}% 超额 {:.2}% 命中率 {:.1}% IC {} (n={})",
+                y.year,
+                y.ret * 100.0,
+                y.bench_ret * 100.0,
+                y.excess * 100.0,
+                y.hit_rate * 100.0,
+                y.ic.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "-".into()),
+                y.n
+            );
+        }
+    }
+    println!("参数演化:");
+    for e in &s.param_evolution {
+        let prev = e
+            .prev_selected
+            .as_ref()
+            .map(|c| c.label())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "  折{} 上折 {} → 本折 {} | 上折参数本折测试期 {} vs 本折参数 {}（{}）",
+            e.fold_id,
+            prev,
+            e.selected.label(),
+            e.prev_test_return
+                .map(|x| format!("{:.2}%", x * 100.0))
+                .unwrap_or_else(|| "-".into()),
+            e.cur_test_return
+                .map(|x| format!("{:.2}%", x * 100.0))
+                .unwrap_or_else(|| "-".into()),
+            match e.switch_improved {
+                Some(true) => "改进有效",
+                Some(false) => "改进未提升",
+                None => "无法比较",
+            }
+        );
+    }
+    Ok(())
 }

@@ -561,6 +561,7 @@ pub enum NavIcon {
     Data,
     Library,
     History,
+    Forecast,
     Settings,
 }
 
@@ -613,6 +614,21 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
             p.circle_stroke(c, 5.4, s);
             p.line_segment([c, Pos2::new(c.x, c.y - 3.2)], s);
             p.line_segment([c, Pos2::new(c.x + 2.6, c.y + 1.2)], s);
+        }
+        NavIcon::Forecast => {
+            // 折线 + 节点：预测 → 验证 → 改进
+            let pts = [
+                Pos2::new(c.x - 5.6, c.y + 2.6),
+                Pos2::new(c.x - 1.8, c.y - 1.2),
+                Pos2::new(c.x + 1.2, c.y + 0.8),
+                Pos2::new(c.x + 5.4, c.y - 4.2),
+            ];
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], s);
+            }
+            for pt in pts {
+                p.circle_filled(pt, 1.5, color);
+            }
         }
         NavIcon::Settings => {
             // 三根滑杆：设置

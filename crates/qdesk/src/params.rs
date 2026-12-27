@@ -9,6 +9,10 @@ use eframe::egui;
 use qcore::{format_date, parse_date, Date, FeeConfig, Metrics, Side};
 use qdata::Store;
 use qengine::{run, BacktestConfig, BoardFilter, MarketData, SelectParams, StrategyKind};
+use qengine::walkforward::{
+    advance, default_ledger_dir, ledger_changed, load_latest_ledger, save_new_version,
+    DataVersion, Ledger, WfConfig,
+};
 
 use crate::analysis::{self, Analytics, BENCH_CODE};
 
@@ -167,12 +171,27 @@ pub enum Job {
     Bt(BtParams),
     Screen(ScreenParams),
     Info,
+    WalkForward,
 }
 
 pub enum Msg {
     Bt(Result<BtOutcome, String>),
     Screen(Result<ScreenOutcome, String>),
     Info(DataInfo),
+    WalkForward(Result<WfOutcome, String>),
+}
+
+/// 滚动验证（预测 → 验证 → 改进）结果：账本 + 本次推进日志。
+pub struct WfOutcome {
+    pub ledger: Ledger,
+    pub ledger_dir: String,
+    pub version: u32,
+    pub parent: Option<u32>,
+    pub changed: bool,
+    pub logs: Vec<(u8, String)>,
+    pub secs: f64,
+    pub cached: bool,
+    pub load_secs: f64,
 }
 
 pub type Cache = Option<(Date, Date, Arc<MarketData>)>;
@@ -188,6 +207,7 @@ pub fn spawn_worker(root: String, ctx: egui::Context) -> (Sender<Job>, Receiver<
                 Job::Bt(p) => Msg::Bt(do_backtest(&store, &mut cache, &p)),
                 Job::Screen(p) => Msg::Screen(do_screen(&store, &mut cache, &p)),
                 Job::Info => Msg::Info(build_info(&store, &root)),
+                Job::WalkForward => Msg::WalkForward(do_walkforward(&store, &mut cache, &root)),
             };
             if msg_tx.send(msg).is_err() {
                 break;
@@ -547,4 +567,108 @@ fn build_info(store: &Store, root: &str) -> DataInfo {
     logs.push((1, format!("数据体检完成，用时 {:.2}s", info.secs)));
     info.logs = logs;
     info
+}
+
+/// 滚动验证（walk-forward）：读取最新数据版本，按「当时信息预测 → 后续验证 → 据此改进」
+/// 推进预测账本；数据未推进时不写新版本，历史预测与评分永不改写。
+fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutcome, String> {
+    let mut logs: Vec<(u8, String)> = Vec::new();
+    let end = store
+        .read_index_daily(BENCH_CODE)
+        .ok()
+        .and_then(|v| v.last().map(|b| b.date))
+        .ok_or_else(|| "未能读取基准指数日线，无法确定最新交易日".to_string())?;
+    let cfg = WfConfig::default();
+    let train_start = parse_date(&format!("{:04}-01-01", cfg.start_year - cfg.train_years))
+        .ok_or_else(|| "起始年份非法".to_string())?;
+    let load_start = train_start - 400;
+    logs.push((
+        0,
+        format!(
+            "预测账本推进：数据截至 {} · 候选参数 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
+            format_date(end),
+            cfg.grid.len(),
+            cfg.train_years,
+            cfg.test_years,
+            cfg.step_years,
+            cfg.start_year
+        ),
+    ));
+    let (md, cached, load_secs) =
+        ensure_data(store, cache, load_start, end, &[BENCH_CODE.to_string()])?;
+    logs.push((
+        0,
+        format!(
+            "行情载入：{} 只标的 · {} 个交易日 · {} · {:.2}s",
+            md.symbols.len(),
+            md.day_symbols.len(),
+            if cached { "命中内存缓存" } else { "首次载入" },
+            load_secs
+        ),
+    ));
+    let dv = DataVersion {
+        data_dir: root.to_string(),
+        last_date: format_date(end),
+        n_days: md.day_symbols.len(),
+        n_symbols: md.symbols.len(),
+    };
+    let ledger_dir = default_ledger_dir();
+    let existing = load_latest_ledger(&ledger_dir).map(|(_, l)| l);
+    let t0 = Instant::now();
+    let mut ledger = advance(&md, &cfg, existing.clone(), &dv, |msg| {
+        logs.push((0, msg.to_string()))
+    });
+    let secs = t0.elapsed().as_secs_f64();
+    let changed = match &existing {
+        Some(old) => ledger_changed(old, &ledger),
+        None => true,
+    };
+    if changed {
+        let path = save_new_version(&ledger_dir, &mut ledger)
+            .map_err(|e| format!("写入预测账本失败: {e:#}"))?;
+        logs.push((
+            1,
+            format!(
+                "账本新版本 v{}（parent={:?}）→ {}；旧版本、历史预测与评分均未改动",
+                ledger.version,
+                ledger.parent_version,
+                path.display()
+            ),
+        ));
+    } else {
+        logs.push((
+            0,
+            format!(
+                "数据未推进：账本保持 v{}，历史预测与评分未被改写",
+                ledger.version
+            ),
+        ));
+    }
+    let s = &ledger.summary;
+    logs.push((
+        1,
+        format!(
+            "预测 {} 条（已结算 {} / 待验证 {}）· OOS {} ~ {} · OOS 总收益 {:+.2}% · 超额 {:+.2}%",
+            s.n_predictions,
+            s.n_settled,
+            s.n_pending,
+            s.oos_start.clone().unwrap_or_else(|| "-".into()),
+            s.oos_end.clone().unwrap_or_else(|| "-".into()),
+            s.total_return * 100.0,
+            s.excess_total * 100.0
+        ),
+    ));
+    let version = ledger.version;
+    let parent = ledger.parent_version;
+    Ok(WfOutcome {
+        ledger,
+        ledger_dir: ledger_dir.display().to_string(),
+        version,
+        parent,
+        changed,
+        logs,
+        secs,
+        cached,
+        load_secs,
+    })
 }
