@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --workspace
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: Stage runtime DLL
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem target/release/build/libduckdb-sys/*/out/duckdb.dll | Select-Object -First 1
+          if (-not $dll) { throw "duckdb.dll not found in build output" }
+          Copy-Item $dll.FullName target/release/duckdb.dll -Force
+          Get-Item target/release/duckdb.dll | Select-Object Name, Length
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustquant-windows-x64
+          path: |
+            target/release/rustquant.exe
+            target/release/rustquant-desktop.exe
+            target/release/duckdb.dll
+          if-no-files-found: error

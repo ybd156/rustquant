@@ -1,0 +1,12 @@
+[package]
+name = "qdata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qcore = { path = "../qcore" }
+anyhow = "1"
+parquet = { version = "54", features = ["arrow", "snap", "zstd", "lz4", "flate2", "brotli"] }
+arrow-array = "54"
+duckdb = "1.20001.0"

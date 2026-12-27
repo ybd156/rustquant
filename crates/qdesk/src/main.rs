@@ -1,0 +1,1433 @@
+//! rustquant-desktop —— A 股量化研究平台（原生桌面版，eframe / egui）。
+//!
+//! release 构建不弹出控制台窗口（Windows GUI 子系统）。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//!
+//! 界面结构（暖纸实验笔记本 · 左导航 + 顶栏 + 中央工作区）：
+//!   底栏：全宽深色状态条（状态指示 + 运行耗时）
+//!   左栏：品牌（RQ / RustQuant / 实验笔记本）+ 功能导航（回测工作台 / 选股扫描 / 数据管理 / 策略库 / 运行记录 / 设置）+ 数据目录
+//!   顶栏：面包屑（页面名 / 摘要）+ 数据截至胶囊 + 主行动按钮
+//!   中央：页面内横向参数条（回测 / 选股）+ 报告 / 选股结果 / 数据体检 / 策略库 / 运行记录 / 设置（见 pages.rs）
+//!   运行日志不单独占栏：在「设置」页的「最近运行日志」块里查看
+
+mod analysis;
+mod charts;
+mod pages;
+mod params;
+mod theme;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+use eframe::egui;
+use egui::{
+    Align, Align2, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2,
+};
+use qcore::{format_date, parse_date};
+use qdata::Store;
+
+use params::*;
+use theme::*;
+
+pub struct LogEntry {
+    pub time: String,
+    pub level: u8,
+    pub text: String,
+}
+
+pub struct App {
+    pub root: String,
+    pub tab: usize,
+    pub bt: BtParams,
+    pub sc: ScreenParams,
+    /// 本次会话的运行记录（回测 / 选股），最新在前；保存参数快照以便「再次运行」。
+    pub history: Vec<HistEntry>,
+    pub job_tx: Sender<Job>,
+    pub msg_rx: Receiver<Msg>,
+    pub busy: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub out: Option<BtOutcome>,
+    pub scr: Option<ScreenOutcome>,
+    pub info: Option<DataInfo>,
+    pub logs: Vec<LogEntry>,
+    pub report_tab: usize,
+    pub symbol_sel: usize,
+    /// 回测工作台主图面板的子页签：0 净值 / 1 回撤 / 2 月度收益 / 3 持仓。
+    pub wb_chart_tab: usize,
+    /// 运行记录页：当前选中实验在 history 里的下标。
+    pub hist_sel: usize,
+    /// 运行记录页：策略筛选（None = 全部）。
+    pub hist_filter: Option<usize>,
+    /// 运行记录编号自增序列（R-0001 起）。
+    pub hist_seq: u32,
+    pub latest_date: String,
+    pub last_export: Option<String>,
+    /// 开发辅助：--screenshot <png> 在首屏渲染完成后自动截屏保存并退出。
+    pub shot: Option<String>,
+    pub shot_scroll: f32,
+    pub shot_frames: u32,
+    /// 截屏请求是否已发出（避免每帧重复请求截图）。
+    pub shot_requested: bool,
+    /// 数据就绪的时刻，用作截图回调的兜底超时。
+    pub shot_ready_since: Option<std::time::Instant>,
+    /// 截屏模式下要保留的页面页签与报告子页签（回测完成时不被重置）。
+    pub shot_tab: usize,
+    pub shot_report_tab: usize,
+}
+
+/// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
+#[derive(Clone)]
+pub struct HistEntry {
+    /// 实验编号（R-0001 起，本次会话内自增）。
+    pub id: u32,
+    /// 0 = 回测，1 = 选股。
+    pub kind: u8,
+    pub label: String,
+    pub detail: String,
+    pub metric: String,
+    /// 列表里用的短指标（如「收益 +51.47%」「入选 20 只」）。
+    pub short: String,
+    pub time: String,
+    /// 该次运行耗时（秒）：回测取 bt_secs，选股取 secs。
+    pub secs: f64,
+    /// 回测结果快照（选股为 None）：用于运行记录卡片展开后的净值图与最近交易。
+    pub out: Option<Arc<BtOutcome>>,
+    pub bt: Option<BtParams>,
+    pub sc: Option<ScreenParams>,
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        root: String,
+        root_found: bool,
+        root_searched: Vec<String>,
+        autorun: bool,
+        shot: Option<String>,
+        shot_scroll: f32,
+        tab: usize,
+        report_tab: usize,
+    ) -> Self {
+        setup_style(&cc.egui_ctx);
+        let (job_tx, msg_rx) = spawn_worker(root.clone(), cc.egui_ctx.clone());
+        // 最新交易日取自基准指数日线（Date 是 1970-01-01 起的天数）；
+        // 找不到数据时留空，绝不把 YYYYMMDD 字面量当 Date 格式化（曾显示成 57443-05-09）。
+        let end = if root_found {
+            Store::new(&root)
+                .read_index_daily(analysis::BENCH_CODE)
+                .ok()
+                .and_then(|v| v.last().map(|b| b.date))
+        } else {
+            None
+        };
+        let end_text = end.map(format_date).unwrap_or_default();
+        let root_err = if root_found {
+            None
+        } else {
+            Some(format!(
+                "未找到行情数据目录（已搜索：{}）。请把 quant_data_v2 放在工作区「行情」目录下，或用 --data-root / 环境变量 RUSTQUANT_DATA_ROOT 指定。",
+                root_searched.join("；")
+            ))
+        };
+        let mut app = Self {
+            bt: BtParams::default_with_end(&end_text),
+            sc: ScreenParams::default_with_date(&end_text),
+            root,
+            tab,
+            job_tx,
+            msg_rx,
+            busy: false,
+            status: if root_found {
+                "就绪 · 在上方参数条选择策略后点击「开始回测」".into()
+            } else {
+                "未找到行情数据目录".into()
+            },
+            error: root_err,
+            out: None,
+            scr: None,
+            info: None,
+            logs: Vec::new(),
+            report_tab,
+            symbol_sel: 0,
+            wb_chart_tab: 0,
+            hist_sel: 0,
+            hist_filter: None,
+            hist_seq: 1,
+            latest_date: end_text.clone(),
+            last_export: None,
+            history: Vec::new(),
+            shot,
+            shot_scroll,
+            shot_frames: 0,
+            shot_requested: false,
+            shot_ready_since: None,
+            shot_tab: tab,
+            shot_report_tab: report_tab,
+        };
+        let root_s = app.root.clone();
+        app.log(0, format!("应用启动 · 数据目录 {}", root_s));
+        if root_found {
+            app.log(0, format!("最新交易日 {}", end_text));
+        } else {
+            app.log(
+                2,
+                format!("未找到行情数据目录，已搜索：{}", root_searched.join("；")),
+            );
+        }
+        app.start_info();
+        if autorun {
+            match tab {
+                1 => app.start_screen(),
+                4 => app.start_bt(),
+                2..=5 => {}
+                _ => app.start_bt(),
+            }
+        }
+        app
+    }
+
+    /// 截屏模式：等当前页签数据就绪后请求一次窗口截图，保存 PNG 并退出进程。
+    fn shot_tick(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        if let Some(err) = &self.error {
+            eprintln!("screenshot mode: task failed: {err}");
+            std::process::exit(1);
+        }
+        let ready = match self.tab {
+            0 => self.out.is_some(),
+            1 => self.scr.is_some(),
+            4 => self.out.is_some(),
+            _ => self.info.is_some(),
+        };
+        if !ready {
+            return;
+        }
+        if self.shot_requested {
+            // 截图回调在 egui 的读回线程执行；这里只做兜底超时，防止窗口隐藏等原因永不回调。
+            let timed_out = self
+                .shot_ready_since
+                .map(|t| t.elapsed().as_secs() > 30)
+                .unwrap_or(false);
+            if timed_out {
+                eprintln!("screenshot mode: timed out waiting for screenshot callback");
+                std::process::exit(2);
+            }
+            // 截图回调在后台读回线程触发；这里按秒唤醒一次，保证兜底超时能被检查到。
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        if self.shot_ready_since.is_none() {
+            self.shot_ready_since = Some(std::time::Instant::now());
+        }
+        self.shot_frames += 1;
+        if self.shot_frames < 8 {
+            ctx.request_repaint();
+            return;
+        }
+        self.shot_requested = true;
+        let dest = PathBuf::from(&path);
+        ctx.request_screenshot(move |img| {
+            let (w, h) = (img.resolution()[0], img.resolution()[1]);
+            let mut buf = Vec::with_capacity(w * h * 4);
+            for p in img.pixels().iter() {
+                buf.extend_from_slice(&p.to_array());
+            }
+            let Some(im) = image::RgbaImage::from_raw(w as u32, h as u32, buf) else {
+                eprintln!("screenshot mode: invalid image buffer {w}x{h}");
+                std::process::exit(2);
+            };
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!("screenshot mode: create dir failed: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            if let Err(e) = im.save(&dest) {
+                eprintln!("screenshot mode: save failed {}: {e}", dest.display());
+                std::process::exit(2);
+            }
+            println!("screenshot saved: {} ({w}x{h})", dest.display());
+            std::process::exit(0);
+        });
+        ctx.request_repaint();
+    }
+
+    pub fn log(&mut self, level: u8, text: impl Into<String>) {
+        self.logs.push(LogEntry {
+            time: clock(),
+            level,
+            text: text.into(),
+        });
+        if self.logs.len() > 400 {
+            let drop = self.logs.len() - 400;
+            self.logs.drain(0..drop);
+        }
+    }
+
+    pub fn start_info(&mut self) {
+        if self.job_tx.send(Job::Info).is_err() {
+            self.log(2, "后台线程已退出");
+        }
+    }
+
+    pub fn start_bt(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.error = None;
+        self.busy = true;
+        self.status = "正在回测…".into();
+        self.log(0, format!("提交回测任务 · {}", self.bt.strategy_disp_name()));
+        if self.job_tx.send(Job::Bt(self.bt.clone())).is_err() {
+            self.busy = false;
+            self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    pub fn start_screen(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.error = None;
+        self.busy = true;
+        self.status = "正在扫描全市场…".into();
+        self.log(0, format!("提交选股任务 · {}", self.sc.strategy_disp_name()));
+        if self.job_tx.send(Job::Screen(self.sc.clone())).is_err() {
+            self.busy = false;
+            self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            match msg {
+                Msg::Bt(res) => {
+                    self.busy = false;
+                    match res {
+                        Ok(o) => {
+                            let logs = o.logs.clone();
+                            for (l, t) in logs {
+                                self.log(l, t);
+                            }
+                            self.status = format!("回测完成 · {}", o.label);
+                            self.error = None;
+                            let id = self.hist_seq;
+                            self.hist_seq += 1;
+                            self.history.insert(
+                                0,
+                                HistEntry {
+                                    id,
+                                    kind: 0,
+                                    label: o.label.clone(),
+                                    detail: format!(
+                                        "{} 只标的 · {} 个交易日 · {} → {}",
+                                        o.n_symbols,
+                                        o.n_days,
+                                        format_date(o.start),
+                                        format_date(o.end)
+                                    ),
+                                    metric: format!(
+                                        "收益 {} · 回撤 {} · 夏普 {}",
+                                        fmt_pct(o.metrics.total_return),
+                                        fmt_pct_plain(o.metrics.max_drawdown),
+                                        fmt_num(o.metrics.sharpe, 2)
+                                    ),
+                                    short: format!("收益 {}", fmt_pct(o.metrics.total_return)),
+                                    time: clock(),
+                                    secs: o.bt_secs,
+                                    out: Some(Arc::new(o.clone())),
+                                    bt: Some(self.bt.clone()),
+                                    sc: None,
+                                },
+                            );
+                            if self.history.len() > 40 {
+                                self.history.truncate(40);
+                            }
+                            self.hist_sel = 0;
+                            self.out = Some(o);
+                            self.symbol_sel = 0;
+                            if self.shot.is_some() {
+                                self.tab = self.shot_tab;
+                                self.report_tab = self.shot_report_tab;
+                            } else {
+                                self.report_tab = 0;
+                                self.tab = 0;
+                            }
+                        }
+                        Err(e) => {
+                            self.log(2, format!("回测失败: {e}"));
+                            self.status = "回测失败".into();
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                Msg::Screen(res) => {
+                    self.busy = false;
+                    match res {
+                        Ok(o) => {
+                            let logs = o.logs.clone();
+                            for (l, t) in logs {
+                                self.log(l, t);
+                            }
+                            self.status = format!("选股完成 · {}", o.label);
+                            self.error = None;
+                            let id = self.hist_seq;
+                            self.hist_seq += 1;
+                            let top_sym = o
+                                .rows
+                                .first()
+                                .map(|r| r.symbol.clone())
+                                .unwrap_or_else(|| "-".into());
+                            self.history.insert(
+                                0,
+                                HistEntry {
+                                    id,
+                                    kind: 1,
+                                    label: o.label.clone(),
+                                    detail: format!(
+                                        "入选 {} 只 · 选股日 {} · 首位 {}",
+                                        o.rows.len(),
+                                        format_date(o.date),
+                                        top_sym
+                                    ),
+                                    metric: format!(
+                                        "耗时 {:.2}s{}",
+                                        o.secs,
+                                        if o.cached { "（缓存）" } else { "" }
+                                    ),
+                                    short: format!("入选 {} 只", o.rows.len()),
+                                    time: clock(),
+                                    secs: o.secs,
+                                    out: None,
+                                    bt: None,
+                                    sc: Some(self.sc.clone()),
+                                },
+                            );
+                            if self.history.len() > 40 {
+                                self.history.truncate(40);
+                            }
+                            self.hist_sel = 0;
+                            self.scr = Some(o);
+                        }
+                        Err(e) => {
+                            self.log(2, format!("选股失败: {e}"));
+                            self.status = "选股失败".into();
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                Msg::Info(info) => {
+                    for (l, t) in &info.logs {
+                        self.log(*l, t.clone());
+                    }
+                    if let Some(d) = info.last_day {
+                        self.latest_date = format_date(d);
+                    }
+                    if let Some(err) = &info.error {
+                        self.log(2, format!("数据体检: {err}"));
+                    }
+                    self.info = Some(info);
+                }
+            }
+        }
+    }
+
+    // ==================== 导出 ====================
+
+    pub fn export_result(&mut self) {
+        let Some(o) = self.out.as_ref() else {
+            return;
+        };
+        let dir = qcore::resolve_output_dir("backtest_results")
+            .join(format!("{}_{}", sanitize(&o.label), stamp()));
+        if let Err(e) = fs::create_dir_all(&dir) {
+            self.log(2, format!("创建导出目录失败: {e}"));
+            return;
+        }
+
+        // 交易记录
+        let mut trades = String::from("\u{feff}交易日期,证券代码,方向,成交价格,成交数量,成交金额,手续费\n");
+        for t in &o.trades {
+            trades.push_str(&format!(
+                "{},{},{},{:.3},{},{:.2},{:.2}\n",
+                date_dash(t.date),
+                t.symbol,
+                if t.buy { "买入" } else { "卖出" },
+                t.price,
+                t.qty,
+                t.amount,
+                t.fee
+            ));
+        }
+        // 每日收益
+        let an = &o.analytics;
+        let base = o.equity.first().copied().filter(|v| *v > 0.0).unwrap_or(1.0);
+        let mut daily = String::from("\u{feff}日期,总资产,净值,当日盈亏,日收益率%,回撤%,沪深300净值\n");
+        for i in 0..o.dates.len() {
+            daily.push_str(&format!(
+                "{},{:.2},{:.6},{:.2},{:.4},{:.4},{}\n",
+                date_dash(o.dates[i]),
+                o.equity[i],
+                o.equity[i] / base,
+                an.daily_pnl[i],
+                an.daily_ret[i] * 100.0,
+                an.drawdown[i] * 100.0,
+                if an.bench_nav[i].is_finite() {
+                    format!("{:.6}", an.bench_nav[i])
+                } else {
+                    "-".into()
+                }
+            ));
+        }
+        // 绩效摘要
+        let m = &o.metrics;
+        let pf = if an.profit_factor.is_infinite() {
+            "∞".to_string()
+        } else {
+            format!("{:.2}", an.profit_factor)
+        };
+        let summary = format!(
+            "策略名称: {}\n回测区间: {} ~ {}\n交易日数: {}\n初始资金: {:.2}\n最终资金: {:.2}\n总收益率: {:.2}%\n年化收益率: {:.2}%\n基准收益率: {:.2}%\n基准年化收益率: {:.2}%\n超额收益: {:.2}%\n最大回撤: {:.2}%\n夏普比率: {:.3}\n索提诺比率: {:.3}\n卡玛比率: {:.3}\n阿尔法: {:.4}%\n贝塔: {:.4}\n胜率: {:.2}%\n盈亏比: {}\n往返交易笔数: {}\n最大连续盈利(天): {}\n最大连续亏损(天): {}\n最大单笔盈利: {:.2}\n最大单笔亏损: {:.2}\n年化波动率: {:.2}%\n总手续费: {:.2}\n换手率: {:.2}\n成交笔数: {}\n费率: 佣金{:.2}‱ 最低{}元 印花税{:.3}‰ 滑点{}bp\n",
+            o.label,
+            date_dash(o.start),
+            date_dash(o.end),
+            o.n_days,
+            o.initial_cash,
+            m.final_equity,
+            m.total_return * 100.0,
+            m.cagr * 100.0,
+            an.bench_total * 100.0,
+            an.bench_cagr * 100.0,
+            an.excess * 100.0,
+            m.max_drawdown * 100.0,
+            m.sharpe,
+            an.sortino,
+            m.calmar,
+            an.alpha * 100.0,
+            an.beta,
+            an.win_rate * 100.0,
+            pf,
+            an.n_round_trips,
+            an.max_win_streak,
+            an.max_loss_streak,
+            an.best_trade,
+            an.worst_trade,
+            m.ann_vol * 100.0,
+            m.total_fees,
+            m.turnover,
+            m.n_trades,
+            o.commission_rate * 10_000.0,
+            "5",
+            o.stamp_duty_rate * 1_000.0,
+            o.slippage_bps
+        );
+
+        let mut ok = true;
+        for (name, body) in [
+            ("trades.csv", trades),
+            ("daily.csv", daily),
+            ("summary.txt", summary),
+        ] {
+            if let Err(e) = fs::write(dir.join(name), body) {
+                self.log(2, format!("写入 {name} 失败: {e}"));
+                ok = false;
+            }
+        }
+        if ok {
+            let p = dir.display().to_string();
+            self.log(1, format!("已导出回测结果到 {}", p));
+            self.status = format!("已导出回测结果到 {p}");
+            self.last_export = Some(p);
+        }
+    }
+
+    pub fn export_screen(&mut self) {
+        let Some(o) = self.scr.as_ref() else {
+            return;
+        };
+        let dir = qcore::resolve_output_dir("stock_screen");
+        if let Err(e) = fs::create_dir_all(&dir) {
+            self.log(2, format!("创建导出目录失败: {e}"));
+            return;
+        }
+        let file = dir.join(format!("{}_{}.csv", format_date(o.date), stamp()));
+        let mut s = String::from("\u{feff}排名,证券代码,目标权重%,最新收盘,回看涨跌%,20日均额,总市值\n");
+        for r in &o.rows {
+            s.push_str(&format!(
+                "{},{},{:.2},{:.2},{:.2},{:.2},{:.2}\n",
+                r.rank,
+                r.symbol,
+                r.weight * 100.0,
+                r.close,
+                r.ret * 100.0,
+                r.amount,
+                r.mv
+            ));
+        }
+        match fs::write(&file, s) {
+            Ok(_) => {
+                let p = file.display().to_string();
+                self.log(1, format!("已导出选股结果到 {}", p));
+                self.status = format!("已导出选股结果到 {p}");
+            }
+            Err(e) => self.log(2, format!("写入选股结果失败: {e}")),
+        }
+    }
+
+    // ==================== 左栏：功能导航 ====================
+
+    /// 左栏导航：底部固定数据目录信息；上方品牌区 + 功能项。
+    fn nav_panel(&mut self, ui: &mut egui::Ui) {
+        // 底部：数据目录（固定，不随导航项滚动）
+        egui::Panel::bottom("nav_foot")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ui, |ui| {
+                hairline(ui);
+                ui.add_space(10.0);
+                ui.label(RichText::new("数据目录").size(FS_MICRO).color(MUTED));
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(mono(&self.root, 10.0, FAINT)).wrap());
+                ui.add_space(4.0);
+                let summary = match &self.info {
+                    Some(i) => format!(
+                        "{} 只证券 · {} 个交易日\n日线 {}–{}",
+                        i.n_securities,
+                        i.n_days,
+                        i.years.first().copied().unwrap_or(0),
+                        i.years.last().copied().unwrap_or(0)
+                    ),
+                    None => "读取数据目录…".to_string(),
+                };
+                ui.label(RichText::new(summary).size(FS_MICRO).color(FAINT));
+            });
+
+        // 品牌区：深绿圆角方块 RQ + 产品名 + 副标题
+        egui::Frame::new()
+            .inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 14,
+                bottom: 12,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    let (r, p) = ui.allocate_painter(Vec2::new(32.0, 32.0), Sense::hover());
+                    p.rect_filled(r.rect, CornerRadius::same(8), ACCENT);
+                    p.text(
+                        r.rect.center(),
+                        Align2::CENTER_CENTER,
+                        "RQ",
+                        FontId::monospace(12.5),
+                        INK,
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new("RustQuant").size(14.0).strong().color(TEXT));
+                        ui.label(RichText::new("实验笔记本").size(FS_MICRO).color(FAINT));
+                    });
+                });
+            });
+        hairline(ui);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(mono("功 能", FS_MICRO, FAINT));
+        });
+        ui.add_space(6.0);
+
+        // 徽标：数据管理显示最新日期（MM-DD），运行记录显示条数
+        let date_badge = if self.latest_date.len() >= 10 {
+            Some(self.latest_date[5..10].to_string())
+        } else {
+            None
+        };
+        let hist_badge = if self.history.is_empty() {
+            None
+        } else {
+            Some(self.history.len().to_string())
+        };
+        let nav = [
+            (0usize, NavIcon::Backtest, "回测工作台", None),
+            (1, NavIcon::Screen, "选股扫描", None),
+            (2, NavIcon::Data, "数据管理", date_badge),
+            (3, NavIcon::Library, "策略库", Some(STRATEGIES.len().to_string())),
+            (4, NavIcon::History, "运行记录", hist_badge),
+            (5, NavIcon::Settings, "设置", None),
+        ];
+        for (idx, icon, name, badge) in nav {
+            if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
+                self.tab = idx;
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    // ==================== 顶栏：面包屑 + 数据截至 + 主行动按钮 ====================
+
+    /// 顶栏：左面包屑（页面名 / 摘要），右「数据截至」胶囊 + 深绿主行动按钮。
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        let (name, summary) = match self.tab {
+            0 => (
+                "回测工作台",
+                match self.out.as_ref() {
+                    Some(o) => format!(
+                        "{} · {} → {}",
+                        o.strategy_disp,
+                        format_date(o.start),
+                        format_date(o.end)
+                    ),
+                    None => "配置策略与参数，开始一次回测".to_string(),
+                },
+            ),
+            1 => (
+                "选股扫描",
+                match self.scr.as_ref() {
+                    Some(o) => format!("{} · 选股日 {}", o.label, format_date(o.date)),
+                    None => "按策略打分筛选全市场".to_string(),
+                },
+            ),
+            2 => ("数据管理", "本地行情数据体检".to_string()),
+            3 => ("策略库", "内置策略模型与因子说明".to_string()),
+            4 => (
+                "运行记录",
+                format!("{} 条实验记录 · 本次会话", self.history.len()),
+            ),
+            _ => ("设置", "外观、数据目录与命令行参数".to_string()),
+        };
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 46.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(name).size(13.5).strong().color(TEXT));
+                ui.label(RichText::new(" / ").size(FS_BODY).color(FAINT));
+                ui.label(RichText::new(summary).size(FS_SMALL).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match self.tab {
+                        0 => {
+                            if primary_button_sized(ui, "开始回测", !self.busy, 96.0, 30.0) {
+                                self.start_bt();
+                            }
+                        }
+                        1 => {
+                            if primary_button_sized(ui, "开始扫描", !self.busy, 96.0, 30.0) {
+                                self.start_screen();
+                            }
+                        }
+                        4 => {
+                            if primary_button_sized(ui, "＋新建回测", !self.busy, 104.0, 30.0) {
+                                self.tab = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                    ui.add_space(6.0);
+                    let latest = if self.latest_date.is_empty() {
+                        "-"
+                    } else {
+                        self.latest_date.as_str()
+                    };
+                    pill_info(ui, "数据截至", latest);
+                });
+            },
+        );
+    }
+
+    // ==================== 设置页：最近运行日志块 ====================
+
+    /// 运行日志不再单独占栏：放在「设置」页的「最近运行日志」卡片里。
+    pub fn logs_block(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_title(ui, "最近运行日志");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "清空") {
+                        self.logs.clear();
+                    }
+                    ui.label(mono(format!("{} 条", self.logs.len()), FS_MICRO, FAINT));
+                });
+            });
+            ui.add_space(8.0);
+            // 终端面板：沉到底色的输出区 + 等宽时间戳 + 分级标签 + 错误行红底
+            egui::Frame::new()
+                .fill(BG)
+                .corner_radius(R_CTRL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_scroll")
+                        .stick_to_bottom(true)
+                        .max_height(220.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.logs.is_empty() {
+                                ui.label(mono("暂无日志", FS_SMALL, FAINT));
+                            }
+                            for e in &self.logs {
+                                let (tag, color) = match e.level {
+                                    0 => ("INFO", CURVE),
+                                    1 => ("DONE", DOWN),
+                                    _ => ("ERR", UP),
+                                };
+                                let err = e.level >= 2;
+                                let row = |ui: &mut egui::Ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(mono(&e.time, FS_MICRO, FAINT));
+                                        ui.label(mono(tag, FS_MICRO, color).strong());
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&e.text)
+                                                .size(FS_SMALL)
+                                                .color(if err { UP } else { TEXT }),
+                                        )
+                                        .wrap(),
+                                    );
+                                };
+                                if err {
+                                    egui::Frame::new()
+                                        .fill(tint(UP, 16))
+                                        .corner_radius(R_CTRL)
+                                        .inner_margin(Margin::symmetric(6, 4))
+                                        .show(ui, row);
+                                } else {
+                                    row(ui);
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                });
+        });
+    }
+
+    // ==================== 页面内横向参数条 ====================
+
+    /// 回测工作台：横向参数条（三行），主操作按钮与字段同排。
+    fn bt_params_strip(&mut self, ui: &mut egui::Ui) {
+        strip_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+
+            // 第一行：策略模型 + 核心参数 + 恢复默认 / 开始回测
+            ui.horizontal(|ui| {
+                pfield(ui, "策略模型", 176.0, |ui| {
+                    egui::ComboBox::from_id_salt("bt_strategy")
+                        .width(176.0)
+                        .selected_text(STRATEGIES[self.bt.strategy].1)
+                        .show_ui(ui, |ui| {
+                            for (i, (_, name)) in STRATEGIES.iter().enumerate() {
+                                ui.selectable_value(&mut self.bt.strategy, i, *name);
+                            }
+                        });
+                });
+                pfield(ui, "回看天数", 66.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.lookback)
+                            .range(5..=250)
+                            .suffix(" 日")
+                            .min_size(Vec2::new(66.0, 28.0)),
+                    );
+                });
+                pfield(ui, "持仓数", 62.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.top)
+                            .range(1..=50)
+                            .suffix(" 只")
+                            .min_size(Vec2::new(62.0, 28.0)),
+                    );
+                });
+                pfield(ui, "调仓间隔", 62.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.rebalance)
+                            .range(1..=60)
+                            .suffix(" 日")
+                            .min_size(Vec2::new(62.0, 28.0)),
+                    );
+                });
+                pfield(ui, "初始资金(万)", 74.0, |ui| {
+                    let mut wan = self.bt.cash / 10_000.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut wan)
+                                .range(10.0..=100_000.0)
+                                .speed(10.0)
+                                .min_size(Vec2::new(74.0, 28.0)),
+                        )
+                        .changed()
+                    {
+                        self.bt.cash = wan * 10_000.0;
+                    }
+                });
+                if ui.available_width() >= 230.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(17.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                self.bt_actions(ui);
+                            });
+                        });
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.add_space(17.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            self.bt_actions(ui);
+                        });
+                    });
+                }
+            });
+
+            // 第二行：回测区间 + 交易成本
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                pfield(ui, "开始日期", 94.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bt.start)
+                            .desired_width(94.0)
+                            .margin(Margin::symmetric(8, 6))
+                            .hint_text("YYYY-MM-DD"),
+                    );
+                });
+                pfield(ui, "结束日期", 94.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bt.end)
+                            .desired_width(94.0)
+                            .margin(Margin::symmetric(8, 6))
+                            .hint_text("YYYY-MM-DD"),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.add_space(17.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let latest = self.latest_date.clone();
+                        if chip_button(ui, "近1年", false) {
+                            self.bt.start = years_ago(&latest, 1);
+                        }
+                        if chip_button(ui, "近3年", false) {
+                            self.bt.start = years_ago(&latest, 3);
+                        }
+                        if chip_button(ui, "2021至今", false) {
+                            self.bt.start = "2021-01-01".into();
+                        }
+                        if chip_button(ui, "全历史", false) {
+                            self.bt.start = "2021-01-01".into();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                vline(ui, 45.0);
+                ui.add_space(4.0);
+                pfield(ui, "佣金(万分之)", 68.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.commission_wan)
+                            .range(0.0..=30.0)
+                            .speed(0.1)
+                            .max_decimals(2)
+                            .min_size(Vec2::new(68.0, 28.0)),
+                    );
+                });
+                pfield(ui, "最低佣金(元)", 68.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.commission_min)
+                            .range(0.0..=100.0)
+                            .speed(1.0)
+                            .min_size(Vec2::new(68.0, 28.0)),
+                    );
+                });
+                pfield(ui, "印花税(千分)", 68.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.stamp_qian)
+                            .range(0.0..=5.0)
+                            .speed(0.05)
+                            .max_decimals(2)
+                            .min_size(Vec2::new(68.0, 28.0)),
+                    );
+                });
+                pfield(ui, "滑点(bp)", 64.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.slippage_bps)
+                            .range(0.0..=100.0)
+                            .speed(1.0)
+                            .min_size(Vec2::new(64.0, 28.0)),
+                    );
+                });
+            });
+
+            // 第三行：股票池与择时
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                pfield(ui, "股票池", 236.0, |ui| {
+                    egui::ComboBox::from_id_salt("bt_board")
+                        .width(236.0)
+                        .selected_text(if self.bt.board_all {
+                            "全部 A 股（含创业/科创/北交）"
+                        } else {
+                            "仅主板（沪深，剔除 ST）"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.bt.board_all, false, "仅主板（沪深，剔除 ST）");
+                            ui.selectable_value(&mut self.bt.board_all, true, "全部 A 股（含创业/科创/北交，剔除 ST）");
+                        });
+                });
+                pfield(ui, "最小 20 日均成交额(万元)", 88.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.bt.min_amount_wan)
+                            .range(0.0..=200_000.0)
+                            .speed(100.0)
+                            .min_size(Vec2::new(88.0, 28.0)),
+                    );
+                });
+                pfield(ui, "指数择时过滤", 222.0, |ui| {
+                    egui::ComboBox::from_id_salt("bt_filter")
+                        .width(222.0)
+                        .selected_text(match self.bt.filter {
+                            1 => "沪深300 站上 20 日均线才持仓",
+                            2 => "沪深300 站上 60 日均线才持仓",
+                            _ => "不择时（始终满仓）",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.bt.filter, 0, "不择时（始终满仓）");
+                            ui.selectable_value(&mut self.bt.filter, 1, "沪深300 站上 20 日均线才持仓");
+                            ui.selectable_value(&mut self.bt.filter, 2, "沪深300 站上 60 日均线才持仓");
+                        });
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  首次运行需载入全市场日线（约 10–20 秒）；同一区间的后续回测复用内存缓存，约 2 秒。",
+                    strategy_hint(self.bt.strategy)
+                ))
+                .size(FS_MICRO)
+                .color(FAINT),
+            );
+        });
+    }
+
+    /// 回测主操作：开始回测 + 恢复默认（横向参数条内，与字段同排）。
+    fn bt_actions(&mut self, ui: &mut egui::Ui) {
+        let label = if self.busy { "正在计算…" } else { "▶  开始回测" };
+        if primary_button_sized(ui, label, !self.busy, 116.0, 30.0) {
+            self.start_bt();
+        }
+        if ghost_button(ui, "恢复默认") {
+            // latest_date 已是 YYYY-MM-DD 或空串；空串时保持为空，绝不把 YYYYMMDD 当 Date。
+            let end = parse_date(&self.latest_date)
+                .map(format_date)
+                .unwrap_or_default();
+            self.bt = BtParams::default_with_end(&end);
+            self.log(0, "已恢复默认回测参数");
+        }
+    }
+
+    /// 选股扫描：横向参数条（两行），主操作按钮与字段同排。
+    fn sc_params_strip(&mut self, ui: &mut egui::Ui) {
+        strip_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+            ui.horizontal(|ui| {
+                pfield(ui, "策略模型", 176.0, |ui| {
+                    egui::ComboBox::from_id_salt("sc_strategy")
+                        .width(176.0)
+                        .selected_text(STRATEGIES[self.sc.strategy].1)
+                        .show_ui(ui, |ui| {
+                            for (i, (_, name)) in STRATEGIES.iter().enumerate() {
+                                ui.selectable_value(&mut self.sc.strategy, i, *name);
+                            }
+                        });
+                });
+                pfield(ui, "回看天数", 66.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.sc.lookback)
+                            .range(5..=250)
+                            .suffix(" 日")
+                            .min_size(Vec2::new(66.0, 28.0)),
+                    );
+                });
+                pfield(ui, "入选数量", 62.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.sc.top)
+                            .range(1..=100)
+                            .suffix(" 只")
+                            .min_size(Vec2::new(62.0, 28.0)),
+                    );
+                });
+                if ui.available_width() >= 230.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(17.0);
+                            self.sc_action(ui);
+                        });
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.add_space(17.0);
+                        self.sc_action(ui);
+                    });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                pfield(ui, "选股日", 100.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sc.date)
+                            .desired_width(100.0)
+                            .margin(Margin::symmetric(8, 6))
+                            .hint_text("YYYY-MM-DD"),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.add_space(17.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let latest = self.latest_date.clone();
+                        if chip_button(ui, "最新交易日", false) {
+                            self.sc.date = latest;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                vline(ui, 45.0);
+                ui.add_space(4.0);
+                pfield(ui, "股票池", 236.0, |ui| {
+                    egui::ComboBox::from_id_salt("sc_board")
+                        .width(236.0)
+                        .selected_text(if self.sc.board_all {
+                            "全部 A 股（剔除 ST）"
+                        } else {
+                            "仅主板（沪深，剔除 ST）"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.sc.board_all, false, "仅主板（沪深，剔除 ST）");
+                            ui.selectable_value(&mut self.sc.board_all, true, "全部 A 股（剔除 ST）");
+                        });
+                });
+                pfield(ui, "最小 20 日均成交额(万元)", 88.0, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.sc.min_amount_wan)
+                            .range(0.0..=200_000.0)
+                            .speed(100.0)
+                            .min_size(Vec2::new(88.0, 28.0)),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  按选股日收盘数据打分，输出等权目标组合（次日开盘调仓）。",
+                    strategy_hint(self.sc.strategy)
+                ))
+                .size(FS_MICRO)
+                .color(FAINT),
+            );
+        });
+    }
+
+    /// 选股主操作：开始扫描（横向参数条内）。
+    fn sc_action(&mut self, ui: &mut egui::Ui) {
+        let label = if self.busy { "正在扫描…" } else { "▶  开始扫描" };
+        if primary_button_sized(ui, label, !self.busy, 116.0, 30.0) {
+            self.start_screen();
+        }
+    }
+
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll();
+
+        // ---------- 底栏（全宽深色）：状态指示 + 运行统计 ----------
+        egui::Panel::bottom("status")
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(STATUS_BG)
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let dot = if self.busy {
+                            STATUS_BUSY
+                        } else if self.error.is_some() {
+                            STATUS_ERR
+                        } else {
+                            STATUS_OK
+                        };
+                        let (r, p) = ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
+                        p.circle_filled(r.rect.center(), 5.0, tint(dot, 50));
+                        p.circle_filled(r.rect.center(), 3.0, dot);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&self.status)
+                                .size(FS_SMALL)
+                                .color(if self.error.is_some() {
+                                    STATUS_ERR
+                                } else {
+                                    STATUS_FG
+                                }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let extra = if let Some(o) = &self.out {
+                                format!(
+                                    "{} 只标的 · {} 个交易日 · 载入 {:.2}s · 回测 {:.2}s{}",
+                                    o.n_symbols,
+                                    o.n_days,
+                                    o.load_secs,
+                                    o.bt_secs,
+                                    if o.cached { "（缓存）" } else { "" }
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let right = if extra.is_empty() {
+                                "RustQuant 桌面版 · egui 0.38".to_string()
+                            } else {
+                                format!("{extra}  ·  RustQuant 桌面版 · egui 0.38")
+                            };
+                            ui.label(mono(right, FS_MICRO, STATUS_DIM));
+                        });
+                    },
+                );
+            });
+
+        // ---------- 左栏：功能导航（暖纸色） ----------
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::same(0))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ui, |ui| self.nav_panel(ui));
+
+        // ---------- 中央：顶栏 + 参数条 + 页面主体 ----------
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                egui::Panel::top("topbar")
+                    .exact_size(46.0)
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(Margin::symmetric(18, 0))
+                            .stroke(Stroke::new(1.0, BORDER)),
+                    )
+                    .show(ui, |ui| self.topbar(ui));
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 14,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        let mut sa = egui::ScrollArea::vertical()
+                            .id_salt("main_scroll")
+                            .auto_shrink([false, false]);
+                        if self.shot.is_some() {
+                            sa = sa.vertical_scroll_offset(self.shot_scroll);
+                        }
+                        sa.show(ui, |ui| {
+                            // 参数条随页面一起滚动：滚动后把整屏高度让给报告 / 扫描结果。
+                            if self.tab == 0 || self.tab == 1 {
+                                if self.tab == 0 {
+                                    self.bt_params_strip(ui);
+                                } else {
+                                    self.sc_params_strip(ui);
+                                }
+                                ui.add_space(12.0);
+                            }
+                            if let Some(err) = &self.error {
+                                if !self.busy && self.tab != 2 {
+                                    ui.add_space(2.0);
+                                    pages::error_banner(ui, err);
+                                    ui.add_space(8.0);
+                                }
+                            }
+                            match self.tab {
+                                0 => self.workbench_view(ui),
+                                1 => self.screen_view(ui),
+                                2 => self.data_view(ui),
+                                3 => self.library_view(ui),
+                                4 => self.history_view(ui),
+                                _ => self.settings_view(ui),
+                            }
+                        });
+                    });
+            });
+        self.shot_tick(ui.ctx());
+    }
+}
+
+// ==================== 小工具 ====================
+
+/// 参数条内的字段：上方小标签 + 下方控件（固定列宽，便于多行对齐）。
+fn pfield(ui: &mut egui::Ui, label: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(label).size(FS_MICRO).color(MUTED));
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(width, 28.0));
+                add(ui);
+            },
+        );
+    });
+}
+
+fn strategy_hint(i: usize) -> &'static str {
+    match i {
+        0 => "动量：过去 N 日涨幅最大的股票（趋势跟随）",
+        1 => "反转：过去 N 日跌幅最大的股票（短期反转）",
+        2 => "低波动：过去 N 日波动率最低的股票（低风险溢价）",
+        _ => "微盘：总市值最小的股票（小市值因子）",
+    }
+}
+
+fn date_dash(d: i32) -> String {
+    format_date(d)
+}
+
+fn years_ago(latest_dash: &str, years: i32) -> String {
+    let y = latest_dash
+        .get(0..4)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(2021)
+        - years;
+    format!("{:04}-01-01", y.max(2021))
+}
+
+fn sanitize(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.chars() {
+        if c.is_alphanumeric() || c == '-' {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+trait ParamsExt {
+    fn strategy_disp_name(&self) -> String;
+}
+impl ParamsExt for BtParams {
+    fn strategy_disp_name(&self) -> String {
+        format!("{} · 回看{}日 · Top{}", STRATEGIES[self.strategy].1, self.lookback, self.top)
+    }
+}
+impl ParamsExt for ScreenParams {
+    fn strategy_disp_name(&self) -> String {
+        format!("{} · 回看{}日 · Top{}", STRATEGIES[self.strategy].1, self.lookback, self.top)
+    }
+}
+
+fn main() -> eframe::Result {
+    // wgpu 默认会探测 DX12 + GL；本机 GL 探测会直接崩溃，这里默认固定走 DX12。
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "dx12");
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let mut root: Option<String> = None;
+    let mut autorun = false;
+    let mut shot: Option<String> = None;
+    let mut shot_scroll = 0.0f32;
+    let mut tab = 0usize;
+    let mut report_tab = 0usize;
+    let mut i = 1;
+    while i < args.len() {
+        let need_value = matches!(
+            args[i].as_str(),
+            "--data-root" | "--screenshot" | "--scroll" | "--tab" | "--report-tab"
+        );
+        if need_value && i + 1 >= args.len() {
+            eprintln!("参数 {} 缺少取值", args[i]);
+            std::process::exit(2);
+        }
+        if args[i] == "--data-root" && i + 1 < args.len() {
+            root = Some(args[i + 1].clone());
+            i += 1;
+        } else if args[i] == "--autorun" {
+            autorun = true;
+        } else if args[i] == "--screenshot" && i + 1 < args.len() {
+            shot = Some(args[i + 1].clone());
+            i += 1;
+        } else if args[i] == "--scroll" && i + 1 < args.len() {
+            shot_scroll = args[i + 1].parse().unwrap_or(0.0);
+            i += 1;
+        } else if args[i] == "--tab" && i + 1 < args.len() {
+            tab = args[i + 1].parse().unwrap_or(0).min(5);
+            i += 1;
+        } else if args[i] == "--report-tab" && i + 1 < args.len() {
+            report_tab = args[i + 1].parse().unwrap_or(0).min(3);
+            i += 1;
+        }
+        i += 1;
+    }
+    if shot.is_some() {
+        autorun = true;
+    }
+    // 数据目录解析：--data-root → RUSTQUANT_DATA_ROOT → 工作目录向上 → 程序目录向上。
+    // 这样双击 exe、快捷方式、终端或从 bin/ 启动都能定位到同一份行情数据。
+    let resolved = qcore::resolve_data_root(root.as_deref());
+    let root_path = resolved.path.to_string_lossy().to_string();
+    let root_found = resolved.found;
+    let root_searched = resolved.searched;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1320.0, 840.0])
+            .with_min_inner_size([1080.0, 660.0])
+            .with_title("RustQuant · A股量化研究平台"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RustQuant",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                root_path,
+                root_found,
+                root_searched,
+                autorun,
+                shot,
+                shot_scroll,
+                tab,
+                report_tab,
+            )))
+        }),
+    )
+}

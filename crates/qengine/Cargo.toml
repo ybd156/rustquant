@@ -1,0 +1,10 @@
+[package]
+name = "qengine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qcore = { path = "../qcore" }
+qdata = { path = "../qdata" }
+anyhow = "1"

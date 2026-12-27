@@ -1,0 +1,9 @@
+//! qengine —— 内存行情、选股策略、日频回测引擎。
+
+pub mod backtest;
+pub mod market;
+pub mod strategy;
+
+pub use backtest::*;
+pub use market::*;
+pub use strategy::*;

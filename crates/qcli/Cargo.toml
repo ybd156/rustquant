@@ -1,0 +1,15 @@
+[package]
+name = "qcli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustquant"
+path = "src/main.rs"
+
+[dependencies]
+qcore = { path = "../qcore" }
+qdata = { path = "../qdata" }
+qengine = { path = "../qengine" }
+anyhow = "1"
