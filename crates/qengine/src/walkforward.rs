@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use qcore::{compute_metrics, format_date, parse_date, Date, FeeConfig, Metrics};
+use qcore::{format_date, parse_date, Date, FeeConfig, Metrics};
 use serde::{Deserialize, Serialize};
 
 use crate::backtest::{run, BacktestConfig};
@@ -505,14 +505,18 @@ impl Ledger {
 
 /// 两份账本是否存在会影响落盘的内容差异（忽略 version/parent_version/summary）。
 pub fn ledger_changed(old: &Ledger, new: &Ledger) -> bool {
+    let same_data = old.data_version.last_date == new.data_version.last_date
+        && old.data_version.n_days == new.data_version.n_days
+        && old.data_version.n_symbols == new.data_version.n_symbols;
     old.folds != new.folds
         || old.predictions != new.predictions
-        || old.data_version != new.data_version
+        || !same_data
         || old.config != new.config
         || old.pool != new.pool
         || old.pool_nav != new.pool_nav
         || old.orders != new.orders
         || old.fills != new.fills
+        || old.summary != new.summary
 }
 
 // ---------------------------------------------------------------------------
@@ -711,12 +715,75 @@ fn eval_window(
     Some((fin(r.1), fin(r.2)))
 }
 
-fn curve_pairs(dates: &[Date], vals: &[f64]) -> Vec<(Date, f64)> {
-    dates
-        .iter()
-        .copied()
-        .zip(vals.iter().copied())
-        .collect()
+fn date_to_days(d: Date) -> i32 {
+    qcore::days_from_civil(d / 10000, ((d / 100) % 100) as u32, (d % 100) as u32)
+}
+
+/// 账本净值曲线的年化指标（按自然日年化）。
+///
+/// 账本曲线每个点是一次预测的持有期终点（约 5~10 个交易日一个点），不是逐日权益曲线，
+/// 因此不能直接用按 252 交易日年化的 `qcore::compute_metrics`（否则年化收益/Sharpe 会被放大
+/// 约 252/每年点数 倍）。这里用首尾日期跨度换算年数，并用「每年期数 = 期数 / 年数」年化波动与 Sharpe。
+fn period_metrics(dates: &[Date], vals: &[f64]) -> Metrics {
+    let mut m = Metrics::default();
+    let n_pts = dates.len().min(vals.len());
+    if n_pts == 0 {
+        return m;
+    }
+    let dates = &dates[..n_pts];
+    let vals = &vals[..n_pts];
+    m.start = dates[0];
+    m.end = dates[n_pts - 1];
+    m.n_days = n_pts;
+    let first = vals[0];
+    let last = vals[n_pts - 1];
+    m.final_equity = last;
+    if first > 0.0 {
+        m.total_return = last / first - 1.0;
+    }
+    let mut rets: Vec<f64> = Vec::with_capacity(n_pts);
+    for w in vals.windows(2) {
+        if w[0] > 0.0 {
+            rets.push(w[1] / w[0] - 1.0);
+        }
+    }
+    let n = rets.len();
+    let years = ((date_to_days(m.end) - date_to_days(m.start)) as f64 / 365.25).max(1.0 / 365.25);
+    if n > 0 {
+        let mean = rets.iter().sum::<f64>() / n as f64;
+        let var = if n > 1 {
+            rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+        } else {
+            0.0
+        };
+        let sd = var.sqrt();
+        let ppy = (n as f64 / years).max(1.0);
+        m.ann_vol = sd * ppy.sqrt();
+        if sd > 1e-12 {
+            m.sharpe = mean / sd * ppy.sqrt();
+        }
+        if first > 0.0 && last > 0.0 {
+            m.cagr = (last / first).powf(1.0 / years) - 1.0;
+        }
+    }
+    let mut peak = f64::MIN;
+    let mut mdd = 0.0_f64;
+    for v in vals {
+        if *v > peak {
+            peak = *v;
+        }
+        if peak > 0.0 {
+            let dd = 1.0 - *v / peak;
+            if dd > mdd {
+                mdd = dd;
+            }
+        }
+    }
+    m.max_drawdown = mdd;
+    if mdd > 1e-12 {
+        m.calmar = m.cagr / mdd;
+    }
+    m
 }
 
 fn default_date() -> String {
@@ -1247,8 +1314,8 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         .and_then(|p| p.settlement.as_ref())
         .map(|x| x.sell_date.clone());
 
-    let cm = compute_metrics(&curve_pairs(&curve_dates, &curve_nav), 0.0);
-    let bm = compute_metrics(&curve_pairs(&curve_dates, &curve_bench), 0.0);
+    let cm = period_metrics(&curve_dates, &curve_nav);
+    let bm = period_metrics(&curve_dates, &curve_bench);
     s.total_return = fin(cm.total_return);
     s.cagr = fin(cm.cagr);
     s.sharpe = fin(cm.sharpe);
@@ -1305,6 +1372,15 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         let mut fdates: Vec<Date> = Vec::new();
         let mut fnavs: Vec<f64> = Vec::new();
         let mut fbenches: Vec<f64> = Vec::new();
+        // 曲线起点：该折第一笔预测的买入日、净值 1.0（否则首笔收益会被漏算）
+        if let Some(d) = preds
+            .iter()
+            .find_map(|p| p.settlement.as_ref().and_then(|st| parse_date(&st.buy_date)))
+        {
+            fdates.push(d);
+            fnavs.push(1.0);
+            fbenches.push(1.0);
+        }
         let mut fh = 0.0;
         let mut fic_sum = 0.0;
         let mut fic_n = 0usize;
@@ -1329,16 +1405,8 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
                 wins += 1;
             }
         }
-        let fm = if fdates.is_empty() {
-            Metrics::default()
-        } else {
-            compute_metrics(&curve_pairs(&fdates, &fnavs), 0.0)
-        };
-        let fb = if fdates.is_empty() {
-            Metrics::default()
-        } else {
-            compute_metrics(&curve_pairs(&fdates, &fbenches), 0.0)
-        };
+        let fm = period_metrics(&fdates, &fnavs);
+        let fb = period_metrics(&fdates, &fbenches);
         let total_return = fin(fm.total_return);
         let bench_return = fin(fb.total_return);
         let excess = fin(total_return - bench_return);
@@ -1458,4 +1526,30 @@ pub fn load_ledger_file(path: &Path) -> Option<Ledger> {
 #[allow(dead_code)]
 fn _keep_default_date_used() -> String {
     default_date()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn period_metrics_annualizes_by_calendar_days() {
+        // 2014-01-01 → 2015-01-01 恰好一年，净值 1.0 → 1.10：年化应≈10%
+        // （旧口径按 252 个交易日/年会把仅 1 个点的曲线年化放大到离谱的量级）
+        let d0 = parse_date("2014-01-01").unwrap();
+        let d1 = parse_date("2015-01-01").unwrap();
+        let m = period_metrics(&[d0, d1], &[1.0, 1.10]);
+        assert!((m.total_return - 0.10).abs() < 1e-9, "total={}", m.total_return);
+        assert!((m.cagr - 0.10).abs() < 1e-3, "cagr={}", m.cagr);
+    }
+
+    #[test]
+    fn period_metrics_long_span_cagr_is_not_inflated() {
+        // 约 13 年翻 2.4 倍：年化 ≈ 2.4^(1/13)-1 ≈ 6.9%（不是 53%）
+        let d0 = parse_date("2014-01-03").unwrap();
+        let d1 = parse_date("2026-12-17").unwrap();
+        let m = period_metrics(&[d0, d1], &[1.0, 2.3976]);
+        assert!(m.cagr > 0.05 && m.cagr < 0.09, "cagr={}", m.cagr);
+        assert!((m.max_drawdown - 0.0).abs() < 1e-9);
+    }
 }
