@@ -895,7 +895,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
 
 fn cmd_walkforward(args: &[String]) -> Result<()> {
     use qengine::walkforward::{
-        advance, build_grid, default_ledger_dir, ledger_changed, ledger_to_json,
+        advance, build_grid, ledger_changed, ledger_dir_for, ledger_to_json,
         load_latest_ledger, save_new_version, DataVersion, WfConfig,
     };
 
@@ -954,7 +954,7 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
 
     let ledger_dir = match opt(args, "--ledger-dir") {
         Some(p) => PathBuf::from(p),
-        None => default_ledger_dir(),
+        None => ledger_dir_for(&cfg.pool_id),
     };
     let fresh = opt_or(args, "--fresh", "false") != "false";
     let existing = if fresh {

@@ -1379,6 +1379,27 @@ pub fn default_ledger_dir() -> PathBuf {
     qcore::resolve_output_dir("walkforward")
 }
 
+/// 按资金池返回账本目录：默认池用 `walkforward/`，其他池用 `walkforward/pools/<pool_id>/`，
+/// 不同资金池的 `ledger_vNNNN.json` 互不覆盖（t14 虚拟资金池可各自独立追加）。
+pub fn ledger_dir_for(pool_id: &str) -> PathBuf {
+    let base = default_ledger_dir();
+    let id = pool_id.trim();
+    if id.is_empty() || id == default_pool_id() {
+        return base;
+    }
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("pools").join(safe)
+}
+
 /// 列出目录内所有账本版本，按版本号升序。
 pub fn ledger_versions(dir: &Path) -> Vec<(u32, PathBuf)> {
     let mut v = Vec::new();

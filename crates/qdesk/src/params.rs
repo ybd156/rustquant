@@ -10,7 +10,7 @@ use qcore::{format_date, parse_date, Date, FeeConfig, Metrics, Side};
 use qdata::Store;
 use qengine::{run, BacktestConfig, BoardFilter, MarketData, SelectParams, StrategyKind};
 use qengine::walkforward::{
-    advance, default_ledger_dir, ledger_changed, load_latest_ledger, save_new_version,
+    advance, ledger_changed, ledger_dir_for, load_latest_ledger, save_new_version,
     DataVersion, Ledger, WfConfig,
 };
 
@@ -619,7 +619,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
         n_days: md.day_symbols.len(),
         n_symbols: md.symbols.len(),
     };
-    let ledger_dir = default_ledger_dir();
+    let ledger_dir = ledger_dir_for(&cfg.pool_id);
     let existing = load_latest_ledger(&ledger_dir).map(|(_, l)| l);
     let t0 = Instant::now();
     let mut ledger = advance(&md, &cfg, existing.clone(), &dv, |msg| {
