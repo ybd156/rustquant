@@ -246,7 +246,6 @@ pub struct RtState {
     pub add_input: String,
     pub news_filter: usize,
     pub news_kw: String,
-    pub initial_done: bool,
     pub store_path: String,
     codes: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
@@ -290,7 +289,6 @@ impl RtState {
                 status_note = format!("读取实时库缓存失败（启动采集后会重试）：{e:#}");
             }
         }
-        let initial_done = !quotes.is_empty() || !news.is_empty();
         let codes = Arc::new(Mutex::new(cfg.watchlist.clone()));
         Self {
             ctx,
@@ -309,7 +307,6 @@ impl RtState {
             add_input: String::new(),
             news_filter: 0,
             news_kw: String::new(),
-            initial_done,
             store_path,
             codes,
             stop: Arc::new(AtomicBool::new(true)),
@@ -421,7 +418,6 @@ impl RtState {
                     at,
                     error,
                 } => {
-                    self.initial_done = true;
                     self.last_update = Some(at);
                     self.last_secs = Some(secs);
                     if let Some(q) = quotes {
@@ -450,7 +446,8 @@ impl RtState {
     }
 
     pub fn ready_for_shot(&self) -> bool {
-        self.initial_done
+        // 至少完成一轮采集（成功或失败都会产生 Round）再截图，确保快讯/行情状态是最新的。
+        self.last_update.is_some()
     }
 
     pub fn nav_badge(&self) -> Option<String> {
