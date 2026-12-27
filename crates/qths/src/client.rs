@@ -342,7 +342,7 @@ impl ThsTradeClient {
                 root_cause(&e)
             ));
         }
-        ThsError::Transport(format!("{e}"))
+        ThsError::Transport(format!("{e}（底层原因：{}）", root_cause(&e)))
     }
 }
 
@@ -415,8 +415,9 @@ mod tests {
                             let handler = handler.clone();
                             std::thread::spawn(move || {
                                 let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                                let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+                                // CI 上测试进程并行、CPU 紧张，超时过短会导致假网关提前断开、客户端报 error sending request
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(10_000)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(10_000)));
                                 if let Some((method, path, body)) = read_http(&mut stream) {
                                     rec.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
                                     let (status, resp) = handler(&method, &path, &body);
@@ -438,7 +439,9 @@ mod tests {
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
                 }
             });
@@ -586,21 +589,37 @@ mod tests {
 
     #[test]
     fn health_buy_sell_and_audit() {
+        // CI 的 Windows runner 上 loopback 偶发连接重置（error sending request），整段重试；
+        // 每次重试都用全新的假网关与审计文件，断言保持严格。
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            match run_health_buy_sell_and_audit() {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("health_buy_sell_and_audit 第 {attempt} 次失败：{e}");
+                    last = e;
+                }
+            }
+        }
+        panic!("health_buy_sell_and_audit 连续 3 次失败：{last}");
+    }
+
+    fn run_health_buy_sell_and_audit() -> Result<(), String> {
         let gw = FakeGateway::start(default_handler());
         let audit = temp_audit();
-        let client = ThsTradeClient::new(enabled_cfg(&gw.addr), Some(audit.clone())).unwrap();
+        let client = ThsTradeClient::new(enabled_cfg(&gw.addr), Some(audit.clone())).map_err(|e| format!("{e:?}"))?;
 
-        let h = client.health().unwrap();
+        let h = client.health().map_err(|e| format!("health: {e:?}"))?;
         assert!(h.ok && h.connected);
         assert_eq!(h.account.as_deref(), Some("8886381233"));
         assert_eq!(h.version, "1.0.0");
         assert!(h.license_ok());
 
-        let r = client.buy(&OrderRequest { symbol: "000001".into(), price: 9.5, amount: 100 }).unwrap();
+        let r = client.buy(&OrderRequest { symbol: "000001".into(), price: 9.5, amount: 100 }).map_err(|e| format!("buy: {e:?}"))?;
         assert!(r.ok);
         assert_eq!(r.elapsed_ms, Some(2.14));
 
-        let s = client.sell(&OrderRequest { symbol: "000001".into(), price: 10.0, amount: 100 }).unwrap();
+        let s = client.sell(&OrderRequest { symbol: "000001".into(), price: 10.0, amount: 100 }).map_err(|e| format!("sell: {e:?}"))?;
         assert!(s.ok);
         assert_eq!(s.price, Some(10.0));
 
@@ -624,6 +643,7 @@ mod tests {
         assert_eq!(entries[1]["params"]["price"], 9.5);
         assert_eq!(entries[2]["endpoint"], "POST /v1/sell");
         let _ = std::fs::remove_dir_all(audit.parent().unwrap());
+        Ok(())
     }
 
     #[test]

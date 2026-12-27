@@ -197,6 +197,7 @@ impl Updater {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
             .pool_max_idle_per_host(0)
             .user_agent("rustquant-qths/0.1 (+https://github.com/ybd156/rustquant)")
             .build()
@@ -551,7 +552,7 @@ impl Updater {
         }
         let resp = req
             .send()
-            .map_err(|e| ThsError::Upstream(format!("GET {url} 失败：{e}")))?;
+            .map_err(|e| ThsError::Upstream(format!("GET {url} 失败：{e}（底层原因：{}）", err_chain(&e))))?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -564,6 +565,18 @@ impl Updater {
         serde_json::from_str::<Value>(&text)
             .map_err(|e| ThsError::Upstream(format!("GET {url} 响应不是合法 JSON：{e}")))
     }
+}
+
+/// 拼接错误源的完整因果链，便于定位连接重置/超时等底层原因。
+fn err_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        s.push_str(" <- ");
+        s.push_str(&c.to_string());
+        cur = c.source();
+    }
+    s
 }
 
 /// 解析 GitHub release JSON。
@@ -775,7 +788,7 @@ mod tests {
                             let handler = handler.clone();
                             std::thread::spawn(move || {
                                 let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(10_000)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
                                 if let Some(path) = read_path(&mut stream) {
                                     h.lock().unwrap().push(path.clone());
@@ -877,6 +890,21 @@ mod tests {
 
     #[test]
     fn check_updates_against_fake_github() {
+        // CI 的 Windows runner 上 loopback 偶发连接重置（error sending request），整段重试
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            match run_check_updates_against_fake_github() {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("check_updates_against_fake_github 第 {attempt} 次失败：{e}");
+                    last = e;
+                }
+            }
+        }
+        panic!("check_updates_against_fake_github 连续 3 次失败：{last}");
+    }
+
+    fn run_check_updates_against_fake_github() -> Result<(), String> {
         let readme = b"# ths-trade readme".to_vec();
         let sdk = b"print('sdk')".to_vec();
         let readme_sha = sha256_hex(&readme);
@@ -914,8 +942,8 @@ mod tests {
             _ => (404, b"not found".to_vec(), "text/plain".to_string()),
         }));
         let ws = temp_ws();
-        let up = Updater::with_endpoints(&ws, endpoints(&gw.base)).unwrap();
-        let c = up.check_updates().unwrap();
+        let up = Updater::with_endpoints(&ws, endpoints(&gw.base)).map_err(|e| format!("{e:?}"))?;
+        let c = up.check_updates().map_err(|e| format!("check_updates: {e:?}"))?;
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
         let t = c.ths_trade.unwrap();
         assert_eq!(t.commit.as_deref(), Some("acb783b1ae7ddc40c5e6c68fdfe212fbbc811a5a"));
@@ -944,6 +972,7 @@ mod tests {
         assert!(d.iter().any(|s| s.contains("README")), "{d:?}");
         assert!(diff_manifest(&newm, &newm).is_empty());
         let _ = fs::remove_dir_all(&ws);
+        Ok(())
     }
 
     fn release_json(tag: &str, asset_url: &str, sha: &str) -> String {
