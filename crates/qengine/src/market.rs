@@ -207,7 +207,22 @@ impl MarketData {
         let version = store
             .manifest_version()
             .unwrap_or_else(|_| "unknown".to_string());
-        let key = crate::snapshot::snapshot_key(&db_path, &version, start, end, index_codes);
+        // 把 meta.duckdb 的 mtime/大小也并入快照 key：分片库一旦重建/同步（即使 manifest 版本没变），
+        // 旧快照自动失效并重建，避免读到过期数据。
+        let meta_fp = std::fs::metadata(db_path.join("meta.duckdb"))
+            .ok()
+            .and_then(|m| {
+                m.modified().ok().map(|t| {
+                    let ns = t
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("{ns}:{}", m.len())
+                })
+            })
+            .unwrap_or_else(|| "none".to_string());
+        let ver_key = format!("{version}|meta={meta_fp}");
+        let key = crate::snapshot::snapshot_key(&db_path, &ver_key, start, end, index_codes);
         let snap_path = crate::snapshot::snapshot_path(&db_path, &key);
 
         // 1) 快照优先

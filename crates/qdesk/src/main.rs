@@ -196,7 +196,7 @@ impl App {
         }
         app.start_info();
         if root_found {
-            // 启动自动检查分片数据库缓存：缺失或核心数据集有变更时后台增量同步，无需命令行操作。
+            // 启动时后台只读检查分片数据库缓存状态（不抢写锁，不影响并行回测）；同步可在数据页一键触发。
             app.start_db_auto_core();
         }
         if autorun {
