@@ -90,7 +90,7 @@ pub struct OrderRequest {
 pub struct OrderResponse {
     #[serde(default)]
     pub ok: bool,
-    #[serde(default, alias = "elapsed_ms", alias = "elapsed")]
+    #[serde(default, rename = "elapsedMs", alias = "elapsed_ms", alias = "elapsed")]
     pub elapsed_ms: Option<f64>,
     #[serde(default)]
     pub symbol: Option<String>,

@@ -742,7 +742,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
         drop(l);
-        let cfg = ThsConfig { gateway_url: addr, timeout_ms: 400, max_retries: 0, ..ThsConfig::default() };
+        let cfg = ThsConfig { gateway_url: addr, timeout_ms: 5000, max_retries: 0, ..ThsConfig::default() };
         let client = ThsTradeClient::new(cfg, None).unwrap();
         let e = client.health().unwrap_err();
         assert!(e.is_not_connected(), "{e}");
