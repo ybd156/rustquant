@@ -810,6 +810,10 @@ impl Db {
         if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
             return true;
         }
+        // 旧版库没有 sync_state 状态文件（快照 key 依赖它）：补一次无变更同步把它落盘。
+        if !self.dir.join("sync_state").exists() {
+            return true;
+        }
         let cur = match store.manifest_version() {
             Ok(v) => v,
             Err(_) => return true,
