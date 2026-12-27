@@ -522,9 +522,6 @@ impl crate::App {
         let mut select: Option<String> = None;
         let mut new_form = false;
         let mut auto_new: Option<bool> = None;
-        let mut edit_clicked = false;
-        let mut reset_clicked = false;
-        let mut delete_clicked = false;
         let mut do_save = false;
         let mut cancel_form = false;
 
