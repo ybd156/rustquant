@@ -39,6 +39,31 @@ pub fn build_script(hexin_v_js: &str) -> String {
     )
 }
 
+/// 排障插桩：把 vendor 脚本里被 `try/catch` 吞掉的初始化异常、初始化各步骤的进度、
+/// 以及 `localStorage` 探测结果写进 console（`__hexin_out`），错误信息会带出来。
+///
+/// 纯诊断用途：vendor 文本不匹配时对应替换是 no-op，不影响正常路径。
+pub fn instrument_script(script: &str) -> String {
+    const INIT_CATCH: &str = "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    return n\n                }\n            }";
+    const INIT_STEPS: &str = "            function c() {\n                Qn.Init(),\n                    Zn.Init(),\n                    rt.Init(),\n                    et.Init(),\n                    i()\n            }";
+    const LS_PROBE: &str = "                if (i = m(),\n                    i)\n                    f = a[65][o];";
+
+    let mut s = script.to_string();
+    s = s.replace(
+        INIT_CATCH,
+        "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    console.log(\"__hexin_init_error:\" + (n && n.stack ? n.stack : n));\n                    return n\n                }\n            }",
+    );
+    s = s.replace(
+        INIT_STEPS,
+        "            function c() {\n                console.log(\"__hexin_init_step:Qn\");\n                Qn.Init();\n                console.log(\"__hexin_init_step:Zn\");\n                Zn.Init();\n                console.log(\"__hexin_init_step:rt\");\n                rt.Init();\n                console.log(\"__hexin_init_step:et\");\n                et.Init();\n                console.log(\"__hexin_init_step:i\");\n                i();\n                console.log(\"__hexin_init_step:done\");\n            }",
+    );
+    s = s.replace(
+        LS_PROBE,
+        "                i = m();\n                console.log(\"__hexin_init_m:\" + i + \",win=\" + (typeof window) + \",lsType=\" + (typeof window === \"object\" ? typeof window.localStorage : \"n/a\"));\n                if (i)\n                    f = a[65][o];",
+    );
+    s
+}
+
 /// 生成一个 60 位 `hexin-v` token（用内置 vendor 脚本）。
 pub fn generate_hexin_token() -> Result<String> {
     generate_with(HEXIN_V_JS, TOKEN_TIMEOUT)
@@ -71,18 +96,40 @@ fn eval_script(script: &str) -> Result<String> {
     let mut ctx = Context::default();
     ctx.runtime_limits_mut()
         .set_loop_iteration_limit(LOOP_LIMIT);
-    let value = ctx
-        .eval(Source::from_bytes(script.as_bytes()))
-        .map_err(|e| anyhow!("执行 hexin-v.js 失败: {e}"))?;
+    let value = match ctx.eval(Source::from_bytes(script.as_bytes())) {
+        Ok(v) => v,
+        Err(e) => {
+            let out = console_output(&mut ctx);
+            if out.is_empty() {
+                bail!("执行 hexin-v.js 失败: {e}");
+            }
+            bail!("执行 hexin-v.js 失败: {e} | console: {out}");
+        }
+    };
     let text = value
         .to_string(&mut ctx)
         .map_err(|e| anyhow!("token 转字符串失败: {e}"))?
         .to_std_string_escaped();
     let token = text.trim().to_string();
     if token.is_empty() {
-        bail!("hexin-v.js 没有产出 token（console.log 未被调用）");
+        let out = console_output(&mut ctx);
+        bail!("hexin-v.js 没有产出 token（console.log 未被调用） | console: {out}");
     }
     Ok(token)
+}
+
+/// 读取 prelude 的 `__hexin_out`（console 输出），截断到 2000 字符，供错误信息携带排障线索。
+fn console_output(ctx: &mut boa_engine::Context) -> String {
+    use boa_engine::js_string;
+    let global = ctx.global_object();
+    let Ok(v) = global.get(js_string!("__hexin_out"), ctx) else {
+        return String::new();
+    };
+    let Ok(s) = v.to_string(ctx) else {
+        return String::new();
+    };
+    let s = s.to_std_string_escaped();
+    s.chars().take(2000).collect()
 }
 
 /// 校验 token 形态：问财 hexin-v 为 60 位可见 ASCII（无空白、引号、反斜杠）。
@@ -126,5 +173,20 @@ mod tests {
         );
         let t2 = generate_hexin_token().expect("second token");
         assert!(is_valid_token_shape(&t2), "unexpected token: {t2:?}");
+    }
+
+    #[test]
+    fn generates_token_with_instrumented_script() {
+        let script = instrument_script(&build_script(HEXIN_V_JS));
+        assert!(
+            script.contains("__hexin_init_step:Qn"),
+            "instrumentation did not apply (vendor text changed?)"
+        );
+        let t = eval_script(&script).expect("instrumented script should generate a token");
+        assert!(
+            is_valid_token_shape(&t),
+            "unexpected token: {t:?} (len {})",
+            t.len()
+        );
     }
 }
