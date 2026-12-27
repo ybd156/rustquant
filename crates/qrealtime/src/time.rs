@@ -165,9 +165,9 @@ pub fn is_trading_session(ts: i64) -> bool {
     if !is_trading_day(ts) {
         return false;
     }
-    let (_, _, _, hh, mi, _) = beijing_parts(ts);
-    let minutes = hh * 60 + mi;
-    (9 * 60 + 15..=15 * 60 + 5).contains(&minutes)
+    let (_, _, _, hh, mi, ss) = beijing_parts(ts);
+    let secs = hh * 3600 + mi * 60 + ss;
+    (9 * 3600 + 15 * 60..=15 * 3600 + 5 * 60).contains(&secs)
 }
 
 /// 当前所处时段描述（用于日志/UI 展示）。
@@ -179,15 +179,16 @@ pub fn market_session(ts: i64) -> &'static str {
     if is_a_share_holiday(ts) {
         return "holiday";
     }
-    let (_, _, _, hh, mi, _) = beijing_parts(ts);
+    let (_, _, _, hh, mi, ss) = beijing_parts(ts);
     let minutes = hh * 60 + mi;
+    let secs = hh * 3600 + mi * 60 + ss;
     if minutes < 9 * 60 + 15 {
         "pre_open"
     } else if minutes <= 11 * 60 + 30 {
         "morning"
     } else if minutes < 13 * 60 {
         "lunch_break"
-    } else if minutes <= 15 * 60 + 5 {
+    } else if secs <= 15 * 3600 + 5 * 60 {
         "afternoon"
     } else {
         "closed"
