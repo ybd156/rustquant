@@ -54,11 +54,11 @@ pub fn instrument_script(script: &str) -> String {
     let mut s = script;
     s = s.replace(
         INIT_CATCH,
-        "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    console.log(\"__hexin_init_error:\" + (n && n.stack ? n.stack : n));\n                    return n\n                }\n            }",
+        "            function o() {\n                try {\n                    c()\n                } catch (n) {\n                    console.log(\"__hexin_init_error:\" + (n && n.stack ? (String(n) + \" | \" + n.stack) : n));\n                    return n\n                }\n            }",
     );
     s = s.replace(
         INIT_STEPS,
-        "            function c() {\n                var __st = [[\"Qn\", Qn], [\"Zn\", Zn], [\"rt\", rt], [\"et\", et]];\n                for (var __i = 0; __i < __st.length; __i++) {\n                    try {\n                        __st[__i][1].Init();\n                        console.log(\"__hexin_init_ok:\" + __st[__i][0]);\n                    } catch (e) {\n                        console.log(\"__hexin_init_err:\" + __st[__i][0] + \":\" + (e && e.stack ? e.stack : e));\n                        throw e;\n                    }\n                }\n                try {\n                    i();\n                    console.log(\"__hexin_init_ok:i\");\n                } catch (e) {\n                    console.log(\"__hexin_init_err:i:\" + (e && e.stack ? e.stack : e));\n                    throw e;\n                }\n                console.log(\"__hexin_init_ok:done\");\n            }",
+        "            function c() {\n                var __st = [[\"Qn\", Qn], [\"Zn\", Zn], [\"rt\", rt], [\"et\", et]];\n                for (var __i = 0; __i < __st.length; __i++) {\n                    try {\n                        __st[__i][1].Init();\n                        console.log(\"__hexin_init_ok:\" + __st[__i][0]);\n                    } catch (e) {\n                        console.log(\"__hexin_init_err:\" + __st[__i][0] + \":\" + (e && e.stack ? (String(e) + \" | \" + e.stack) : e));\n                        throw e;\n                    }\n                }\n                try {\n                    i();\n                    console.log(\"__hexin_init_ok:i\");\n                } catch (e) {\n                    console.log(\"__hexin_init_err:i:\" + (e && e.stack ? (String(e) + \" | \" + e.stack) : e));\n                    throw e;\n                }\n                console.log(\"__hexin_init_ok:done\");\n            }",
     );
     s = s.replace(
         LS_PROBE,

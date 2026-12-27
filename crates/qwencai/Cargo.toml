@@ -13,5 +13,7 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 duckdb = "1.20001.0"
 # 纯 Rust 的 ECMAScript 引擎：执行 vendor/hexin-v.js 生成 hexin-v token（不引入 Node/Python 运行时）。
-# 关闭默认特性（float16 / xsum / temporal），避免把 ICU 时区数据等重依赖带进来。
-boa_engine = { version = "0.22", default-features = false }
+# 关闭默认特性（float16 / xsum / temporal），避免把 ICU 时区数据等重依赖带进来；
+# 但必须开 annex-b：vendor 脚本用了 String.prototype.substr（boa 把它放在 annex-b 特性里，
+# 默认不开时 substr 为 undefined，调用报 "cannot convert 'null' or 'undefined' to object"）。
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
