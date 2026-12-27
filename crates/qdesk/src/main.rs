@@ -14,6 +14,8 @@ mod analysis;
 mod charts;
 mod pages;
 mod params;
+mod ths;
+mod wq;
 mod theme;
 
 use std::fs;
@@ -89,6 +91,10 @@ pub struct App {
     /// 截屏模式下要保留的页面页签与报告子页签（回测完成时不被重置）。
     pub shot_tab: usize,
     pub shot_report_tab: usize,
+    /// 同花顺连接页状态（tab = 6）。
+    pub ths: crate::ths::ThsState,
+    /// 问财选股页状态（tab = 7）。
+    pub wq: crate::wq::WqState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -189,6 +195,8 @@ impl App {
             shot_ready_since: None,
             shot_tab: tab,
             shot_report_tab: report_tab,
+            ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
+            wq: crate::wq::WqState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -213,7 +221,15 @@ impl App {
                     app.wf_auto_checked = true;
                     app.start_wf();
                 }
-                2 | 3 | 6 => {}
+                6 => {
+                    app.ths.auto_test = true;
+                    app.ths.start_test();
+                }
+                7 => {
+                    app.wq.auto_query = true;
+                    app.wq.start_query();
+                }
+                2 | 3 | 8 => {}
                 _ => app.start_bt(),
             }
         }
@@ -225,7 +241,7 @@ impl App {
         let Some(path) = self.shot.clone() else {
             return;
         };
-        if self.busy || self.db_busy {
+        if self.busy || self.db_busy || self.ths.is_busy() || self.wq.is_busy() {
             return;
         }
         if let Some(err) = &self.error {
@@ -237,6 +253,8 @@ impl App {
             1 => self.scr.is_some(),
             4 => self.out.is_some(),
             5 => self.wf.is_some(),
+            6 => self.ths.ready_for_shot(),
+            7 => self.wq.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -321,6 +339,28 @@ impl App {
             return;
         }
         self.error = None;
+        // 问财池：在界面线程把池内代码解析进参数（后台线程只读参数，不再碰 WqState）。
+        if self.bt.pool.is_empty() {
+            self.bt.pool_codes.clear();
+        } else {
+            match self.wq.pool_codes(&self.bt.pool) {
+                Some(codes) if !codes.is_empty() => self.bt.pool_codes = codes,
+                Some(_) => {
+                    self.error = Some(format!(
+                        "问财选股池「{}」里没有识别到 A 股代码，请到「问财选股」页重新查询后再试",
+                        self.bt.pool
+                    ));
+                    return;
+                }
+                None => {
+                    self.error = Some(format!(
+                        "找不到问财选股池「{}」（可能已被删除），请到「问财选股」页刷新选股池",
+                        self.bt.pool
+                    ));
+                    return;
+                }
+            }
+        }
         self.busy = true;
         self.status = "正在回测…".into();
         self.log(0, format!("提交回测任务 · {}", self.bt.strategy_disp_name()));
@@ -335,6 +375,28 @@ impl App {
             return;
         }
         self.error = None;
+        // 问财池：同 start_bt，在界面线程把池内代码解析进参数。
+        if self.sc.pool.is_empty() {
+            self.sc.pool_codes.clear();
+        } else {
+            match self.wq.pool_codes(&self.sc.pool) {
+                Some(codes) if !codes.is_empty() => self.sc.pool_codes = codes,
+                Some(_) => {
+                    self.error = Some(format!(
+                        "问财选股池「{}」里没有识别到 A 股代码，请到「问财选股」页重新查询后再试",
+                        self.sc.pool
+                    ));
+                    return;
+                }
+                None => {
+                    self.error = Some(format!(
+                        "找不到问财选股池「{}」（可能已被删除），请到「问财选股」页刷新选股池",
+                        self.sc.pool
+                    ));
+                    return;
+                }
+            }
+        }
         self.busy = true;
         self.status = "正在扫描全市场…".into();
         self.log(0, format!("提交选股任务 · {}", self.sc.strategy_disp_name()));
@@ -596,6 +658,8 @@ impl App {
                 }
             }
         }
+        self.ths.poll();
+        self.wq.poll();
     }
 
     // ==================== 导出 ====================
@@ -830,7 +894,9 @@ impl App {
                 "滚动验证",
                 self.wf.as_ref().map(|o| format!("v{}", o.version)),
             ),
-            (6, NavIcon::Settings, "设置", None),
+            (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
+            (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
+            (8, NavIcon::Settings, "设置", None),
         ];
         for (idx, icon, name, badge) in nav {
             if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
@@ -882,6 +948,8 @@ impl App {
                     None => "预测 → 验证 → 改进：滚动样本外验证".to_string(),
                 },
             ),
+            6 => ("同花顺连接", self.ths.topbar_summary()),
+            7 => ("问财选股", self.wq.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -911,6 +979,18 @@ impl App {
                         5 => {
                             if primary_button_sized(ui, "检查新数据", !self.busy, 104.0, 30.0) {
                                 self.start_wf();
+                            }
+                        }
+                        6 => {
+                            let busy = self.ths.is_busy();
+                            if primary_button_sized(ui, "连接测试", !busy, 96.0, 30.0) {
+                                self.ths.start_test();
+                            }
+                        }
+                        7 => {
+                            let busy = self.wq.is_busy();
+                            if primary_button_sized(ui, "查询", !busy, 96.0, 30.0) {
+                                self.wq.start_query();
                             }
                         }
                         _ => {}
@@ -1155,14 +1235,35 @@ impl App {
                 pfield(ui, "股票池", 236.0, |ui| {
                     egui::ComboBox::from_id_salt("bt_board")
                         .width(236.0)
-                        .selected_text(if self.bt.board_all {
-                            "全部 A 股（含创业/科创/北交）"
+                        .selected_text(if !self.bt.pool.is_empty() {
+                            format!("问财池：{}", self.bt.pool)
+                        } else if self.bt.board_all {
+                            "全部 A 股（含创业/科创/北交）".to_string()
                         } else {
-                            "仅主板（沪深，剔除 ST）"
+                            "仅主板（沪深，剔除 ST）".to_string()
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.bt.board_all, false, "仅主板（沪深，剔除 ST）");
                             ui.selectable_value(&mut self.bt.board_all, true, "全部 A 股（含创业/科创/北交，剔除 ST）");
+                            let pools = self.wq.pool_names();
+                            if !pools.is_empty() {
+                                ui.separator();
+                                ui.label(RichText::new("问财选股池（只在池内选股）").size(FS_MICRO).color(MUTED));
+                                for name in &pools {
+                                    if ui
+                                        .selectable_label(self.bt.pool == *name, format!("问财池：{name}"))
+                                        .clicked()
+                                    {
+                                        self.bt.pool = name.clone();
+                                    }
+                                }
+                            }
+                            if !self.bt.pool.is_empty() {
+                                ui.separator();
+                                if ui.selectable_label(false, "不用问财池（改用上面的板块过滤）").clicked() {
+                                    self.bt.pool.clear();
+                                }
+                            }
                         });
                 });
                 pfield(ui, "最小 20 日均成交额(万元)", 88.0, |ui| {
@@ -1290,14 +1391,35 @@ impl App {
                 pfield(ui, "股票池", 236.0, |ui| {
                     egui::ComboBox::from_id_salt("sc_board")
                         .width(236.0)
-                        .selected_text(if self.sc.board_all {
-                            "全部 A 股（剔除 ST）"
+                        .selected_text(if !self.sc.pool.is_empty() {
+                            format!("问财池：{}", self.sc.pool)
+                        } else if self.sc.board_all {
+                            "全部 A 股（剔除 ST）".to_string()
                         } else {
-                            "仅主板（沪深，剔除 ST）"
+                            "仅主板（沪深，剔除 ST）".to_string()
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.sc.board_all, false, "仅主板（沪深，剔除 ST）");
                             ui.selectable_value(&mut self.sc.board_all, true, "全部 A 股（剔除 ST）");
+                            let pools = self.wq.pool_names();
+                            if !pools.is_empty() {
+                                ui.separator();
+                                ui.label(RichText::new("问财选股池（只在池内选股）").size(FS_MICRO).color(MUTED));
+                                for name in &pools {
+                                    if ui
+                                        .selectable_label(self.sc.pool == *name, format!("问财池：{name}"))
+                                        .clicked()
+                                    {
+                                        self.sc.pool = name.clone();
+                                    }
+                                }
+                            }
+                            if !self.sc.pool.is_empty() {
+                                ui.separator();
+                                if ui.selectable_label(false, "不用问财池（改用上面的板块过滤）").clicked() {
+                                    self.sc.pool.clear();
+                                }
+                            }
                         });
                 });
                 pfield(ui, "最小 20 日均成交额(万元)", 88.0, |ui| {
@@ -1460,6 +1582,8 @@ impl eframe::App for App {
                                 3 => self.library_view(ui),
                                 4 => self.history_view(ui),
                                 5 => self.wf_view(ui),
+                                6 => self.ths.ui(ui),
+                                7 => self.wq.ui(ui),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1569,7 +1693,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(6);
+            tab = args[i + 1].parse().unwrap_or(0).min(8);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);

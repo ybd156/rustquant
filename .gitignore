@@ -7,3 +7,8 @@ report.json
 /.cache
 *.duckdb
 *.duckdb.wal
+!crates/qths/UPSTREAM.json
+!crates/qwencai/UPSTREAM.json
+!crates/qwencai/tests/data/*.json
+# 5 MB 的完整 webpack bundle 仅作本地对照参考（crate 只用裁剪后的 hexin-v.js + prelude.js）
+crates/qwencai/src/vendor/hexin-v.bundle.js

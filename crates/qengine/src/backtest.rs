@@ -1,6 +1,6 @@
 //! 日频回测引擎：收盘出信号 → 次日开盘撮合；T+1、涨跌停、停牌、费用与滑点。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use qcore::{compute_metrics, Date, FeeConfig, Metrics, Portfolio, Side, TradeRecord};
 
@@ -28,6 +28,17 @@ pub struct BacktestResult {
 }
 
 pub fn run(md: &MarketData, strategy: &StrategyKind, cfg: &BacktestConfig) -> BacktestResult {
+    run_with_universe(md, strategy, cfg, None)
+}
+
+/// 同 [`run`]，但可限定选股池：`universe = Some(ids)` 时每个调仓日只在这些 symbol_id 里选股
+/// （问财等外部选股池），`None` 等价于 `run`。
+pub fn run_with_universe(
+    md: &MarketData,
+    strategy: &StrategyKind,
+    cfg: &BacktestConfig,
+    universe: Option<&HashSet<u32>>,
+) -> BacktestResult {
     let mut pf = Portfolio::new(cfg.initial_cash, cfg.fee);
     let dates: Vec<Date> = md
         .day_symbols
@@ -60,7 +71,7 @@ pub fn run(md: &MarketData, strategy: &StrategyKind, cfg: &BacktestConfig) -> Ba
 
         // 4) 收盘后：调仓日生成目标组合（次日开盘执行）
         if i % rebalance_days == 0 {
-            let mut targets = strategy.select(md, d, &cfg.select);
+            let mut targets = strategy.select_in(md, d, &cfg.select, universe);
             if let Some((code, win)) = &cfg.market_filter {
                 if md.index_risk_on(code, d, *win) == Some(false) {
                     targets.clear();
