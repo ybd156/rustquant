@@ -278,6 +278,36 @@ pub fn save(path: &Path, key: &str, md: &MarketData) -> Result<()> {
                 .context(format!("无法写入快照 {}", path.display())));
         }
     }
+    // 清理其他快照：最多保留 3 个最近使用的 market_*.bin（含当前），避免多区间/旧版本快照占满磁盘。
+    if let Some(dir) = path.parent() {
+        let cur_name = path.file_name().map(|s| s.to_os_string());
+        let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.file_name().map(|s| s.to_os_string()) == cur_name {
+                    continue;
+                }
+                let is_snap = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.starts_with("market_") && n.ends_with(".bin"))
+                    .unwrap_or(false);
+                if !is_snap {
+                    continue;
+                }
+                if let Ok(meta) = ent.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        others.push((mtime, p));
+                    }
+                }
+            }
+        }
+        others.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in others.into_iter().skip(2) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
     Ok(())
 }
 

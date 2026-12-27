@@ -1095,9 +1095,21 @@ impl Db {
         if let Ok(v) = store.manifest_version() {
             self.set_meta("raw_version", &v)?;
         }
-        self.set_meta("core_sig", &core_source_sig(store))?;
-        self.set_meta("synced_at", &now_secs().to_string())?;
+        let core_sig = core_source_sig(store);
+        self.set_meta("core_sig", &core_sig)?;
+        let synced_at = now_secs().to_string();
+        self.set_meta("synced_at", &synced_at)?;
         let _ = self.meta.execute_batch("CHECKPOINT;");
+        // 独立的轻量状态文件：供快照 key 在不打开 DuckDB 的情况下判断数据版本是否变化。
+        let raw_ver = self
+            .get_meta("raw_version")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let _ = std::fs::write(
+            self.dir.join("sync_state"),
+            format!("{raw_ver}|{core_sig}|{synced_at}"),
+        );
 
         let (shard_files, db_bytes, max_shard) = self.dir_stats();
         Ok(SyncReport {

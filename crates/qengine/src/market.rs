@@ -207,18 +207,24 @@ impl MarketData {
         let version = store
             .manifest_version()
             .unwrap_or_else(|_| "unknown".to_string());
-        // 把 meta.duckdb 的 mtime/大小也并入快照 key：分片库一旦重建/同步（即使 manifest 版本没变），
-        // 旧快照自动失效并重建，避免读到过期数据。
-        let meta_fp = std::fs::metadata(db_path.join("meta.duckdb"))
+        // 分片库每次同步会写 `sync_state`（raw_version|core_sig|synced_at）：
+        // 把它并入快照 key，数据更新后旧快照自动失效；读取小文件即可，不打开 DuckDB、不碰锁。
+        let meta_fp = std::fs::read_to_string(db_path.join("sync_state"))
+            .map(|s| s.trim().to_string())
             .ok()
-            .and_then(|m| {
-                m.modified().ok().map(|t| {
-                    let ns = t
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    format!("{ns}:{}", m.len())
-                })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::fs::metadata(db_path.join("meta.duckdb"))
+                    .ok()
+                    .and_then(|m| {
+                        m.modified().ok().map(|t| {
+                            let ns = t
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            format!("mtime:{ns}:{}", m.len())
+                        })
+                    })
             })
             .unwrap_or_else(|| "none".to_string());
         let ver_key = format!("{version}|meta={meta_fp}");
