@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_at": "2026-12-28T04:25:00Z",
+  "updated_at": "2026-12-28T10:06:58Z",
   "pywencai_enhanced": {
     "repo": "HeRiki/pywencai-enhanced",
     "tag": "v0.3.0",
@@ -9,8 +9,8 @@
     "commit_message": "fix: sync queen robot form API, default cookie, and page coverage",
     "files": {
       "src/pywencai/wencai.py": {
-        "sha256": "e58e9d918ede66bd0e150b0065dd4e18e12bf65de9fa75259cb462061c118a98",
-        "size": 41130
+        "sha256": "68d8cc31b37bc0b212f8719ff1f26e5c29241c30104423a856e11b6be8f42eaa",
+        "size": 42964
       },
       "src/pywencai/headers.py": {
         "sha256": "ab5cef1c4f0ae40b2bd0aba90329e38ac6e5eb36b1d7c5f5ed54816fd5517ff6",
@@ -41,7 +41,7 @@
       "crates/qwencai/src/vendor/hexin-v.js: sliced at `var TOKEN_SERVER_TIME` to skip the jquery compat header",
       "crates/qwencai/src/vendor/hexin-v.bundle.js: NOT committed (5 MB, reference only; listed in .gitignore)"
     ],
-    "checked_at": "2026-12-28T04:25:00Z"
+    "checked_at": "2026-12-28T10:06:58Z"
   },
   "zsrl_pywencai": {
     "repo": "zsrl/pywencai",
