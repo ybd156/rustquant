@@ -626,6 +626,7 @@ impl App {
         let db_progress = self.db_progress.clone();
         let db_error = self.db_error.clone();
         let db_message = self.db_message.clone();
+        let db_lock_notice = self.db_lock_notice.clone();
         let show_shards = self.db_show_shards;
         let mut do_refresh = false;
         let mut do_sync_core = false;
@@ -655,6 +656,10 @@ impl App {
             ui.add_space(6.0);
             let db_path = qdata::db::default_db_path();
             kv(ui, "分片库路径", &db_path.display().to_string());
+            if let Some(notice) = &db_lock_notice {
+                ui.add_space(6.0);
+                notice_banner(ui, notice);
+            }
             if db_busy {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -792,7 +797,7 @@ impl App {
                         );
                     }
                 }
-                if !db_message.is_empty() {
+                if !db_message.is_empty() && db_lock_notice.is_none() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(db_message.as_str()).size(FS_SMALL).color(FAINT));
                 }
@@ -2366,16 +2371,33 @@ fn dashed_hint(ui: &mut egui::Ui, text: &str) {
 
 /// 统一风格的错误提示条（数据页与主界面共用）。
     pub(crate) fn error_banner(ui: &mut egui::Ui, err: &str) {
-    egui::Frame::new()
-        .fill(tint(UP, 18))
-        .corner_radius(R_CARD)
-        .stroke(Stroke::new(1.0, tint(UP, 110)))
+        egui::Frame::new()
+            .fill(tint(UP, 18))
+            .corner_radius(R_CARD)
+            .stroke(Stroke::new(1.0, tint(UP, 110)))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(format!("⚠ {err}")).size(FS_BODY).color(UP));
-        });
-}
+                ui.label(RichText::new(format!("⚠ {err}")).size(FS_BODY).color(UP));
+            });
+    }
+
+    /// 非红色提示条（如数据库被其它任务占用、已回退 Parquet 并后台重试）。
+    pub(crate) fn notice_banner(ui: &mut egui::Ui, text: &str) {
+        egui::Frame::new()
+            .fill(tint(MA20, 18))
+            .corner_radius(R_CARD)
+            .stroke(Stroke::new(1.0, tint(MA20, 110)))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("提示：{text}"))
+                        .size(FS_BODY)
+                        .color(TEXT),
+                );
+            });
+    }
 
 // ==================== 表格与指标 ====================
 

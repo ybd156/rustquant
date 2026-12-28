@@ -148,6 +148,10 @@ pub struct BtOutcome {
     pub stamp_duty_rate: f64,
     pub slippage_bps: f64,
     pub logs: Vec<(u8, String)>,
+    /// 本次行情是否因数据库被其它进程占用而回退 Parquet 直读。
+    pub lock_fallback: bool,
+    /// 若发生锁竞争回退：后台重试成功后可重建快照的载入区间（start, end, index_codes）。
+    pub retry_range: Option<(Date, Date, Vec<String>)>,
 }
 
 pub struct ScreenRow {
@@ -167,6 +171,10 @@ pub struct ScreenOutcome {
     pub cached: bool,
     pub label: String,
     pub logs: Vec<(u8, String)>,
+    /// 本次行情是否因数据库被其它进程占用而回退 Parquet 直读。
+    pub lock_fallback: bool,
+    /// 若发生锁竞争回退：后台重试成功后可重建快照的载入区间（start, end, index_codes）。
+    pub retry_range: Option<(Date, Date, Vec<String>)>,
 }
 
 pub struct DataInfo {
@@ -214,6 +222,10 @@ pub struct DbOutcome {
     pub elapsed_secs: f64,
     /// 本次是否为真正的数据同步（`Job::DbSync`）；只读刷新 / 启动检查为 false。
     pub synced: bool,
+    /// 分片库被其它进程占用（锁竞争）：非错误，调用方显示非红色提示并后台重试。
+    pub lock_busy: bool,
+    /// 因锁竞争未完成的同步请求（Some(all)）：锁释放后自动补做。
+    pub lock_retry_sync: Option<bool>,
 }
 
 pub enum Job {
@@ -314,10 +326,28 @@ fn do_db_refresh(store: &Store) -> Result<DbOutcome, String> {
             message: "分片库尚未建立".into(),
             elapsed_secs: t0.elapsed().as_secs_f64(),
             synced: false,
+            lock_busy: false,
+            lock_retry_sync: None,
         });
     }
-    let db = qdata::db::Db::open_readonly(&path)
-        .map_err(|e| format!("只读打开分片库失败: {e:#}"))?;
+    let db = match qdata::db::Db::open_readonly(&path) {
+        Ok(db) => db,
+        Err(e) if qdata::db::is_lock_err(&e) => {
+            return Ok(DbOutcome {
+                db_path: path,
+                exists: true,
+                core: None,
+                all: None,
+                shards: Vec::new(),
+                message: "数据库正被其他任务占用，暂时无法读取状态；稍后自动重试".into(),
+                elapsed_secs: t0.elapsed().as_secs_f64(),
+                synced: false,
+                lock_busy: true,
+                lock_retry_sync: None,
+            });
+        }
+        Err(e) => return Err(format!("只读打开分片库失败: {e:#}")),
+    };
     let (core, all, shards) = db_refresh_state(&db, store, true)?;
     Ok(DbOutcome {
         db_path: path,
@@ -328,6 +358,8 @@ fn do_db_refresh(store: &Store) -> Result<DbOutcome, String> {
         message: "状态已刷新".into(),
         elapsed_secs: t0.elapsed().as_secs_f64(),
         synced: false,
+        lock_busy: false,
+        lock_retry_sync: None,
     })
 }
 
@@ -339,9 +371,26 @@ fn do_db_sync(
 ) -> Result<DbOutcome, String> {
     let t0 = Instant::now();
     let path = qdata::db::default_db_path();
-    let db = qdata::db::Db::open(&path).map_err(|e| format!("打开分片库失败: {e:#}"))?;
+    let db = match qdata::db::Db::open(&path) {
+        Ok(db) => db,
+        Err(e) if qdata::db::is_lock_err(&e) => {
+            return Ok(DbOutcome {
+                db_path: path,
+                exists: true,
+                core: None,
+                all: None,
+                shards: Vec::new(),
+                message: "数据库正被其他任务占用，暂未执行同步；请稍后重试或等待后台自动重试".into(),
+                elapsed_secs: t0.elapsed().as_secs_f64(),
+                synced: false,
+                lock_busy: true,
+                lock_retry_sync: Some(all),
+            });
+        }
+        Err(e) => return Err(format!("打开分片库失败: {e:#}")),
+    };
     let label = if all { "同步全部数据" } else { "同步核心数据" };
-    let rep = if all {
+    let rep_res = if all {
         db.sync(store, |p| {
             let _ = msg_tx.send(Msg::DbProgress(format!("{label}: {p}")));
             ctx.request_repaint();
@@ -351,8 +400,25 @@ fn do_db_sync(
             let _ = msg_tx.send(Msg::DbProgress(format!("{label}: {p}")));
             ctx.request_repaint();
         })
-    }
-    .map_err(|e| format!("{label}失败: {e:#}"))?;
+    };
+    let rep = match rep_res {
+        Ok(r) => r,
+        Err(e) if qdata::db::is_lock_err(&e) => {
+            return Ok(DbOutcome {
+                db_path: path,
+                exists: true,
+                core: None,
+                all: None,
+                shards: Vec::new(),
+                message: "数据库正被其他任务占用，同步未完成；稍后自动重试".into(),
+                elapsed_secs: t0.elapsed().as_secs_f64(),
+                synced: false,
+                lock_busy: true,
+                lock_retry_sync: Some(all),
+            });
+        }
+        Err(e) => return Err(format!("{label}失败: {e:#}")),
+    };
     let (core, all_status, shards) = db_refresh_state(&db, store, true)?;
     Ok(DbOutcome {
         db_path: path,
@@ -368,6 +434,8 @@ fn do_db_sync(
         ),
         elapsed_secs: t0.elapsed().as_secs_f64(),
         synced: true,
+        lock_busy: false,
+        lock_retry_sync: None,
     })
 }
 
@@ -388,11 +456,29 @@ fn do_db_auto_core(
             message: "分片库尚未建立，可点击「同步核心数据」或在回测/选股载入时自动建库".into(),
             elapsed_secs: t0.elapsed().as_secs_f64(),
             synced: false,
+            lock_busy: false,
+            lock_retry_sync: None,
         });
     }
     // 启动时只做只读检查，不抢写锁（避免与并行回测/CLI 进程争用数据库）
-    let ro = qdata::db::Db::open_readonly(&path)
-        .map_err(|e| format!("只读打开分片库失败: {e:#}"))?;
+    let ro = match qdata::db::Db::open_readonly(&path) {
+        Ok(db) => db,
+        Err(e) if qdata::db::is_lock_err(&e) => {
+            return Ok(DbOutcome {
+                db_path: path,
+                exists: true,
+                core: None,
+                all: None,
+                shards: Vec::new(),
+                message: "数据库正被其他任务占用，暂时无法读取状态；稍后自动重试".into(),
+                elapsed_secs: t0.elapsed().as_secs_f64(),
+                synced: false,
+                lock_busy: true,
+                lock_retry_sync: None,
+            });
+        }
+        Err(e) => return Err(format!("只读打开分片库失败: {e:#}")),
+    };
     let (core, all, shards) = db_refresh_state(&ro, store, false)?;
     let message = if core.synced {
         "核心数据集已是最新".to_string()
@@ -411,6 +497,8 @@ fn do_db_auto_core(
         message,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         synced: false,
+        lock_busy: false,
+        lock_retry_sync: None,
     })
 }
 
@@ -421,22 +509,27 @@ fn ensure_data(
     end: Date,
     index_codes: &[String],
     db_only: bool,
-) -> Result<(Arc<MarketData>, bool, f64, String), String> {
+) -> Result<(Arc<MarketData>, bool, f64, String, bool), String> {
     if let Some((cs, ce, md)) = cache.as_ref() {
         if load_start >= *cs
             && end <= *ce
             && index_codes.iter().all(|c| md.index.contains_key(c))
         {
-            return Ok((md.clone(), true, 0.0, "内存缓存".to_string()));
+            return Ok((md.clone(), true, 0.0, "内存缓存".to_string(), false));
         }
     }
     let t0 = Instant::now();
-    let (md, secs, source) = if db_only {
+    let (md, secs, source, lock_fallback) = if db_only {
         // 滚动验证等引擎任务：只从快照 / DuckDB 库载入，不回落慢速 Parquet 直读
         let md = MarketData::load_snapshot_or_db(store, load_start, end, index_codes)
             .map_err(|e| format!("从快照/DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?;
         let secs = t0.elapsed().as_secs_f64();
-        (md, secs, "快照/DuckDB 库（不回退 Parquet）".to_string())
+        (
+            md,
+            secs,
+            "快照/DuckDB 库（不回退 Parquet）".to_string(),
+            false,
+        )
     } else {
         let (md, info) = MarketData::load_with_info(store, load_start, end, index_codes)
             .map_err(|e| format!("载入行情失败: {e:#}"))?;
@@ -446,11 +539,11 @@ fn ensure_data(
         } else {
             info.source.to_string()
         };
-        (md, secs, source)
+        (md, secs, source, info.lock_conflict)
     };
     let arc = Arc::new(md);
     *cache = Some((load_start, end, arc.clone()));
-    Ok((arc, false, secs, source))
+    Ok((arc, false, secs, source, lock_fallback))
 }
 
 fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutcome, String> {
@@ -495,7 +588,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         ),
     ));
     logs.push((0, format!("载入行情数据（含 400 个自然日预热）…")));
-    let (md, cached, load_secs, load_source) =
+    let (md, cached, load_secs, load_source, lock_fallback) =
         ensure_data(store, cache, start - 400, end, &index_codes, false)?;
     logs.push((
         0,
@@ -510,6 +603,15 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
             load_secs
         ),
     ));
+    if lock_fallback {
+        logs.push((
+            1,
+            format!(
+                "数据库正被其他任务占用，本次已回退 Parquet 直读（载入 {:.2}s，数据为最新本地数据）；后台将自动重试并切回数据库",
+                load_secs
+            ),
+        ));
+    }
     logs.push((
         0,
         match &filter {
@@ -651,6 +753,12 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         stamp_duty_rate: fee.stamp_duty_rate,
         slippage_bps: fee.slippage_bps,
         logs,
+        lock_fallback,
+        retry_range: if lock_fallback {
+            Some((start - 400, end, index_codes.clone()))
+        } else {
+            None
+        },
     })
 }
 
@@ -670,7 +778,7 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
     let strategy =
         StrategyKind::parse(name, p.lookback).ok_or_else(|| format!("未知策略 {name}"))?;
     logs.push((0, format!("选股扫描：{} · 选股日 {} · Top{}", disp, format_date(date), p.top)));
-    let (md, cached, load_secs, load_source) =
+    let (md, cached, load_secs, load_source, lock_fallback) =
         ensure_data(store, cache, date - 500, date, &[], false)?;
     logs.push((
         0,
@@ -681,6 +789,15 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
             load_secs
         ),
     ));
+    if lock_fallback {
+        logs.push((
+            1,
+            format!(
+                "数据库正被其他任务占用，本次已回退 Parquet 直读（载入 {:.2}s，数据为最新本地数据）；后台将自动重试并切回数据库",
+                load_secs
+            ),
+        ));
+    }
     let pool_mode = !p.pool_codes.is_empty();
     let universe: Option<std::collections::HashSet<u32>> = if pool_mode {
         let u = universe_ids(&md, &p.pool_codes);
@@ -760,6 +877,12 @@ fn do_screen(store: &Store, cache: &mut Cache, p: &ScreenParams) -> Result<Scree
             }
         ),
         logs,
+        lock_fallback,
+        retry_range: if lock_fallback {
+            Some((date - 500, date, Vec::new()))
+        } else {
+            None
+        },
     })
 }
 
@@ -880,7 +1003,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
             cfg.start_year
         ),
     ));
-    let (md, cached, load_secs, load_source) =
+    let (md, cached, load_secs, load_source, _lock_fallback) =
         ensure_data(store, cache, load_start, end, &[BENCH_CODE.to_string()], true)?;
     logs.push((
         0,

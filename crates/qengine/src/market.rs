@@ -45,6 +45,8 @@ pub struct LoadInfo {
     pub secs: f64,
     /// 是否命中持久化快照
     pub snapshot_hit: bool,
+    /// 是否因 DuckDB 文件被其它进程占用而回退 Parquet 直读（可后台重试切回数据库）
+    pub lock_conflict: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,6 +224,7 @@ impl MarketData {
                     detail: "环境变量 RUSTQUANT_NO_DB=1".to_string(),
                     secs: t0.elapsed().as_secs_f64(),
                     snapshot_hit: false,
+                    lock_conflict: false,
                 },
             ));
         }
@@ -267,6 +270,7 @@ impl MarketData {
                             detail: snap_path.display().to_string(),
                             secs: t0.elapsed().as_secs_f64(),
                             snapshot_hit: true,
+                            lock_conflict: false,
                         },
                     ));
                 }
@@ -303,6 +307,7 @@ impl MarketData {
                         detail,
                         secs: load_secs,
                         snapshot_hit: false,
+                        lock_conflict: false,
                     },
                 ))
             }
@@ -312,6 +317,7 @@ impl MarketData {
                         "快照与 DuckDB 库均不可用（引擎任务不回退 Parquet 直读）: {e:#}"
                     ));
                 }
+                let lock_conflict = qdata::db::is_lock_err(&e);
                 eprintln!("[qdata] DuckDB 缓存不可用，回退 Parquet 直读: {e:#}");
                 let md = Self::load_parquet(store, start, end, index_codes)?;
                 Ok((
@@ -321,6 +327,7 @@ impl MarketData {
                         detail: format!("DuckDB 不可用：{e:#}"),
                         secs: t0.elapsed().as_secs_f64(),
                         snapshot_hit: false,
+                        lock_conflict,
                     },
                 ))
             }

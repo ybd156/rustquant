@@ -802,19 +802,56 @@ fn parquet_list(paths: &[PathBuf]) -> String {
 }
 
 fn open_ro(path: &Path) -> Result<Connection> {
-    let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
-    Connection::open_with_flags(path, cfg)
-        .with_context(|| format!("无法打开分片 {}", path.display()))
+    open_with_retry(|| {
+        let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+        Connection::open_with_flags(path, cfg)
+            .with_context(|| format!("无法打开分片 {}", path.display()))
+    })
 }
 
+/// 多进程锁竞争时的短退避重试间隔（毫秒）：最多重试 3 次，总等待 1.6s。
+/// 只对锁竞争错误重试；文件不存在、格式错误等立即返回。
+const LOCK_RETRY_DELAYS_MS: [u64; 3] = [300, 500, 800];
+
 /// 判断 DuckDB 错误是否属于多进程文件锁竞争（可重试）。
-fn is_lock_err(e: &anyhow::Error) -> bool {
-    let s = format!("{e:#}").to_lowercase();
+pub fn is_lock_err_text(text: &str) -> bool {
+    let s = text.to_lowercase();
     s.contains("lock")
         || s.contains("使用此文件")
         || s.contains("另一个程序")
         || s.contains("busy")
         || s.contains("conflict")
+        || s.contains("sharing violation")
+        || s.contains("拒绝访问")
+}
+
+/// 判断错误是否属于多进程锁竞争（可重试）。
+pub fn is_lock_err(e: &anyhow::Error) -> bool {
+    is_lock_err_text(&format!("{e:#}"))
+}
+
+fn open_with_retry<T>(f: impl FnMut() -> Result<T>) -> Result<T> {
+    open_with_retry_delays(&LOCK_RETRY_DELAYS_MS, f)
+}
+
+/// 按给定退避表重试锁竞争错误：`delays` 的每一项对应一次重试前等待。
+fn open_with_retry_delays<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut retries = 0usize;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_lock_err(&e) && retries < delays.len() => {
+                let ms = delays[retries];
+                retries += 1;
+                eprintln!(
+                    "[qdata] DuckDB 文件被其它进程占用，{}ms 后重试（{}/{}）: {e:#}",
+                    ms, retries, delays.len()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn count_rows(path: &Path) -> Result<i64> {
@@ -903,8 +940,10 @@ impl Db {
     pub fn open(dir: &Path) -> Result<Db> {
         std::fs::create_dir_all(dir).with_context(|| format!("无法创建缓存目录 {}", dir.display()))?;
         let meta_path = dir.join(META_FILE);
-        let conn = Connection::open(&meta_path)
-            .with_context(|| format!("无法打开元数据库 {}", meta_path.display()))?;
+        let conn = open_with_retry(|| {
+            Connection::open(&meta_path)
+                .with_context(|| format!("无法打开元数据库 {}", meta_path.display()))
+        })?;
         conn.execute_batch("SET TimeZone='UTC';")?;
         let db = Db {
             dir: dir.to_path_buf(),
@@ -924,9 +963,11 @@ impl Db {
         if !meta_path.exists() {
             bail!("分片库尚未建立: {}", dir.display());
         }
-        let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
-        let conn = Connection::open_with_flags(&meta_path, cfg)
-            .with_context(|| format!("无法只读打开元数据库 {}", meta_path.display()))?;
+        let conn = open_with_retry(|| {
+            let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+            Connection::open_with_flags(&meta_path, cfg)
+                .with_context(|| format!("无法只读打开元数据库 {}", meta_path.display()))
+        })?;
         Ok(Db {
             dir: dir.to_path_buf(),
             meta: conn,
@@ -961,65 +1002,25 @@ impl Db {
         dir: &Path,
         mut progress: impl FnMut(&str),
     ) -> Result<Db> {
-        if let Ok(db) = Db::open_readonly(dir) {
+        // 1) 优先只读打开（不持写锁，可多进程并发只读）。`open_readonly` 自带锁竞争短退避重试；
+        //    若仍被其它进程占用，直接返回锁错误，让调用方快速回退（不在这里长时间空等）。
+        let existing = match Db::open_readonly(dir) {
+            Ok(db) => Some(db),
+            Err(e) if is_lock_err(&e) => return Err(e),
+            Err(_) => None, // 尚未建库
+        };
+        if let Some(db) = existing {
             if !db.needs_sync_fast(store) {
                 return Ok(db);
             }
+            drop(db); // 需要同步：先释放只读连接
         }
-        // 需要建库或同步：短暂持写锁，完成后立即释放。
-        // 其它进程可能正在只读载入（共享锁），遇到锁冲突时短暂等待重试。
-        let mut last_err = None;
-        let mut synced = false;
-        for attempt in 0..40 {
-            match Db::open(dir) {
-                Ok(db) => {
-                    let r = db.sync_datasets(store, CORE_DATASETS, |s| progress(s));
-                    drop(db); // 释放写锁后再只读打开
-                    match r {
-                        Ok(_) => {
-                            synced = true;
-                            break;
-                        }
-                        Err(e) => {
-                            let retry = attempt < 39 && is_lock_err(&e);
-                            last_err = Some(e);
-                            if retry {
-                                std::thread::sleep(std::time::Duration::from_millis(150));
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    let retry = attempt < 39 && is_lock_err(&e);
-                    last_err = Some(e);
-                    if retry {
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        if !synced {
-            if let Some(e) = last_err {
-                return Err(e);
-            }
-        }
-        let mut last_err = None;
-        for attempt in 0..15 {
-            match Db::open_readonly(dir) {
-                Ok(db) => return Ok(db),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 14 {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow!("无法只读打开分片库 {}", dir.display())))
+        // 2) 需要建库或同步：短暂持写锁（短退避重试），同步完成后立即释放，再只读打开。
+        let db = open_with_retry(|| Db::open(dir))?;
+        let r = db.sync_datasets(store, CORE_DATASETS, |s| progress(s));
+        drop(db); // 释放写锁后再只读打开
+        r?;
+        open_with_retry(|| Db::open_readonly(dir))
     }
 
     fn ensure_schema(&self) -> Result<()> {
@@ -1930,5 +1931,54 @@ mod tests {
         // 分片名与 shard_sql 直通臂一致：{ds.name()}__{year}
         let (ds, y) = parse_lhb_shard_name("lhb_org_2024.parquet").unwrap();
         assert_eq!(format!("{}__{y}", ds.name()), "lhb_org__2024");
+    }
+
+    #[test]
+    fn lock_err_text_matches_duckdb_and_windows_messages() {
+        assert!(is_lock_err_text(
+            "IO Error: Could not set lock on file \"meta.duckdb\": Conflicting lock is held in rustquant.exe"
+        ));
+        assert!(is_lock_err_text(
+            "无法只读打开元数据库 meta.duckdb: 另一个程序正在使用此文件，进程无法访问。"
+        ));
+        assert!(!is_lock_err_text("分片库尚未建立: .cache/db"));
+        assert!(!is_lock_err_text("Parser Error: syntax error"));
+    }
+
+    #[test]
+    fn retry_succeeds_after_transient_lock_conflicts() {
+        let mut calls = 0;
+        let r: Result<u32> = open_with_retry_delays(&[0, 0, 0], || {
+            calls += 1;
+            if calls < 3 {
+                Err(anyhow!("另一个程序正在使用此文件"))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(r.unwrap(), 42);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn retry_gives_up_after_delay_budget() {
+        let mut calls = 0;
+        let r: Result<u32> = open_with_retry_delays(&[0, 0, 0], || {
+            calls += 1;
+            Err(anyhow!("Conflicting lock is held"))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 4); // 首次尝试 + 3 次退避重试
+    }
+
+    #[test]
+    fn retry_does_not_retry_non_lock_errors() {
+        let mut calls = 0;
+        let r: Result<u32> = open_with_retry_delays(&[0, 0, 0], || {
+            calls += 1;
+            Err(anyhow!("Parser Error: syntax error"))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
     }
 }

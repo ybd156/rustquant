@@ -35,7 +35,7 @@ use eframe::egui;
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2,
 };
-use qcore::{format_date, parse_date};
+use qcore::{format_date, parse_date, Date};
 use qdata::Store;
 
 use params::*;
@@ -45,6 +45,13 @@ pub struct LogEntry {
     pub time: String,
     pub level: u8,
     pub text: String,
+}
+
+/// 数据库锁竞争后台重试结果。
+pub struct DbRetryDone {
+    /// 0 = 仅探测数据库已可用（随后重新读取状态）；1 = 已重新载入并更新快照。
+    pub kind: u8,
+    pub secs: f64,
 }
 
 pub struct App {
@@ -90,6 +97,14 @@ pub struct App {
     pub db_message: String,
     pub db_error: Option<String>,
     pub db_show_shards: bool,
+    /// 数据库被其它任务占用时的非红色提示（回退 Parquet / 状态暂不可读）；释放后自动清除。
+    pub db_lock_notice: Option<String>,
+    /// 数据库锁释放的后台重试接收端（避免重复起线程）。
+    pub db_retry_rx: Option<Receiver<Result<DbRetryDone, String>>>,
+    /// 因锁竞争未完成的同步请求（Some(all)）：锁释放后自动补做。
+    pub db_pending_sync: Option<bool>,
+    /// 锁竞争期间新产生的「重建快照」重试区间（已有探测线程在跑时暂存，待其结束后接续）。
+    pub db_retry_pending_range: Option<(Date, Date, Vec<String>)>,
     /// 开发辅助：--screenshot <png> 在首屏渲染完成后自动截屏保存并退出。
     pub shot: Option<String>,
     pub shot_scroll: f32,
@@ -212,6 +227,10 @@ impl App {
             db_message: String::new(),
             db_error: None,
             db_show_shards: false,
+            db_lock_notice: None,
+            db_retry_rx: None,
+            db_pending_sync: None,
+            db_retry_pending_range: None,
             history: Vec::new(),
             shot,
             shot_scroll,
@@ -330,7 +349,9 @@ impl App {
             _ => {
                 self.info.is_some()
                     && !self.db_busy
-                    && (self.db_core.is_some() || self.db_error.is_some())
+                    && (self.db_core.is_some()
+                        || self.db_error.is_some()
+                        || self.db_lock_notice.is_some())
             }
         };
         if !ready {
@@ -571,7 +592,167 @@ impl App {
         }
     }
 
-    fn poll(&mut self) {
+    /// 数据库被其它进程占用时的后台重试：每 2s 只读探测一次，锁释放后：
+    /// - `range = Some((start, end, index_codes))`：重新从数据库载入并重建快照（切回数据库）；
+    /// - `range = None`：仅通知界面重新读取数据库状态。
+    /// 最长等待约 5 分钟；期间不抢写锁、不阻塞界面。
+    pub fn start_db_retry(
+        &mut self,
+        ctx: &egui::Context,
+        range: Option<(Date, Date, Vec<String>)>,
+    ) {
+        if self.db_retry_rx.is_some() {
+            if range.is_some() {
+                self.db_retry_pending_range = range;
+            }
+            return;
+        }
+        if self.root.trim().is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<DbRetryDone, String>>();
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let store = Store::new(&root);
+            let db_path = qdata::db::default_db_path();
+            let mut waited_secs: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                waited_secs += 2;
+                match qdata::db::Db::open_readonly(&db_path) {
+                    Ok(db) => {
+                        drop(db); // 立即释放只读连接，让后续载入/同步自行打开
+                        match &range {
+                            Some((s, e, codes)) => {
+                                let t0 = std::time::Instant::now();
+                                match qengine::MarketData::load_snapshot_or_db(&store, *s, *e, codes)
+                                {
+                                    Ok(_) => {
+                                        let _ = tx.send(Ok(DbRetryDone {
+                                        kind: 1,
+                                        secs: t0.elapsed().as_secs_f64(),
+                                        }));
+                                        ctx.request_repaint();
+                                        return;
+                                    }
+                                    Err(err) if qdata::db::is_lock_err(&err) => {
+                                        // 探测后被其它进程抢先占锁：继续等待下一轮
+                                        if waited_secs >= 300 {
+                                            let _ = tx.send(Err(format!(
+                                                "等待数据库释放超时（约 {waited_secs}s）: {err:#}"
+                                            )));
+                                            ctx.request_repaint();
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(Err(format!(
+                                            "数据库已可用，但重新载入失败: {err:#}"
+                                        )));
+                                        ctx.request_repaint();
+                                        return;
+                                    }
+                                }
+                            }
+                            None => {
+                                let _ = tx.send(Ok(DbRetryDone {
+                                    kind: 0,
+                                    secs: 0.0,
+                                }));
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) if qdata::db::is_lock_err(&e) => {
+                        if waited_secs >= 300 {
+                            let _ = tx.send(Err(format!(
+                                "等待数据库释放超时（约 {waited_secs}s）: {e:#}"
+                            )));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("后台重试打开数据库失败: {e:#}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+        });
+        self.db_retry_rx = Some(rx);
+    }
+
+    /// 操作返回的错误若属于数据库锁竞争：转为非红色提示 + 后台重试，返回 true；
+    /// 非锁错误返回 false，由调用方走原有红色错误提示。
+    pub(crate) fn note_lock_conflict(
+        &mut self,
+        ctx: &egui::Context,
+        what: &str,
+        err: &str,
+    ) -> bool {
+        if !qdata::db::is_lock_err_text(err) {
+            return false;
+        }
+        self.error = None;
+        self.status = format!("{what}等待数据库释放");
+        self.db_lock_notice = Some(format!(
+            "数据库正被其他任务占用，{what}暂未执行；正在后台重试，数据库释放后可重新运行"
+        ));
+        self.log(
+            1,
+            format!("{what}：数据库正被其他任务占用（{err}）；后台自动重试中"),
+        );
+        self.start_db_retry(ctx, None);
+        true
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let retry_res = self.db_retry_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(r) => Some(Some(r)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(res_opt) = retry_res {
+            self.db_retry_rx = None;
+            match res_opt {
+                Some(Ok(done)) => {
+                    if done.kind == 0 {
+                        if let Some(range) = self.db_retry_pending_range.take() {
+                            self.log(0, "数据库已释放占用，重新从数据库载入并重建快照");
+                            self.start_db_retry(ctx, Some(range));
+                        } else if let Some(all) = self.db_pending_sync.take() {
+                            self.log(0, "数据库已释放占用，补做未完成的同步");
+                            self.start_db_sync(all);
+                        } else {
+                            self.log(0, "数据库已释放占用，重新读取缓存状态");
+                            self.start_db_auto_core();
+                        }
+                    } else {
+                        self.db_lock_notice = None;
+                        self.db_retry_pending_range = None;
+                        self.db_message = "数据库已恢复，正在刷新状态…".into();
+                        self.log(
+                            0,
+                            format!(
+                                "数据库已恢复：后台重试成功并切回数据库（重建快照 {:.2}s）；后续载入优先使用快照/数据库",
+                                done.secs
+                            ),
+                        );
+                        self.start_db_auto_core();
+                    }
+                }
+                Some(Err(e)) => {
+                    self.log(
+                        1,
+                        format!("数据库后台重试停止：{e}；可点击提示条「重试数据库」"),
+                    );
+                }
+                None => {}
+            }
+        }
         let wf_auto_res = self.wf_auto_rx.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(r) => Some(Some(r)),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -617,6 +798,15 @@ impl App {
                             let logs = o.logs.clone();
                             for (l, t) in logs {
                                 self.log(l, t);
+                            }
+                            if o.lock_fallback {
+                                self.db_lock_notice = Some(
+                                    "数据库正被其他任务占用，本次已回退 Parquet 直读（数据为最新本地数据）；正在后台重试并切回数据库…"
+                                        .into(),
+                                );
+                                if let Some(range) = o.retry_range.clone() {
+                                    self.start_db_retry(ctx, Some(range));
+                                }
                             }
                             self.status = format!("回测完成 · {}", o.label);
                             self.error = None;
@@ -664,9 +854,11 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            self.log(2, format!("回测失败: {e}"));
-                            self.status = "回测失败".into();
-                            self.error = Some(e);
+                            if !self.note_lock_conflict(ctx, "回测", &e) {
+                                self.log(2, format!("回测失败: {e}"));
+                                self.status = "回测失败".into();
+                                self.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -677,6 +869,15 @@ impl App {
                             let logs = o.logs.clone();
                             for (l, t) in logs {
                                 self.log(l, t);
+                            }
+                            if o.lock_fallback {
+                                self.db_lock_notice = Some(
+                                    "数据库正被其他任务占用，本次已回退 Parquet 直读（数据为最新本地数据）；正在后台重试并切回数据库…"
+                                        .into(),
+                                );
+                                if let Some(range) = o.retry_range.clone() {
+                                    self.start_db_retry(ctx, Some(range));
+                                }
                             }
                             self.status = format!("选股完成 · {}", o.label);
                             self.error = None;
@@ -719,9 +920,11 @@ impl App {
                             self.scr = Some(o);
                         }
                         Err(e) => {
-                            self.log(2, format!("选股失败: {e}"));
-                            self.status = "选股失败".into();
-                            self.error = Some(e);
+                            if !self.note_lock_conflict(ctx, "选股", &e) {
+                                self.log(2, format!("选股失败: {e}"));
+                                self.status = "选股失败".into();
+                                self.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -762,9 +965,11 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            self.log(2, format!("滚动验证失败: {e}"));
-                            self.status = "滚动验证失败".into();
-                            self.error = Some(e);
+                            if !self.note_lock_conflict(ctx, "滚动验证", &e) {
+                                self.log(2, format!("滚动验证失败: {e}"));
+                                self.status = "滚动验证失败".into();
+                                self.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -775,26 +980,43 @@ impl App {
                     self.db_busy = false;
                     match res {
                         Ok(o) => {
-                            self.db_core = o.core;
-                            self.db_all = o.all;
-                            self.db_shards = o.shards;
-                            self.db_message = o.message.clone();
-                            self.db_error = None;
-                            self.log(0, format!("数据库缓存 · {}", o.message));
-                            // 真正的数据同步完成后：自动模式下标记待检查虚拟资金池（启动/只读刷新不重复触发）。
-                            if self.paper.auto && o.synced {
-                                self.paper.auto_pending = true;
+                            if o.lock_busy {
+                                // 数据库被其它任务占用：非红色提示 + 后台重试（不当作失败）。
+                                self.db_error = None;
+                                self.db_message = o.message.clone();
+                                self.db_lock_notice = Some(o.message.clone());
+                                if let Some(all) = o.lock_retry_sync {
+                                    self.db_pending_sync = Some(all);
+                                }
+                                self.log(0, format!("数据库缓存 · {}", o.message));
+                                self.start_db_retry(ctx, None);
+                            } else {
+                                self.db_core = o.core;
+                                self.db_all = o.all;
+                                self.db_shards = o.shards;
+                                self.db_message = o.message.clone();
+                                self.db_error = None;
+                                self.db_lock_notice = None;
+                                self.log(0, format!("数据库缓存 · {}", o.message));
+                                // 真正的数据同步完成后：自动模式下标记待检查虚拟资金池（启动/只读刷新不重复触发）。
+                                if self.paper.auto && o.synced {
+                                    self.paper.auto_pending = true;
+                                }
                             }
                         }
                         Err(e) => {
-                            self.log(2, format!("数据库缓存失败: {e}"));
-                            self.db_error = Some(e);
-                            self.db_message = "操作失败".into();
+                            if !self.note_lock_conflict(ctx, "数据库缓存操作", &e) {
+                                self.log(2, format!("数据库缓存失败: {e}"));
+                                self.db_error = Some(e);
+                                self.db_message = "操作失败".into();
+                            } else {
+                                self.db_message = "数据库被占用，等待重试".into();
+                            }
                         }
                     }
                 }
                 Msg::Paper(res) => {
-                    self.apply_paper_outcome(res);
+                    self.apply_paper_outcome(ctx, res);
                 }
             }
         }
@@ -1732,7 +1954,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ui.ctx());
 
         // ---------- 底栏（全宽深色）：状态指示 + 运行统计 ----------
         egui::Panel::bottom("status")
@@ -1829,6 +2051,40 @@ impl eframe::App for App {
                             .stroke(Stroke::new(1.0, BORDER)),
                     )
                     .show(ui, |ui| self.topbar(ui));
+                // 数据库被其它任务占用：非红色提示条（全局可见；数据管理页在卡片内单独显示）。
+                if self.tab != 2 {
+                    if let Some(notice) = self.db_lock_notice.clone() {
+                        let mut retry = false;
+                        egui::Frame::new()
+                            .fill(tint(MA20, 18))
+                            .stroke(Stroke::new(1.0, tint(MA20, 110)))
+                            .inner_margin(Margin::symmetric(18, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("数据库提示")
+                                            .size(FS_MICRO)
+                                            .color(MA20)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(notice.as_str())
+                                            .size(FS_SMALL)
+                                            .color(TEXT),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ghost_button(ui, "重试数据库") {
+                                            retry = true;
+                                        }
+                                    });
+                                });
+                            });
+                        if retry {
+                            self.db_pending_sync = None;
+                            self.start_db_auto_core();
+                        }
+                    }
+                }
                 egui::Frame::new()
                     .inner_margin(Margin {
                         left: 18,

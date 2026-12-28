@@ -535,7 +535,11 @@ impl crate::App {
     }
 
     /// 后台任务返回：更新页面状态、日志与底栏状态（写明数据源与耗时）。
-    pub fn apply_paper_outcome(&mut self, res: Result<PaperOutcome, String>) {
+    pub fn apply_paper_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        res: Result<PaperOutcome, String>,
+    ) {
         self.paper.busy = false;
         match res {
             Ok(o) => {
@@ -574,9 +578,11 @@ impl crate::App {
                 self.status = st;
             }
             Err(e) => {
-                self.log(2, format!("虚拟资金池失败: {e}"));
-                self.error = Some(e);
-                self.status = "虚拟资金池操作失败".into();
+                if !self.note_lock_conflict(ctx, "虚拟资金池", &e) {
+                    self.log(2, format!("虚拟资金池失败: {e}"));
+                    self.error = Some(e);
+                    self.status = "虚拟资金池操作失败".into();
+                }
             }
         }
     }
