@@ -600,30 +600,16 @@ impl CalendarState {
                                 FontId::proportional(9.5),
                                 ACCENT,
                             );
+                        } else if in_month {
+                            p.text(
+                                Pos2::new(rect.right() - 5.0, rect.top() + 6.0),
+                                Align2::RIGHT_TOP,
+                                if is_trading { "交易" } else { "休市" },
+                                FontId::proportional(9.5),
+                                if is_trading { MUTED } else { FAINT },
+                            );
                         }
                         if in_month {
-                            if is_trading {
-                                p.circle_filled(
-                                    Pos2::new(rect.left() + 10.0, rect.bottom() - 11.0),
-                                    2.4,
-                                    ACCENT,
-                                );
-                                p.text(
-                                    Pos2::new(rect.left() + 16.0, rect.bottom() - 11.0),
-                                    Align2::LEFT_CENTER,
-                                    "交易",
-                                    FontId::proportional(9.5),
-                                    MUTED,
-                                );
-                            } else {
-                                p.text(
-                                    Pos2::new(rect.left() + 7.0, rect.bottom() - 11.0),
-                                    Align2::LEFT_CENTER,
-                                    "休市",
-                                    FontId::proportional(9.5),
-                                    FAINT,
-                                );
-                            }
                             if ev_n > 0 {
                                 let g = p.layout_no_wrap(
                                     format!("{ev_n} 事件"),
