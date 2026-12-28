@@ -189,6 +189,11 @@ enum Ds {
     CbValuation,
     EtfDaily,
     FinQuarterly,
+    Moneyflow,
+    Northbound,
+    NorthboundHold,
+    AttentionPop,
+    AttentionHot,
     NewsFlash,
     NewsHeadlines,
     NewsAnnouncements,
@@ -228,6 +233,11 @@ impl Ds {
             Ds::CbValuation => "cb_valuation",
             Ds::EtfDaily => "etf_daily",
             Ds::FinQuarterly => "fin_quarterly",
+            Ds::Moneyflow => "moneyflow",
+            Ds::Northbound => "northbound",
+            Ds::NorthboundHold => "northbound_hold",
+            Ds::AttentionPop => "attention_pop",
+            Ds::AttentionHot => "attention_hot",
             Ds::NewsFlash => "news_flash",
             Ds::NewsHeadlines => "news_headlines",
             Ds::NewsAnnouncements => "news_announcements",
@@ -527,6 +537,75 @@ fn collect_source_files(store: &Store) -> Vec<SrcFile> {
             "fin_quarterly".to_string(),
             root.join("ext_data/fin/fin_quarterly.parquet"),
         );
+        // ext_data：资金流历史（新浪，mf_daily_YYYY.parquet，按年一个逻辑分片）
+        for (name, path) in list_parquet(&root.join("ext_data/moneyflow")) {
+            if let Some(year) = name
+                .strip_prefix("mf_daily_")
+                .and_then(|s| s.strip_suffix(".parquet"))
+            {
+                push(
+                    format!("quant/ext_data/moneyflow/{name}"),
+                    Ds::Moneyflow,
+                    year.to_string(),
+                    format!("moneyflow_{year}"),
+                    path,
+                );
+            }
+        }
+        // ext_data：北向成交历史（north_deal_YYYY）与季度持仓快照（north_hold_YYYYQq）
+        for (name, path) in list_parquet(&root.join("ext_data/northbound")) {
+            if let Some(year) = name
+                .strip_prefix("north_deal_")
+                .and_then(|s| s.strip_suffix(".parquet"))
+            {
+                push(
+                    format!("quant/ext_data/northbound/{name}"),
+                    Ds::Northbound,
+                    year.to_string(),
+                    format!("north_deal_{year}"),
+                    path,
+                );
+            } else if let Some(q) = name
+                .strip_prefix("north_hold_")
+                .and_then(|s| s.strip_suffix(".parquet"))
+            {
+                push(
+                    format!("quant/ext_data/northbound/{name}"),
+                    Ds::NorthboundHold,
+                    q.to_string(),
+                    format!("north_hold_{q}"),
+                    path,
+                );
+            }
+        }
+        // ext_data：关注度快照（em_pop_YYYYMMDD / ths_hot_YYYYMMDD，按年聚合为一个逻辑分片，逐日追加）
+        for (name, path) in list_parquet(&root.join("ext_data/attention")) {
+            if let Some(stamp) = name
+                .strip_prefix("em_pop_")
+                .and_then(|s| s.strip_suffix(".parquet"))
+            {
+                let year = stamp.get(..4).unwrap_or(stamp);
+                push(
+                    format!("quant/ext_data/attention/{name}"),
+                    Ds::AttentionPop,
+                    year.to_string(),
+                    format!("attention_pop_{year}"),
+                    path,
+                );
+            } else if let Some(stamp) = name
+                .strip_prefix("ths_hot_")
+                .and_then(|s| s.strip_suffix(".parquet"))
+            {
+                let year = stamp.get(..4).unwrap_or(stamp);
+                push(
+                    format!("quant/ext_data/attention/{name}"),
+                    Ds::AttentionHot,
+                    year.to_string(),
+                    format!("attention_hot_{year}"),
+                    path,
+                );
+            }
+        }
 
         // ---- 新闻语料库 ----
         if let Some(nr) = news_root(store) {
@@ -1405,6 +1484,11 @@ impl Db {
             | Ds::CbValuation
             | Ds::EtfDaily
             | Ds::FinQuarterly
+            | Ds::Moneyflow
+            | Ds::Northbound
+            | Ds::NorthboundHold
+            | Ds::AttentionPop
+            | Ds::AttentionHot
             | Ds::NewsFlash
             | Ds::NewsHeadlines
             | Ds::NewsAnnouncements
