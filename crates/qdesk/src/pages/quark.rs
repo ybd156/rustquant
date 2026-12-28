@@ -865,26 +865,26 @@ fn run_login(cfg: &QuarkCfg, tx: &Sender<QMsg>, ctx: &egui::Context) -> Result<L
 // ==================== 每日自动同步调度 ====================
 
 fn scheduler_loop(ctx: egui::Context) {
-    // 启动即探测一次登录状态（后台线程，不阻塞界面；get-user-info 约 0.5 秒）。
-    {
-        let cfg = { state().lock().unwrap().cfg.clone() };
-        let probe = probe_login(&cfg);
-        if let Ok(mut st) = state().lock() {
-            if st.busy.is_none() && matches!(st.login, LoginStatus::Unknown | LoginStatus::Checking) {
-                st.login = match probe {
-                    LoginProbe::LoggedIn(i) => LoginStatus::LoggedIn { nickname: i.nickname },
-                    LoginProbe::LoggedOut(_) => LoginStatus::LoggedOut,
-                    LoginProbe::Error(e) => LoginStatus::Error(e),
-                };
-                st.last_probe_at = Instant::now();
-            }
-        }
-        ctx.request_repaint();
-    }
     loop {
         std::thread::sleep(Duration::from_secs(30));
         auto_tick(&ctx);
     }
+}
+
+/// 把启动探测结果写入全局状态（仅在无其它任务占用且仍为未知/检测中时生效）。
+fn apply_startup_probe(probe: LoginProbe) {
+    let Ok(mut st) = state().lock() else {
+        return;
+    };
+    if st.busy.is_some() || !matches!(st.login, LoginStatus::Unknown | LoginStatus::Checking) {
+        return;
+    }
+    st.login = match probe {
+        LoginProbe::LoggedIn(i) => LoginStatus::LoggedIn { nickname: i.nickname },
+        LoginProbe::LoggedOut(_) => LoginStatus::LoggedOut,
+        LoginProbe::Error(e) => LoginStatus::Error(e),
+    };
+    st.last_probe_at = Instant::now();
 }
 
 fn auto_tick(ctx: &egui::Context) {
@@ -984,6 +984,18 @@ pub fn ensure_started(ctx: &egui::Context) {
     if QUARK.set(Mutex::new(st)).is_err() {
         return;
     }
+    // 启动探测登录态：最多等 1.2 秒（get-user-info 通常约 0.5 秒），超时则留在后台继续探测，
+    // 首帧即可显示「未登录 / 已登录」，又不会因 CLI 卡住而拖住启动。
+    let (tx, rx) = mpsc::channel::<()>();
+    let cfg2 = load_cfg();
+    let ctx_probe = ctx.clone();
+    std::thread::spawn(move || {
+        let probe = probe_login(&cfg2);
+        apply_startup_probe(probe);
+        let _ = tx.send(());
+        ctx_probe.request_repaint();
+    });
+    let _ = rx.recv_timeout(Duration::from_millis(1200));
     let ctx2 = ctx.clone();
     std::thread::spawn(move || scheduler_loop(ctx2));
 }
@@ -1059,7 +1071,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
                 (None, LoginStatus::LoggedOut) => ("未登录", UP),
                 (None, LoginStatus::Error(_)) => ("检测异常", UP),
                 (None, LoginStatus::Checking) => ("检测登录…", STATUS_BUSY),
-                (None, LoginStatus::Unknown) => ("未检测", MUTED),
+                (None, LoginStatus::Unknown) => ("检测登录…", STATUS_BUSY),
             };
             pill(ui, ptext, pcolor);
         });
@@ -1081,7 +1093,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
                     LoginStatus::LoggedOut => "未登录（点击「登录夸克网盘」在浏览器完成授权）".to_string(),
                     LoginStatus::Checking => "检测中…".to_string(),
                     LoginStatus::Error(e) => format!("检测失败：{e}"),
-                    LoginStatus::Unknown => "尚未检测".to_string(),
+                    LoginStatus::Unknown => "正在检测登录状态…".to_string(),
                 };
                 kv(ui, "夸克网盘账号", &acct);
                 let last_sync = if st.cfg.last_sync_at.is_empty() {
