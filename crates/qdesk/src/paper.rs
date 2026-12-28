@@ -1081,12 +1081,13 @@ impl crate::App {
                 );
             } else {
                 egui::Grid::new("paper_pools_grid")
-                    .num_columns(8)
+                    .num_columns(9)
                     .spacing([16.0, 6.0])
                     .striped(true)
                     .show(ui, |ui| {
                         for h in [
-                            "名称", "策略", "初始资金", "总资产", "收益率", "今日盈亏", "状态", "",
+                            "名称", "策略", "初始资金", "总资产", "收益率", "超额vs基准", "今日盈亏",
+                            "状态", "",
                         ] {
                             th(ui, h);
                         }
@@ -1127,6 +1128,11 @@ impl crate::App {
                                 sign_color(s.total_return),
                             ));
                             ui.label(mono(
+                                fmt_pct(s.excess_return),
+                                FS_SMALL,
+                                sign_color(s.excess_return),
+                            ));
+                            ui.label(mono(
                                 fmt_signed_money(s.today_pnl),
                                 FS_SMALL,
                                 sign_color(s.today_pnl),
@@ -1151,6 +1157,8 @@ impl crate::App {
             let pid = p.pool_id.clone();
             let running = p.status == STATUS_RUNNING;
             let archived = p.status == STATUS_ARCHIVED;
+            // 基准名：etf3 池的账本基准是 510300（沪深300ETF）收盘价归一，其余池为沪深300指数
+            let bench_name = if c.is_etf3() { "510300" } else { "沪深300" };
             let mut act: Option<PaperOp> = None;
             let mut run_this = false;
             let mut edit_this = false;
@@ -1223,7 +1231,7 @@ impl crate::App {
                         "收益率",
                         &fmt_pct(s.total_return),
                         sign_color(s.total_return),
-                        &format!("超额 vs 沪深300 {}", fmt_pct(s.excess_return)),
+                        &format!("超额 vs {} {}", bench_name, fmt_pct(s.excess_return)),
                     );
                     kpi_card(
                         &mut cols[2],
@@ -1237,7 +1245,7 @@ impl crate::App {
                         "净值",
                         &fmt_num(s.nav, 4),
                         TEXT,
-                        &format!("沪深300 {}", fmt_num(s.bench_nav, 4)),
+                        &format!("{} {}", bench_name, fmt_num(s.bench_nav, 4)),
                     );
                     kpi_card(
                         &mut cols[4],
@@ -1303,11 +1311,81 @@ impl crate::App {
             }
             ui.add_space(10.0);
 
-            // 净值曲线 vs 沪深300
+            // ---------- 样本外跟踪 ----------
             card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    section_title(ui, "净值曲线 vs 沪深300");
+                    section_title(ui, "样本外跟踪");
+                    ui.label(mono(
+                        format!(
+                            "自 {} 起 · 数据截至 {}",
+                            c.start_date,
+                            if s.latest_nav_date.is_empty() {
+                                "-"
+                            } else {
+                                s.latest_nav_date.as_str()
+                            }
+                        ),
+                        FS_MICRO,
+                        FAINT,
+                    ));
+                });
+                ui.add_space(6.0);
+                let bench_ret = s.bench_nav - 1.0;
+                let days = d.nav.len();
+                ui.columns(4, |cols| {
+                    kpi_card(
+                        &mut cols[0],
+                        "已运行交易日",
+                        &format!("{days}"),
+                        TEXT,
+                        &format!(
+                            "已处理到 {}",
+                            if p.last_date.is_empty() {
+                                "-"
+                            } else {
+                                p.last_date.as_str()
+                            }
+                        ),
+                    );
+                    kpi_card(
+                        &mut cols[1],
+                        "累计收益",
+                        &fmt_pct(s.total_return),
+                        sign_color(s.total_return),
+                        &format!("净值 {}", fmt_num(s.nav, 4)),
+                    );
+                    kpi_card(
+                        &mut cols[2],
+                        &format!("同期{}", bench_name),
+                        &fmt_pct(bench_ret),
+                        sign_color(bench_ret),
+                        &format!("基准净值 {}", fmt_num(s.bench_nav, 4)),
+                    );
+                    kpi_card(
+                        &mut cols[3],
+                        "累计超额",
+                        &fmt_pct(s.excess_return),
+                        sign_color(s.excess_return),
+                        &format!("池净值 − {} 净值", bench_name),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "样本外 = 池起始日期之后的虚拟盘记录：调仓日收盘选股 → 次日开盘撮合，账本只追加；数据更新到新交易日后由自动任务（或「立即执行今日调仓」）推进。",
+                    )
+                    .size(FS_MICRO)
+                    .color(FAINT),
+                );
+            });
+            ui.add_space(10.0);
+
+            // 净值曲线 vs 基准
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, &format!("净值曲线 vs {}", bench_name));
                     ui.label(mono(
                         format!("{} 个交易日 · 起始净值 1.0000", d.nav.len()),
                         FS_MICRO,
