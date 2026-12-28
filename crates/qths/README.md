@@ -57,7 +57,7 @@ let positions = client.positions()?;
 - `UPSTREAM.json`：记录 luffy953/ths-trade 最新 commit（含 README / sdk 指纹与接口列表）与 jyApiZx/thsapi 最新 release tag + 资产 URL + sha256 + size。
 - `Updater::new(workspace)` → `check_updates()` 实时查询 GitHub 并对比内置清单（`UpstreamManifest::bundled()`）。
 - `download_thsapi(version)`：下载 x64 zip 到 `<workspace>/.cache/upstream/thsapi/<version>/`，校验 sha256，安全解压（拒绝路径穿越）；**不覆盖已存在的版本目录**（避免覆盖正在使用的 DLL）。
-- 自动更新：`.github/workflows/upstream-sync-ths.yml` 每周一运行 `scripts/upstream_sync_ths.py`，更新 `UPSTREAM.json` 并开 PR；README / sdk/shipan.py 指纹变化时在 PR 标题与正文标出 ⚠；不下载二进制进 git。
+- 自动更新：`.github/workflows/upstream-sync-ths.yml` 每周一运行 `qupstream upstream-sync --kind ths`（`crates/qupstream/src/upstream.rs`），更新 `UPSTREAM.json` 并开 PR；README / sdk/shipan.py 指纹变化时在 PR 标题与正文标出 ⚠；不下载二进制进 git。
 
 ## 桌面端「同花顺连接」页（`crates/qdesk/src/ths.rs`，tab = 6）
 

@@ -71,7 +71,7 @@
 ## 7. 复现
 
 ```bash
-python scripts/upstream_sync_ext.py --what cb_terms --data-root <root>            # 增量（默认）
-python scripts/upstream_sync_ext.py --what cb_terms --data-root <root> --full-adj # adj_logs 全量重抓
-python scripts/upstream_sync_ext.py --what all --data-root <root>                 # all 已含 cb_terms
+python ../_scratch/research/upstream_sync_ext.py --what cb_terms --data-root <root>            # 增量（默认）
+python ../_scratch/research/upstream_sync_ext.py --what cb_terms --data-root <root> --full-adj # adj_logs 全量重抓
+python ../_scratch/research/upstream_sync_ext.py --what all --data-root <root>                 # all 已含 cb_terms
 ```

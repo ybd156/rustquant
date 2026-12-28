@@ -3890,6 +3890,7 @@ dependencies = [
  "qpaper",
  "qrealtime",
  "qths",
+ "qupstream",
  "qwencai",
  "serde_json",
 ]
@@ -3947,6 +3948,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "zip",
+]
+
+[[package]]
+name = "qupstream"
+version = "0.1.0"
+dependencies = [
+ "duckdb",
+ "hex",
+ "qcore",
+ "reqwest",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

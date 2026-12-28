@@ -10,6 +10,7 @@ members = [
     "crates/qths",
     "crates/qwencai",
     "crates/qpaper",
+    "crates/qupstream",
 ]
 
 [workspace.package]

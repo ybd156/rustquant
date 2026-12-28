@@ -1,8 +1,9 @@
 name: Upstream Sync (quark)
 
 # 每周检查夸克网盘数据上游：insogao/a-stock-quark 最新 commit 与关键文件指纹，
-# 更新 crates/qdesk/UPSTREAM_QUARK.json 并开 PR。
-# 不下载数据文件、不下载仓库压缩包；sync_datahub.py 变化时在 PR 里标 ⚠ 由人工复核适配。
+# 更新 crates/qdesk/UPSTREAM_QUARK.json 并开 PR（同步工具为 Rust crate `qupstream`）。
+# 不下载数据文件、不下载仓库压缩包；sync_datahub.py 变化时在 PR 里标 ⚠ 由人工复核适配
+# （Rust 移植版在 crates/qupstream/src/sync_datahub.rs）。
 
 on:
   schedule:
@@ -22,23 +23,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.12"
+          key: upstream-sync
 
       - name: Sync UPSTREAM_QUARK.json
         id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/upstream_sync_quark.py \
+          # --no-default-features 跳过 ddb 子命令（不编译原生 libduckdb），只构建上游同步逻辑
+          cargo run --release -p qupstream --no-default-features -- upstream-sync \
+            --kind quark \
             --manifest crates/qdesk/UPSTREAM_QUARK.json \
             --body-out "${{ runner.temp }}/pr-body.md"
           echo "--- diff ---"
           git --no-pager diff -- crates/qdesk/UPSTREAM_QUARK.json || true
 
       - name: Validate UPSTREAM_QUARK.json is valid JSON
-        run: python -c "import json;json.load(open('crates/qdesk/UPSTREAM_QUARK.json',encoding='utf-8'));print('UPSTREAM_QUARK.json ok')"
+        run: jq empty crates/qdesk/UPSTREAM_QUARK.json && echo "UPSTREAM_QUARK.json ok"
 
       - name: Open pull request
         if: steps.sync.outputs.changed == 'true'

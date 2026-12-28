@@ -75,15 +75,13 @@ curl -s --max-time 8 -H "Referer: https://finance.sina.com.cn/" \
 **财联社电报（需签名：`sign = md5(sha1(按 key 升序拼接的 query))`）**
 
 ```bash
-# Python 验证签名（返回 errno=0）
-python -c "
-import hashlib,urllib.parse,urllib.request
-q={'app':'CailianpressWeb','category':'','last_time':'','os':'web','refresh_type':'1','rn':'5','sv':'8.4.6'}
-qs=urllib.parse.urlencode(sorted(q.items()))
-sign=hashlib.md5(hashlib.sha1(qs.encode()).hexdigest().encode()).hexdigest()
-req=urllib.request.Request('https://www.cls.cn/v1/roll/get_roll_list?'+qs+'&sign='+sign,headers={'Referer':'https://www.cls.cn/telegraph','User-Agent':'Mozilla/5.0'})
-print(urllib.request.urlopen(req,timeout=8).read()[:300])
-"
+# Node 验证签名（返回 errno=0；app=CailianpressWeb&...&sv=8.4.6&sign=ae7dd5ce3d9751f5206165303e17f2ff）
+node -e '
+const c=require("crypto");
+const qs=Object.entries({app:"CailianpressWeb",category:"",last_time:"",os:"web",refresh_type:"1",rn:"5",sv:"8.4.6"}).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>k+"="+v).join("&");
+const sign=c.createHash("md5").update(c.createHash("sha1").update(qs).digest("hex")).digest("hex");
+fetch("https://www.cls.cn/v1/roll/get_roll_list?"+qs+"&sign="+sign,{headers:{Referer:"https://www.cls.cn/telegraph","User-Agent":"Mozilla/5.0"}}).then(r=>r.text()).then(t=>console.log(t.slice(0,300)));
+'
 ```
 
 返回：`{"errno":0,"data":{"roll_data":[{"id":2573820,"title":"...","content":"【标题】正文...","ctime":1798396846,"shareurl":"https://api3.cls.cn/share/article/2573820?..."}]}}`
