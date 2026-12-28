@@ -860,15 +860,15 @@ mod tests {
             }
         });
         let commit_url = format!("{API}/repos/{QUARK_REPO}/commits?per_page=1");
-        let raw = |rel: &str| format!("https://raw.githubusercontent.com/{QUARK_REPO}/aaa/{rel}");
+        let raw = |commit: &str, rel: &str| format!("https://raw.githubusercontent.com/{QUARK_REPO}/{commit}/{rel}");
 
         // 1) no upstream change
         let http = FakeHttp::new()
             .with_json(&commit_url, json!([{"sha": "aaa", "commit": {"committer": {"date": "2026-01-01T00:00:00Z"}, "message": "init\n\ndetails"}}]))
-            .with_bytes(&raw("sync_datahub.py"), b"v1")
-            .with_bytes(&raw("data_status.json"), DATA_STATUS_V1)
-            .with_missing(&raw("test_sync_datahub.py"))
-            .with_missing(&raw("README.md"));
+            .with_bytes(&raw("aaa", "sync_datahub.py"), b"v1")
+            .with_bytes(&raw("aaa", "data_status.json"), DATA_STATUS_V1)
+            .with_missing(&raw("aaa", "test_sync_datahub.py"))
+            .with_missing(&raw("aaa", "README.md"));
         let out = sync_quark(&old, &http, "2026-02-01T00:00:00Z");
         assert!(!out.changed, "unchanged upstream must not mark changed");
         assert!(!out.flagged);
@@ -878,10 +878,10 @@ mod tests {
         // 2) new commit + critical file changed + data_status updated
         let http = FakeHttp::new()
             .with_json(&commit_url, json!([{"sha": "bbb", "commit": {"committer": {"date": "2026-01-05T00:00:00Z"}, "message": "change protocol\nmore"}}]))
-            .with_bytes(&raw("sync_datahub.py"), b"v2-different")
-            .with_bytes(&raw("data_status.json"), b"{\"latest_date\":\"2026-01-04\",\"manifest_version\":\"v2\",\"updated_at\":\"2026-01-05T00:00:00+08:00\"}")
-            .with_bytes(&raw("test_sync_datahub.py"), b"tests")
-            .with_bytes(&raw("README.md"), b"readme");
+            .with_bytes(&raw("bbb", "sync_datahub.py"), b"v2-different")
+            .with_bytes(&raw("bbb", "data_status.json"), b"{\"latest_date\":\"2026-01-04\",\"manifest_version\":\"v2\",\"updated_at\":\"2026-01-05T00:00:00+08:00\"}")
+            .with_bytes(&raw("bbb", "test_sync_datahub.py"), b"tests")
+            .with_bytes(&raw("bbb", "README.md"), b"readme");
         let out = sync_quark(&old, &http, "2026-02-01T00:00:00Z");
         assert!(out.changed);
         assert!(out.flagged);
