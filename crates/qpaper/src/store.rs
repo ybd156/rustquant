@@ -19,7 +19,7 @@ use duckdb::{params, Connection};
 
 use crate::model::*;
 
-const POOL_COLS: &str = "pool_id, name, strategy, lookback, top_n, rebalance, market_filter, board, min_amount, min_list_days, exclude_st, universe_codes, commission_rate, commission_min, stamp_duty_rate, transfer_fee_rate, slippage_bps, initial_capital, start_date, status, day_index, last_date, last_signal_date, pending_signal_date, cash, created_at, updated_at";
+const POOL_COLS: &str = "pool_id, name, strategy, lookback, top_n, rebalance, market_filter, board, min_amount, min_list_days, exclude_st, universe_codes, commission_rate, commission_min, stamp_duty_rate, transfer_fee_rate, slippage_bps, initial_capital, start_date, status, day_index, last_date, last_signal_date, pending_signal_date, cash, created_at, updated_at, regime_overlay";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS paper_pools (
@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS paper_pools (
     pending_signal_date VARCHAR,
     cash DOUBLE,
     created_at VARCHAR,
-    updated_at VARCHAR
+    updated_at VARCHAR,
+    regime_overlay VARCHAR DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS paper_signals (
     pool_id VARCHAR,
@@ -128,6 +129,11 @@ CREATE TABLE IF NOT EXISTS paper_runs (
     secs DOUBLE,
     data_source VARCHAR,
     created_at VARCHAR,
+    regime_state VARCHAR DEFAULT 'off',
+    regime_p_high DOUBLE DEFAULT 0.0,
+    regime_asof VARCHAR DEFAULT '',
+    target_exposure DOUBLE DEFAULT 1.0,
+    regime_note VARCHAR DEFAULT '',
     PRIMARY KEY (pool_id, trade_date)
 );
 CREATE TABLE IF NOT EXISTS paper_auto_state (
@@ -166,6 +172,36 @@ CREATE TABLE IF NOT EXISTS paper_candidates (
 );
 "#;
 
+/// 旧库迁移：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，这里按列存在性补列。
+/// - `paper_pools.regime_overlay`（Regime 降仓叠加层，默认 ''）
+/// - `paper_runs.regime_state / regime_p_high / regime_asof / target_exposure / regime_note`
+fn migrate_conn(conn: &Connection) -> Result<()> {
+    let adds: [(&str, &str, &str); 6] = [
+        ("paper_pools", "regime_overlay", "VARCHAR DEFAULT ''"),
+        ("paper_runs", "regime_state", "VARCHAR DEFAULT 'off'"),
+        ("paper_runs", "regime_p_high", "DOUBLE DEFAULT 0.0"),
+        ("paper_runs", "regime_asof", "VARCHAR DEFAULT ''"),
+        ("paper_runs", "target_exposure", "DOUBLE DEFAULT 1.0"),
+        ("paper_runs", "regime_note", "VARCHAR DEFAULT ''"),
+    ];
+    for (table, col, ddl) in adds {
+        if !column_exists(conn, table, col)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+                .with_context(|| format!("迁移旧库失败：{table} 增加列 {col}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+        params![table, col],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 /// 默认数据库路径：`RUSTQUANT_PAPER_DB` 环境变量，否则 `<workspace>/.cache/paper.duckdb`。
 pub fn default_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTQUANT_PAPER_DB") {
@@ -200,6 +236,7 @@ impl PaperStore {
         conn.execute_batch("SET TimeZone='UTC';")?;
         conn.execute_batch(SCHEMA)
             .context("初始化虚拟资金池表结构失败")?;
+        migrate_conn(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(path.to_path_buf()),
@@ -510,6 +547,7 @@ fn row_to_pool(r: &duckdb::Row) -> duckdb::Result<Pool> {
             slippage_bps: r.get(16)?,
             initial_capital: r.get(17)?,
             start_date: r.get(18)?,
+            regime_overlay: r.get(27)?,
         },
         status: r.get(19)?,
         day_index: r.get(20)?,
@@ -550,7 +588,7 @@ pub fn list_pools_conn(conn: &Connection) -> Result<Vec<Pool>> {
 pub fn insert_pool_conn(conn: &Connection, p: &Pool) -> Result<()> {
     let c = &p.config;
     let sql = format!(
-        "INSERT INTO paper_pools ({POOL_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        "INSERT INTO paper_pools ({POOL_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
     );
     conn.execute(
         &sql,
@@ -582,6 +620,7 @@ pub fn insert_pool_conn(conn: &Connection, p: &Pool) -> Result<()> {
             p.cash,
             p.created_at,
             p.updated_at,
+            c.regime_overlay,
         ],
     )?;
     Ok(())
@@ -590,7 +629,7 @@ pub fn insert_pool_conn(conn: &Connection, p: &Pool) -> Result<()> {
 pub fn update_pool_conn(conn: &Connection, p: &Pool) -> Result<()> {
     let c = &p.config;
     conn.execute(
-        "UPDATE paper_pools SET name=?, strategy=?, lookback=?, top_n=?, rebalance=?, market_filter=?, board=?, min_amount=?, min_list_days=?, exclude_st=?, universe_codes=?, commission_rate=?, commission_min=?, stamp_duty_rate=?, transfer_fee_rate=?, slippage_bps=?, initial_capital=?, start_date=?, status=?, day_index=?, last_date=?, last_signal_date=?, pending_signal_date=?, cash=?, updated_at=? WHERE pool_id=?",
+        "UPDATE paper_pools SET name=?, strategy=?, lookback=?, top_n=?, rebalance=?, market_filter=?, board=?, min_amount=?, min_list_days=?, exclude_st=?, universe_codes=?, commission_rate=?, commission_min=?, stamp_duty_rate=?, transfer_fee_rate=?, slippage_bps=?, initial_capital=?, start_date=?, status=?, day_index=?, last_date=?, last_signal_date=?, pending_signal_date=?, cash=?, updated_at=?, regime_overlay=? WHERE pool_id=?",
         params![
             c.name,
             c.strategy,
@@ -617,6 +656,7 @@ pub fn update_pool_conn(conn: &Connection, p: &Pool) -> Result<()> {
             p.pending_signal_date,
             p.cash,
             p.updated_at,
+            c.regime_overlay,
             p.pool_id,
         ],
     )?;
@@ -704,7 +744,7 @@ pub fn insert_nav_conn(conn: &Connection, n: &NavRow) -> Result<()> {
 
 pub fn insert_run_conn(conn: &Connection, r: &RunRow) -> Result<()> {
     conn.execute(
-        "INSERT INTO paper_runs (pool_id, trade_date, executed_signal_date, new_signal_date, n_orders, n_filled, n_rejected, nav, equity, cash, secs, data_source, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO paper_runs (pool_id, trade_date, executed_signal_date, new_signal_date, n_orders, n_filled, n_rejected, nav, equity, cash, secs, data_source, created_at, regime_state, regime_p_high, regime_asof, target_exposure, regime_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             r.pool_id,
             r.trade_date,
@@ -718,7 +758,12 @@ pub fn insert_run_conn(conn: &Connection, r: &RunRow) -> Result<()> {
             r.cash,
             r.secs,
             r.data_source,
-            r.created_at
+            r.created_at,
+            r.regime_state,
+            r.regime_p_high,
+            r.regime_asof,
+            r.target_exposure,
+            r.regime_note
         ],
     )?;
     Ok(())
@@ -934,7 +979,7 @@ fn signals_conn(conn: &Connection, pool_id: &str, signal_date: &str) -> Result<V
 
 fn runs_conn(conn: &Connection, pool_id: &str, limit: usize) -> Result<Vec<RunRow>> {
     let mut stmt = conn.prepare(
-        "SELECT pool_id, trade_date, executed_signal_date, new_signal_date, n_orders, n_filled, n_rejected, nav, equity, cash, secs, data_source, created_at FROM paper_runs WHERE pool_id = ? ORDER BY trade_date DESC LIMIT ?",
+        "SELECT pool_id, trade_date, executed_signal_date, new_signal_date, n_orders, n_filled, n_rejected, nav, equity, cash, secs, data_source, created_at, regime_state, regime_p_high, regime_asof, target_exposure, regime_note FROM paper_runs WHERE pool_id = ? ORDER BY trade_date DESC LIMIT ?",
     )?;
     let rows = stmt.query_map(params![pool_id, limit as i64], |r| {
         Ok(RunRow {
@@ -951,6 +996,11 @@ fn runs_conn(conn: &Connection, pool_id: &str, limit: usize) -> Result<Vec<RunRo
             secs: r.get(10)?,
             data_source: r.get(11)?,
             created_at: r.get(12)?,
+            regime_state: r.get(13)?,
+            regime_p_high: r.get(14)?,
+            regime_asof: r.get(15)?,
+            target_exposure: r.get(16)?,
+            regime_note: r.get(17)?,
         })
     })?;
     let mut out = Vec::new();

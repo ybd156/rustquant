@@ -53,6 +53,7 @@ pub fn print_paper_help() {
                            [--lookback 250] [--top 10] [--rebalance 10]
                            [--capital 1000000] [--start YYYY-MM-DD]
                            [--market-filter 000300.SH:20] [--board main|all]
+                           [--regime-overlay ""|hmm3_p50_zero|hmm3_p50_half]   默认关闭；高波概率>0.5 时空仓/半仓
                            [--min-amount 50000000] [--min-list-days 120] [--exclude-st true|false]
                            [--universe 600000.SH,600036.SH]   自选股票池（逗号分隔，留空=全市场按 board）
                            [--commission 0.0003] [--commission-min 5] [--stamp 0.0005]
@@ -132,6 +133,9 @@ fn apply_args(mut c: PoolConfig, args: &[String]) -> Result<PoolConfig> {
     if let Some(v) = opt(args, "--market-filter") {
         c.market_filter = v;
     }
+    if let Some(v) = opt(args, "--regime-overlay") {
+        c.regime_overlay = v.trim().to_ascii_lowercase();
+    }
     if let Some(v) = opt(args, "--board") {
         c.board = v;
     }
@@ -176,6 +180,9 @@ fn strategy_desc(c: &PoolConfig) -> String {
     );
     if !c.market_filter.is_empty() {
         s.push_str(&format!(", 择时={}", c.market_filter));
+    }
+    if !c.regime_overlay.is_empty() {
+        s.push_str(&format!(", Regime={}", c.regime_overlay));
     }
     if c.universe_codes.is_empty() {
         s.push_str(&format!(", 股票池=全市场({})", c.board));
@@ -449,8 +456,11 @@ fn cmd_show(args: &[String]) -> Result<()> {
     print_summary(&d.summary);
     let c = &d.summary.pool.config;
     println!(
-        "  参数 起始 {} | 初始资金 {:.2} | 最小上市天数 {} | 基准 000300.SH",
-        c.start_date, c.initial_capital, c.min_list_days
+        "  参数 起始 {} | 初始资金 {:.2} | 最小上市天数 {} | Regime {} | 基准 000300.SH",
+        c.start_date,
+        c.initial_capital,
+        c.min_list_days,
+        qpaper::overlay_label(&c.regime_overlay)
     );
 
     if nav_n > 0 && !d.nav.is_empty() {
@@ -512,7 +522,7 @@ fn cmd_show(args: &[String]) -> Result<()> {
         println!("\n执行记录（最新 {} 条）:", d.runs.len().min(8));
         for r in d.runs.iter().take(8) {
             println!(
-                "  {} 信号 {}→{} 委托{} 成交{} 未成交{} 净值{:.4} 权益{:.2} {:.3}s",
+                "  {} 信号 {}→{} 委托{} 成交{} 未成交{} 净值{:.4} 权益{:.2} {:.3}s Regime[{} φ={:.3} 仓位{}] {}",
                 r.trade_date,
                 if r.executed_signal_date.is_empty() { "-" } else { &r.executed_signal_date },
                 if r.new_signal_date.is_empty() { "-" } else { &r.new_signal_date },
@@ -521,7 +531,11 @@ fn cmd_show(args: &[String]) -> Result<()> {
                 r.n_rejected,
                 r.nav,
                 r.equity,
-                r.secs
+                r.secs,
+                r.regime_state,
+                r.regime_p_high,
+                if r.target_exposure <= 0.0 { "0" } else if r.target_exposure < 1.0 { "0.5" } else { "1" },
+                r.regime_note
             );
         }
     }

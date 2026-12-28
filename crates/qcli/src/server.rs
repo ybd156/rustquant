@@ -226,6 +226,7 @@ fn api_backtest(root: &str, q: &HashMap<String, String>) -> Result<String> {
         },
         fee: FeeConfig::default(),
         market_filter: mf,
+        exposure: None,
     };
     let res = run(&md, &strategy, &cfg);
     let bench = analyze_benchmark(&md, &res);

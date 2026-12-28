@@ -1,0 +1,51 @@
+{
+ "model": "1d Gaussian HMM, K=3, Baum-Welch (scaled), 40 iters, init seed fixed (see t41_regime_hedge.py)",
+ "order": "states sorted ascending by variance; state 2 = highest volatility",
+ "train_window": [
+  "2011-01-04",
+  "2013-12-31"
+ ],
+ "train_obs": 725,
+ "feature": "000300.SH daily close-to-close simple return, r[0]=0",
+ "pi": [
+  1.0,
+  1.2001964083267443e-26,
+  2.1853453908529008e-29
+ ],
+ "A": [
+  [
+   0.3221499437119736,
+   0.006489802428743724,
+   0.6713602538592827
+  ],
+  [
+   0.003941834360704285,
+   0.9740680637887487,
+   0.021990101850547013
+  ],
+  [
+   0.4644832116501823,
+   0.018802608705823436,
+   0.5167141796439942
+  ]
+ ],
+ "mu": [
+  -0.0009892215972973678,
+  -0.0011051447373002343,
+  0.0007224200291983499
+ ],
+ "var": [
+  3.144804077908805e-05,
+  0.00011297417447954826,
+  0.0003258580295368653
+ ],
+ "vol": [
+  0.005607855274442097,
+  0.010628931013020466,
+  0.018051538148780157
+ ],
+ "filter": "causal: a_t = normalize((a_{t-1} @ A) * B_t), a_0 = normalize(pi * B_0), B_t = N(r_t | mu_k, var_k)",
+ "threshold": 0.5,
+ "exposure_rule": "exposure_t = 0.0 if phi_t(state 2) > 0.5 else 1.0; read only on rebalance day i (i-i0)%rebalance==0",
+ "verified_max_abs_diff_p": 1.1102230246251565e-16
+}

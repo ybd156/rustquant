@@ -76,6 +76,7 @@
 - **只追加账本**：DuckDB 表 `paper_pools`（配置与状态）、`paper_signals`（目标名单）、`paper_orders`（委托）、`paper_trades`（成交/拒绝回报）、`paper_positions`（持仓快照）、`paper_nav`（每日净值与基准）、`paper_runs`（每日执行记录）。同一交易日只执行一次（`paper_runs` 主键 `pool_id+trade_date`，整日单事务），已发生记录不可改写。
 - **自动模式**：开关状态落账本库 `paper_auto_state`（默认开，兼容 `.cache/paper.auto` 文件）；应用启动、数据同步到新交易日或手动触发时执行**每日自动任务**——检查数据最新交易日 → 生成策略级每日候选名单（`wf_current` 滚动验证当前参数、`b_all5` 多因子、`cb_low` 可转债低价）→ 自动推进「运行中且未处理到最新交易日」的池（调仓日收盘选股、次日开盘撮合、更新现金/持仓/净值）→ 写运行记录。候选名单表 `paper_candidates`（按 `trade_date+strategy+symbol+pool_id` 只追加）与运行记录表 `paper_auto_runs` 均只追加，同一交易日重复触发为 `noop`，不重复下单。页面点「立即执行每日自动任务」/「立即执行调仓」均在后台线程执行，不卡界面。行情只从本地快照/DuckDB 分片库载入，不回退 Parquet 直读；状态栏与执行日志写明数据源与耗时。
 - **命令行（可选）**：`rustquant paper [list | create | run | show | edit | start | stop | archive | restore | reset | delete | auto | daily]`，详见 `rustquant paper help`；`paper auto [--enable true|false | --status | --force true]` 控制自动开关/查看状态/执行每日自动任务。账本默认 `<workspace>/.cache/paper.duckdb`，可用 `--db` 指定。
+- **Regime 降仓叠加层（默认关闭，可选）**：池参数 `regime_overlay` 取值 `""`（关闭，默认）/ `hmm3_p50_zero`（调仓日 HMM3 高波概率 φ>0.5 时目标空仓）/ `hmm3_p50_half`（φ>0.5 时目标半仓）。φ_t 用内嵌参数 `crates/qpaper/data/hmm3_params.json` 对沪深300（000300.SH）日收益做因果 HMM3 滤波（自 2011-01-04 全量递推，无未来函数；数据不足自动回退为关闭，行为与关闭逐笔一致）。与指数择时叠加：择时已空仓则保持空仓，半仓再乘仓位系数。每次执行在 `paper_runs` 记录 `regime_state`（`off` / `risk_on` / `risk_off`）、`regime_p_high`、`regime_asof`、`target_exposure`（1 / 0.5 / 0）、`regime_note`；桌面端池表单可选，执行记录表新增「Regime（φ / 仓位）」列。
 
 ## 6. 已知限制
 

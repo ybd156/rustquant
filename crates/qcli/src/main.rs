@@ -873,6 +873,7 @@ fn cmd_backtest(args: &[String]) -> Result<()> {
         },
         fee,
         market_filter: mf,
+        exposure: None,
     };
     let t1 = Instant::now();
     let res = run(&md, &strategy, &cfg);

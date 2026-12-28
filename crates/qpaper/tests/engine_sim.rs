@@ -105,6 +105,7 @@ fn cfg(start: Date) -> PoolConfig {
         slippage_bps: 0.0,
         initial_capital: 120_000.0,
         start_date: format_date(start),
+        regime_overlay: String::new(),
     }
 }
 
@@ -425,4 +426,89 @@ fn oneshot_equals_resumed_run_with_adj_events() {
     assert!(r.abs() < 0.10, "断点次日净值跳变 {:.2}%", r * 100.0);
     let _ = std::fs::remove_file(&db1);
     let _ = std::fs::remove_file(&db2);
+}
+
+#[test]
+fn regime_overlay_default_off_fallback_and_persisted_fields() {
+    let db = tmp_db("t4");
+    let store = PaperStore::open(&db).unwrap();
+
+    // 参数校验：默认空字符串合法；非法 overlay 被拒绝
+    assert!(cfg(tday(3)).validate().is_ok());
+    let mut bad = cfg(tday(3));
+    bad.regime_overlay = "hmm3_p99".into();
+    assert!(bad.validate().is_err(), "非法 regime_overlay 应被 validate 拒绝");
+
+    // 合成行情的指数只覆盖 35 天（起始晚于 2011-01-04）→ 叠加层数据不足 → 等同关闭
+    let pool0 = create_pool(&store, &cfg(tday(3))).unwrap();
+    let mut cz = cfg(tday(3));
+    cz.name = "Regime 数据不足回退".into();
+    cz.regime_overlay = OVERLAY_ZERO.into();
+    assert!(cz.validate().is_ok());
+    let poolz = create_pool(&store, &cz).unwrap();
+    assert_eq!(
+        store.get_pool(&poolz.pool_id).unwrap().unwrap().config.regime_overlay,
+        OVERLAY_ZERO,
+        "新建池应持久化 regime_overlay"
+    );
+
+    let md = build_md(5);
+    let r0 = run_with_md(&store, &req(&pool0.pool_id), &md, "合成行情", 0.0).unwrap();
+    let rz = run_with_md(&store, &req(&poolz.pool_id), &md, "合成行情", 0.0).unwrap();
+    let p0 = &r0.reports[0];
+    let pz = &rz.reports[0];
+    assert_eq!(pz.regime_state, "off");
+    assert_eq!(pz.target_exposure, 1.0);
+    assert_eq!(pz.regime_p_high, 0.0);
+    assert!(pz.regime_note.contains("数据不足"), "{}", pz.regime_note);
+    assert_eq!(p0.regime_state, "off");
+    assert_eq!(p0.target_exposure, 1.0);
+    // 数据不足回退 → 与关闭池逐笔一致（委托/成交/净值/持仓）
+    assert_eq!(p0.n_orders, pz.n_orders);
+    assert_eq!(p0.n_filled, pz.n_filled);
+    assert_eq!(p0.n_rejected, pz.n_rejected);
+    assert!((p0.nav - pz.nav).abs() < 1e-12);
+    assert!((p0.cash - pz.cash).abs() < 1e-9);
+    let pos0 = store.positions(&pool0.pool_id).unwrap();
+    let posz = store.positions(&poolz.pool_id).unwrap();
+    assert_eq!(pos0.len(), posz.len());
+    for (a, b) in pos0.iter().zip(posz.iter()) {
+        assert_eq!(a.symbol, b.symbol);
+        assert_eq!(a.qty, b.qty);
+    }
+
+    // 重开 DB：池配置与 paper_runs 的 5 个 regime 字段都还在
+    drop(store);
+    let store2 = PaperStore::open(&db).unwrap();
+    let pz_cfg = store2.get_pool(&poolz.pool_id).unwrap().unwrap().config;
+    assert_eq!(pz_cfg.regime_overlay, OVERLAY_ZERO);
+    let runs = store2.runs(&poolz.pool_id, 10).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter().all(|r| r.regime_state == "off"
+            && (r.target_exposure - 1.0).abs() < 1e-12
+            && r.regime_p_high == 0.0
+            && r.regime_asof.is_empty()
+            && r.regime_note.contains("数据不足")),
+        "paper_runs regime 字段落库异常: {:?}",
+        runs.iter()
+            .map(|r| (&r.regime_state, r.target_exposure, &r.regime_note))
+            .collect::<Vec<_>>()
+    );
+
+    // 编辑池：开启半仓叠加层 → 持久化；label 含 regime
+    let mut edited = pz_cfg.clone();
+    edited.regime_overlay = OVERLAY_HALF.into();
+    let up = update_pool_config(&store2, &poolz.pool_id, &edited).unwrap();
+    assert_eq!(up.config.regime_overlay, OVERLAY_HALF);
+    assert_eq!(
+        store2.get_pool(&poolz.pool_id).unwrap().unwrap().config.regime_overlay,
+        OVERLAY_HALF
+    );
+    assert!(edited.label().contains("regime=hmm3_p50_half"), "{}", edited.label());
+    // 已有交易记录后，起始日期与初始资金仍锁定（回归）
+    let mut lock = edited.clone();
+    lock.initial_capital = 999_999.0;
+    assert!(update_pool_config(&store2, &poolz.pool_id, &lock).is_err());
+    let _ = std::fs::remove_file(&db);
 }
