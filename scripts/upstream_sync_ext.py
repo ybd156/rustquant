@@ -8,11 +8,15 @@
   python scripts/upstream_sync_ext.py --what attention                      # 人气榜/热榜当日快照（前向积累）
   python scripts/upstream_sync_ext.py --what cb --since 2025-12-01          # 可转债转股价值/溢价率/双低（回填 cb_daily_panel 4 列 + 刷新 cb_list）
   python scripts/upstream_sync_ext.py --what lhb --since 2025-12-01         # 龙虎榜明细/机构/营业部（按年落 ext_data/lhb/lhb_*_YYYY.parquet）
-  python scripts/upstream_sync_ext.py --what all --since 2025-12-01         # 全部（cb + lhb + moneyflow + north + attention）
+  python scripts/upstream_sync_ext.py --what cb_terms                       # 可转债条款快照（强赎/下修/回售/到期/剩余规模，t55，增量）
+  python scripts/upstream_sync_ext.py --what all --since 2025-12-01         # 全部（cb + cb_terms + lhb + moneyflow + north + attention）
 
 落盘（<data-root>/ext_data/，默认 <workspace>/行情/quant_data_v2，可用 --data-root 或 RUSTQUANT_DATA_ROOT 覆盖）：
   cb/cb_daily_panel.parquet              回填 conv_value, premium, transfer_price, dual_low（原 4 列全空）
   cb/cb_list.parquet                     刷新当前转股价 TRANSFER_PRICE <- TRANSFER_VALUE 等字段
+  cb/cb_terms.parquet                    可转债条款快照（t55，key=zcode，asof_date=采集日）：集思录 redeem_list/adjust_list/huishou_list + adj_logs 最新下修 + 东财 RPT_BOND_CB_LIST SH/HS 系列
+                                          列见 CB_TERMS_COLUMNS；快照字段只可 as-of asof_date 使用，历史回测用 redeem_notice_date/put_notice_date/meeting_date/effective_date 按日截断
+  cb/cb_adjust_logs.parquet              下修历史（t55，key=zcode+meeting_date）：股东大会日/下修前/后转股价/新转股价生效日/下修底价
   lhb/lhb_detail_YYYY.parquet            龙虎榜明细（白名单 26 列，含 TRADE_ID；剔除 D1..D30 涨跌幅等未来函数）
   lhb/lhb_org_YYYY.parquet               机构席位买卖（白名单 19 列；key=日期+代码+EXPLANATION）
   lhb/lhb_seat_YYYY.parquet              营业部买卖两侧合并（direction=buy/sell；key 见 LHB_SEAT_KEY）
@@ -46,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -717,6 +722,84 @@ CB_LIST_COLUMNS = {
     "REDEEM_CLAUSE": "VARCHAR",
     "RESALE_CLAUSE": "VARCHAR",
 }
+# 可转债条款快照（t55）：东财 RPT_BOND_CB_LIST（1072 只，含已退市）∪ 集思录三表（308 只在市）
+# 口径：redeem_* = 强赎/到期赎回（东财 SH 列）、put_* = 回售（东财 HS 列）、adjust_* = 下修；asof_date = 采集日。
+# 未来函数：整表为 as-of 快照；历史回测请按 redeem_notice_date / redeem_exec_start / put_notice_date /
+# put_exec_start / put_exec_end 以及 cb_adjust_logs 的 meeting_date / effective_date 截断。
+CB_TERMS_COLUMNS = {
+    "zcode": "VARCHAR",
+    "bond_name": "VARCHAR",
+    "asof_date": "DATE",
+    "stock_code": "VARCHAR",
+    "stock_name": "VARCHAR",
+    "exchange": "VARCHAR",
+    "list_date": "DATE",
+    "maturity_date": "DATE",
+    "delist_date": "DATE",
+    "rating": "VARCHAR",
+    "orig_iss_amt": "DOUBLE",
+    "curr_iss_amt": "DOUBLE",
+    "issue_scale": "DOUBLE",
+    "convert_price": "DOUBLE",
+    "convert_start": "DATE",
+    "initial_transfer_price": "DOUBLE",
+    "transfer_end_date": "DATE",
+    "redeem_status": "VARCHAR",
+    "redeem_icon": "VARCHAR",
+    "redeem_trigger_price": "DOUBLE",
+    "redeem_trigger_ratio": "DOUBLE",
+    "redeem_real_price": "DOUBLE",
+    "redeem_dt": "DATE",
+    "redeem_notice_date": "DATE",
+    "redeem_exec_start": "DATE",
+    "redeem_record_date": "DATE",
+    "redeem_price_exec": "DOUBLE",
+    "redeem_reason_code": "VARCHAR",
+    "redeem_remain_days": "BIGINT",
+    "redeem_real_days": "BIGINT",
+    "redeem_total_days": "BIGINT",
+    "redeem_count_days": "BIGINT",
+    "redeem_count_text": "VARCHAR",
+    "at_maturity": "BOOLEAN",
+    "adjust_upcoming_date": "DATE",
+    "adjust_trigger_price": "DOUBLE",
+    "adjust_floor_price": "DOUBLE",
+    "adjust_orders": "BIGINT",
+    "adjust_remain_days": "BIGINT",
+    "adjust_hist_count": "BIGINT",
+    "last_adjust_meeting_date": "DATE",
+    "last_adjust_prev_price": "DOUBLE",
+    "last_adjust_new_price": "DOUBLE",
+    "last_adjust_effective_date": "DATE",
+    "last_adjust_floor_price": "DOUBLE",
+    "put_status": "VARCHAR",
+    "put_window_start": "DATE",
+    "put_window_end": "DATE",
+    "put_next_date": "DATE",
+    "put_trigger_price": "DOUBLE",
+    "put_convert_ratio": "DOUBLE",
+    "put_price": "DOUBLE",
+    "put_notice_date": "DATE",
+    "put_exec_start": "DATE",
+    "put_exec_end": "DATE",
+    "put_exec_price": "DOUBLE",
+    "put_reason_code": "VARCHAR",
+    "em_expire_date": "DATE",
+    "em_cease_date": "DATE",
+    "in_jisilu": "BOOLEAN",
+    "in_eastmoney": "BOOLEAN",
+}
+# 可转债下修历史（集思录 adj_logs，key = zcode + meeting_date）
+CB_ADJ_LOGS_COLUMNS = {
+    "zcode": "VARCHAR",
+    "bond_name": "VARCHAR",
+    "meeting_date": "DATE",
+    "prev_transfer_price": "DOUBLE",
+    "new_transfer_price": "DOUBLE",
+    "effective_date": "DATE",
+    "floor_price": "DOUBLE",
+    "fetched_at": "DATE",
+}
 # 龙虎榜白名单（仅落库这些列）
 LHB_DETAIL_COLUMNS = {
     "TRADE_DATE": "DATE",
@@ -1088,6 +1171,336 @@ def run_cb(root: Path, since: str, until: str, interval: float, keep_jsonl: bool
 
 
 # ---------------------------------------------------------------------------
+# P0-1b 可转债条款（t55）：强赎 / 下修 / 回售 / 到期 / 剩余规模
+# ---------------------------------------------------------------------------
+
+JSL_BASE = "https://www.jisilu.cn/data/cbnew"
+JSL_HEADERS = {
+    "Referer": "https://www.jisilu.cn/data/cbnew/",
+    "X-Requested-With": "XMLHttpRequest",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+}
+_ADJ_TR_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
+_ADJ_TD_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _strip_html(s: Any) -> str:
+    """去 HTML 标签与多余空白（集思录 redeem_count / time / _tips 等字段带标签）。"""
+    if s is None:
+        return ""
+    t = re.sub(r"<[^>]+>", " ", str(s)).replace("&nbsp;", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _num(s: Any) -> float | None:
+    """'130%' / '15.340' / 0.000 → float；空、'-'、'member' → None（0 由调用方决定是否视为占位）。"""
+    if s is None:
+        return None
+    t = str(s).strip().replace("%", "").replace(",", "")
+    if not t or t in ("-", "None", "member"):
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _iso(v: Any) -> Any:
+    """date/datetime → 'YYYY-MM-DD'；其余原样（old parquet 行回写 JSON 用）。"""
+    iso = getattr(v, "isoformat", None)
+    return iso()[:10] if callable(iso) else v
+
+
+def _jsl_list(name: str) -> dict[str, dict]:
+    """集思录免登录列表（redeem_list / adjust_list / huishou_list）：id=6位转债代码 → cell 字典。"""
+    raw = http_bytes(f"{JSL_BASE}/{name}/", JSL_HEADERS, timeout=25)
+    d = json.loads(raw.decode("utf-8", "replace"))
+    out: dict[str, dict] = {}
+    for r in d.get("rows") or []:
+        c = r.get("cell") or {}
+        bid = str(r.get("id") or c.get("bond_id") or "").strip()
+        if bid:
+            out[bid] = c
+    return out
+
+
+def parse_adj_logs_html(html: str, zcode: str, bond_name: str, fetched_at: str) -> list[dict]:
+    """解析集思录 /data/cbnew/adj_logs/ 的 HTML 小表。
+
+    列（实测表头）：转债名称 | 股东大会日 | 下修前转股价 | 下修后转股价 | 新转股价生效日期 | 下修底价。
+    无记录时接口返回 '-'（无 <tr> 数据行）→ 返回 []。
+    """
+    out: list[dict] = []
+    for tr in _ADJ_TR_RE.findall(html or ""):
+        tds = [_strip_html(td) for td in _ADJ_TD_RE.findall(tr)]
+        if len(tds) < 6 or not _ISO_DATE_RE.match(tds[1]):
+            continue
+        out.append({
+            "zcode": zcode,
+            "bond_name": bond_name or tds[0],
+            "meeting_date": tds[1],
+            "prev_transfer_price": _num(tds[2]),
+            "new_transfer_price": _num(tds[3]),
+            "effective_date": tds[4] if _ISO_DATE_RE.match(tds[4]) else None,
+            "floor_price": _num(tds[5]),
+            "fetched_at": fetched_at,
+        })
+    return out
+
+
+def _jsl_adj_logs(bid: str, bond_name: str, fetched_at: str) -> list[dict]:
+    url = f"{JSL_BASE}/adj_logs/?bond_id={urllib.parse.quote(bid)}&adj_type=D"
+    raw = http_bytes(url, JSL_HEADERS, timeout=25)
+    time.sleep(0.15)  # 限速（并发下每线程各自等待）
+    return parse_adj_logs_html(raw.decode("utf-8", "replace"), bid, bond_name, fetched_at)
+
+
+def _build_cb_terms_rows(
+    em_rows: list[dict],
+    jsl: dict[str, dict[str, dict]],
+    latest_adj: dict[str, dict],
+    hist_count: dict[str, int],
+    asof_date: str,
+) -> list[dict]:
+    """东财全量 ∪ 集思录三表 → cb_terms 行（按 zcode 升序）。纯函数（便于离线单测/复用）。"""
+    em_map: dict[str, dict] = {}
+    for r in em_rows:
+        code = str(r.get("SECURITY_CODE") or "").strip()
+        if code:
+            em_map[code] = r
+    redeem_list = jsl.get("redeem_list") or {}
+    adjust_list = jsl.get("adjust_list") or {}
+    huishou_list = jsl.get("huishou_list") or {}
+    codes = sorted(set(em_map) | set(redeem_list) | set(adjust_list) | set(huishou_list))
+    records: list[dict] = []
+    for code in codes:
+        em = em_map.get(code) or {}
+        rd = redeem_list.get(code) or {}
+        ad = adjust_list.get(code) or {}
+        hs = huishou_list.get(code) or {}
+        rec: dict[str, Any] = {k: None for k in CB_TERMS_COLUMNS}
+        rec["zcode"] = code
+        rec["bond_name"] = str(
+            em.get("SECURITY_NAME_ABBR") or rd.get("bond_nm") or ad.get("bond_nm") or hs.get("bond_nm") or ""
+        ) or None
+        rec["asof_date"] = asof_date
+        rec["stock_code"] = str(
+            em.get("CONVERT_STOCK_CODE") or rd.get("stock_id") or ad.get("stock_id") or hs.get("stock_id") or ""
+        ) or None
+        rec["stock_name"] = str(rd.get("stock_nm") or ad.get("stock_nm") or hs.get("stock_nm") or "") or None
+        secucode = str(em.get("SECUCODE") or "")
+        rec["exchange"] = secucode.rsplit(".", 1)[1].upper() if "." in secucode else None
+        rec["list_date"] = _date10(em.get("LISTING_DATE"))
+        # 合同到期日只取集思录 maturity_dt：东财 EXPIRE_DATE 对已强赎债是赎回退市日（113643：2027-01-15 vs 2028-03-25）
+        rec["maturity_date"] = _date10(rd.get("maturity_dt"))
+        rec["delist_date"] = _date10(rd.get("delist_dt")) or _date10(em.get("DELIST_DATE"))
+        rec["rating"] = str(em.get("RATING") or "") or None
+        rec["orig_iss_amt"] = _num(rd.get("orig_iss_amt"))
+        rec["curr_iss_amt"] = _num(rd.get("curr_iss_amt"))
+        rec["issue_scale"] = _to_float(em.get("ACTUAL_ISSUE_SCALE"))
+        rec["convert_price"] = _num(rd.get("convert_price")) or _num(ad.get("convert_price"))
+        rec["convert_start"] = _date10(rd.get("convert_dt"))
+        rec["initial_transfer_price"] = _to_float(em.get("INITIAL_TRANSFER_PRICE"))
+        rec["transfer_end_date"] = _date10(em.get("TRANSFER_END_DATE"))
+        # 强赎 / 到期赎回（东财 SH 列 = 赎回；理由码只存原始值：4/5/6 的含义为推断，不硬翻布尔）
+        rec["redeem_status"] = str(rd.get("redeem_flag") or "") or None
+        rec["redeem_icon"] = str(rd.get("redeem_icon") or "") or None
+        rec["redeem_trigger_price"] = _num(rd.get("force_redeem_price"))
+        rec["redeem_trigger_ratio"] = _num(rd.get("redeem_price_ratio"))  # '130%' → 130.0
+        rec["redeem_real_price"] = _num(rd.get("real_force_redeem_price"))
+        rec["redeem_dt"] = _date10(rd.get("redeem_dt"))
+        rec["redeem_notice_date"] = _date10(em.get("NOTICE_DATE_SH"))
+        rec["redeem_exec_start"] = _date10(em.get("EXECUTE_START_DATESH"))
+        rec["redeem_record_date"] = _date10(em.get("RECORD_DATE_SH"))
+        rec["redeem_price_exec"] = _to_float(em.get("EXECUTE_PRICE_SH"))
+        rec["redeem_reason_code"] = str(em.get("EXECUTE_REASON_SH") or "") or None
+        rec["redeem_remain_days"] = _to_int(rd.get("redeem_remain_days"))
+        rec["redeem_real_days"] = _to_int(rd.get("redeem_real_days"))
+        rec["redeem_total_days"] = _to_int(rd.get("redeem_total_days"))
+        rec["redeem_count_days"] = _to_int(rd.get("redeem_count_days"))
+        rec["redeem_count_text"] = _strip_html(rd.get("redeem_count")) or None
+        rec["at_maturity"] = bool(_to_int(rd.get("at_maturity")))
+        # 下修
+        adate = _date10(ad.get("adjust_date"))
+        rec["adjust_upcoming_date"] = None if adate == "2099-12-31" else adate  # 2099-12-31 是集思录占位
+        rec["adjust_trigger_price"] = _num(ad.get("threshold_value"))
+        # lower_price_adj 游客口径全为 0.000（不可用）→ 0 视为缺省
+        floor = _num(ad.get("lower_price_adj"))
+        rec["adjust_floor_price"] = floor if floor else None
+        rec["adjust_orders"] = _to_int(ad.get("adjust_orders"))
+        rec["adjust_remain_days"] = _to_int(ad.get("adjust_remain_days"))
+        rec["adjust_hist_count"] = int(hist_count.get(code, 0)) if (code in redeem_list or hist_count.get(code)) else None
+        la = latest_adj.get(code)
+        if la:
+            rec["last_adjust_meeting_date"] = la.get("meeting_date")
+            rec["last_adjust_prev_price"] = la.get("prev_transfer_price")
+            rec["last_adjust_new_price"] = la.get("new_transfer_price")
+            rec["last_adjust_effective_date"] = la.get("effective_date")
+            rec["last_adjust_floor_price"] = la.get("floor_price")
+        # 回售（东财 HS 列 = 回售）
+        tips = str(hs.get("_tips") or "")
+        rec["put_status"] = _strip_html(hs.get("time")) or None
+        m = re.search(r"回售期[：:]\s*(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})", tips)
+        if m:
+            rec["put_window_start"], rec["put_window_end"] = m.group(1), m.group(2)
+        rec["put_next_date"] = _date10(hs.get("next_put_dt"))
+        rec["put_trigger_price"] = _num(hs.get("put_convert_price"))
+        rec["put_convert_ratio"] = _num(hs.get("put_convert_price_ratio"))
+        mp = re.search(r"回售价[：:]\s*([\d.]+)", tips)
+        put_price = _num(mp.group(1)) if mp else None
+        rec["put_price"] = put_price if put_price is not None else _num(hs.get("put_price"))
+        rec["put_notice_date"] = _date10(em.get("NOTICE_DATE_HS"))
+        rec["put_exec_start"] = _date10(em.get("EXECUTE_START_DATEHS"))
+        rec["put_exec_end"] = _date10(em.get("EXECUTE_END_DATE"))
+        rec["put_exec_price"] = _to_float(em.get("EXECUTE_PRICE_HS"))
+        rec["put_reason_code"] = str(em.get("EXECUTE_REASON_HS") or "") or None
+        rec["em_expire_date"] = _date10(em.get("EXPIRE_DATE"))  # 注意：已强赎债=赎回退市日，不是合同到期日
+        rec["em_cease_date"] = _date10(em.get("CEASE_DATE"))
+        rec["in_jisilu"] = bool(rd or ad or hs)
+        rec["in_eastmoney"] = bool(em)
+        records.append(rec)
+    return records
+
+
+def run_cb_terms(
+    root: Path,
+    asof_date: str,
+    interval: float,
+    keep_jsonl: bool,
+    full_adj: bool = False,
+    workers: int = 6,
+) -> None:
+    """刷新 cb_terms.parquet（条款快照，整表重建）+ 增量合并 cb_adjust_logs.parquet（下修历史）。"""
+    t0 = time.time()
+    cb_dir = root / "ext_data" / "cb"
+    cb_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = cb_dir / "_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        asof_date = date.fromisoformat(asof_date[:10]).isoformat()
+    except ValueError:
+        raise RuntimeError(f"asof_date 非法（需 YYYY-MM-DD）：{asof_date}")
+
+    _log("== cb_terms：东财 RPT_BOND_CB_LIST 全量（条款 SH/HS 字段）")
+    em_rows = dc_fetch_all("RPT_BOND_CB_LIST", "", "PUBLIC_START_DATE", "-1", 500, interval, "cb_terms")
+
+    jsl: dict[str, dict[str, dict]] = {}
+    for name in ("redeem_list", "adjust_list", "huishou_list"):
+        try:
+            jsl[name] = _jsl_list(name)
+            _log(f"cb_terms：集思录 {name} {len(jsl[name])} 只")
+        except Exception as e:  # noqa: BLE001 - 单表失败该组列留空，不写脏值
+            jsl[name] = {}
+            _log(f"cb_terms：警告 集思录 {name} 失败（该组列留空）: {e}")
+
+    # ---- adj_logs 增量：state 记录每只债上次抓取日 ----
+    logs_path = cb_dir / "cb_adjust_logs.parquet"
+    state_path = tmp_dir / "cb_terms_state.json"
+    state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            state = {}
+    adj_map: dict[str, str] = dict(state.get("adj_fetched") or {}) if isinstance(state.get("adj_fetched"), dict) else {}
+    existing_logs: list[dict] = []
+    if logs_path.is_file():
+        try:
+            cols_sql = ", ".join(f'"{c}"' for c in CB_ADJ_LOGS_COLUMNS)
+            rows_old = duck(f"SELECT {cols_sql} FROM read_parquet('{_p(logs_path)}')")
+            existing_logs = [dict(zip(CB_ADJ_LOGS_COLUMNS, r)) for r in rows_old]
+        except Exception as e:  # noqa: BLE001
+            _log(f"cb_terms：警告 读取旧 cb_adjust_logs 失败（将重建）: {e}")
+
+    today = date.today()
+    names: dict[str, str] = {}
+    for name in ("redeem_list", "adjust_list", "huishou_list"):
+        for k, c in jsl.get(name, {}).items():
+            names.setdefault(k, str(c.get("bond_nm") or ""))
+    flagged: set[str] = set()
+    for bid, c in jsl.get("adjust_list", {}).items():
+        if str(c.get("adjust_date") or "").strip() not in ("", "None"):
+            flagged.add(bid)
+    for bid, c in jsl.get("huishou_list", {}).items():
+        if "下修" in _strip_html(c.get("time")):
+            flagged.add(bid)
+    todo: list[str] = []
+    for bid in sorted(names):
+        if full_adj or bid in flagged or bid not in adj_map:
+            todo.append(bid)
+            continue
+        try:
+            age = (today - date.fromisoformat(str(adj_map[bid])[:10])).days
+        except ValueError:
+            age = 999
+        if age >= 7:
+            todo.append(bid)
+
+    fetched: list[dict] = []
+    if todo:
+        _log(f"cb_terms：adj_logs 抓取 {len(todo)} 只（新债 / 下修中 / 超 7 天 / full_adj），并发 {max(1, workers)}")
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(_jsl_adj_logs, bid, names.get(bid, ""), today.isoformat()): bid for bid in todo}
+            done = 0
+            for fut in as_completed(futs):
+                bid = futs[fut]
+                done += 1
+                try:
+                    fetched.extend(fut.result())
+                    adj_map[bid] = today.isoformat()
+                except Exception as e:  # noqa: BLE001 - 单只失败不影响整体，下次重试
+                    _log(f"cb_terms：警告 adj_logs {bid} 失败: {e}")
+                if done % 80 == 0:
+                    _log(f"  adj_logs: {done}/{len(todo)}")
+
+    merged: dict[tuple[str, str], dict] = {}
+    for r in existing_logs:
+        z = str(r.get("zcode") or "")
+        m = _iso(r.get("meeting_date"))
+        m = str(m)[:10] if m else ""
+        if z and m:
+            merged[(z, m)] = {k: _iso(r.get(k)) for k in CB_ADJ_LOGS_COLUMNS}
+    for r in fetched:
+        merged[(str(r["zcode"]), str(r["meeting_date"]))] = r
+    logs_rows = [merged[k] for k in sorted(merged)]
+    logs_jsonl = tmp_dir / "cb_adjust_logs.jsonl"
+    with logs_jsonl.open("w", encoding="utf-8", newline="\n") as fh:
+        for r in logs_rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    n_logs = jsonl_to_parquet(logs_jsonl, logs_path, CB_ADJ_LOGS_COLUMNS)
+
+    latest_adj: dict[str, dict] = {}
+    hist_count: dict[str, int] = {}
+    for r in logs_rows:
+        z = str(r["zcode"])
+        hist_count[z] = hist_count.get(z, 0) + 1
+        cur = latest_adj.get(z)
+        if cur is None or str(r["meeting_date"]) > str(cur["meeting_date"]):
+            latest_adj[z] = r
+    _log(f"cb_terms：adj_logs 合并后 {n_logs} 条 / {len(latest_adj)} 只（本次新抓 {len(fetched)} 条）")
+
+    records = _build_cb_terms_rows(em_rows, jsl, latest_adj, hist_count, asof_date)
+    jsonl = tmp_dir / "cb_terms.jsonl"
+    with jsonl.open("w", encoding="utf-8", newline="\n") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    n = jsonl_to_parquet(jsonl, cb_dir / "cb_terms.parquet", CB_TERMS_COLUMNS)
+    state_path.write_text(
+        json.dumps({"asof_date": asof_date, "adj_fetched": adj_map}, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    if not keep_jsonl:
+        for f in (jsonl, logs_jsonl):
+            f.unlink(missing_ok=True)
+    _log(
+        f"cb_terms 完成：{n} 行（集思录 {sum(1 for r in records if r['in_jisilu'])} / 东财 {sum(1 for r in records if r['in_eastmoney'])}；"
+        f"已公告强赎 {sum(1 for r in records if r['redeem_status'] == 'Y')}，回售中 {sum(1 for r in records if r['put_status'] == '回售中')}），"
+        f"耗时 {time.time() - t0:.1f}s"
+    )
+
+
+# ---------------------------------------------------------------------------
 # P0-2 龙虎榜
 # ---------------------------------------------------------------------------
 
@@ -1260,8 +1673,8 @@ def run_lhb(root: Path, since: str, until: str, interval: float, keep_jsonl: boo
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="ext_data 扩展数据补采：可转债估值 / 龙虎榜 / 资金流 / 北向 / 关注度")
-    parser.add_argument("--what", choices=["cb", "lhb", "moneyflow", "north", "attention", "all"], default="all")
+    parser = argparse.ArgumentParser(description="ext_data 扩展数据补采：可转债估值 / 可转债条款 / 龙虎榜 / 资金流 / 北向 / 关注度")
+    parser.add_argument("--what", choices=["cb", "cb_terms", "lhb", "moneyflow", "north", "attention", "all"], default="all")
     parser.add_argument("--data-root", type=Path, default=default_data_root())
     parser.add_argument("--since", default="", help="起始日 YYYY-MM-DD（cb 默认从已有面板最大日期前推 10 天；lhb 默认从已有明细最大日期前推 3 天；首次无数据则回退 365 天；moneyflow 默认 2025-12-01；north 默认 2014-11-17）")
     parser.add_argument("--until", default=date.today().isoformat(), help="截止日 YYYY-MM-DD（默认今天）")
@@ -1273,6 +1686,8 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="只抓前 N 只（调试用）")
     parser.add_argument("--snapshot-date", default=date.today().isoformat(), help="关注度快照日期（默认今天）")
     parser.add_argument("--keep-jsonl", action="store_true", help="保留中间 JSONL（调试用）")
+    parser.add_argument("--full-adj", action="store_true", help="cb_terms：adj_logs 全量重抓（默认只抓新债/下修中/超 7 天）")
+    parser.add_argument("--adj-workers", type=int, default=6, help="cb_terms：adj_logs 并发数（默认 6）")
     args = parser.parse_args()
 
     root: Path = args.data_root
@@ -1282,6 +1697,15 @@ def main() -> int:
     _log(f"data_root={root}")
     if args.what in ("cb", "all"):
         run_cb(root, since=args.since, until=args.until, interval=args.dc_interval, keep_jsonl=args.keep_jsonl)
+    if args.what in ("cb_terms", "all"):
+        run_cb_terms(
+            root,
+            asof_date=args.until,
+            interval=args.dc_interval,
+            keep_jsonl=args.keep_jsonl,
+            full_adj=args.full_adj,
+            workers=args.adj_workers,
+        )
     if args.what in ("lhb", "all"):
         run_lhb(root, since=args.since, until=args.until, interval=args.dc_interval, keep_jsonl=args.keep_jsonl)
     if args.what in ("moneyflow", "all"):
