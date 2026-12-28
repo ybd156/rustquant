@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_at": "2026-12-28T03:50:00Z",
+  "updated_at": "2026-12-28T09:48:32Z",
   "ths_trade": {
     "repo": "luffy953/ths-trade",
     "branch": "main",
@@ -21,26 +21,26 @@
       "GET /v1/entrusts",
       "GET /v1/deals"
     ],
-    "checked_at": "2026-12-28T03:50:00Z"
+    "checked_at": "2026-12-28T09:48:32Z"
   },
   "thsapi": {
     "repo": "jyApiZx/thsapi",
-    "release_tag": "v1.0.7.31",
-    "published_at": "2026-12-03T11:02:35Z",
+    "release_tag": "v1.0.7.34",
+    "published_at": "2026-12-28T06:16:34Z",
     "assets": {
       "x64": {
-        "name": "thsapi_1.0.7.31_x64.zip",
-        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.31/thsapi_1.0.7.31_x64.zip",
-        "sha256": "968fc483d5417c50f9c5ef8c9ac1165298613aaa679da87ac34b4d557e8b3f85",
-        "size": 17165964
+        "name": "thsapi_1.0.7.34_x64.zip",
+        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.34/thsapi_1.0.7.34_x64.zip",
+        "sha256": "0f50de0f12f8a42b8cefed3f80f3993d988bda819f9086f6463d576a391c64a3",
+        "size": 17180008
       },
       "x32": {
-        "name": "thsapi_1.0.7.31_x32.zip",
-        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.31/thsapi_1.0.7.31_x32.zip",
-        "sha256": "1044230b5430fe70ac5e7fa2f87bfed52eb5287fe97cbff4bc0da957beb349b8",
-        "size": 17170979
+        "name": "thsapi_1.0.7.34_x32.zip",
+        "url": "https://github.com/jyApiZx/thsapi/releases/download/v1.0.7.34/thsapi_1.0.7.34_x32.zip",
+        "sha256": "5b635e2eb65f76a4b9a7ba568d9fd54b2eebdb25bbbfd3f6c95bce7287549e4a",
+        "size": 17062703
       }
     },
-    "checked_at": "2026-12-28T03:50:00Z"
+    "checked_at": "2026-12-28T09:48:32Z"
   }
 }
