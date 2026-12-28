@@ -1266,7 +1266,7 @@ impl Db {
         let mut cur_fps: HashMap<String, String> = HashMap::new();
         for (shard, fs) in &groups {
             let ds = fs[0].ds;
-            let refs: Vec<&SrcFile> = fs.iter().collect();
+            let refs: Vec<&SrcFile> = fs.iter().copied().collect();
             let cur_fp = self.shard_sql_fp(ds, &refs).ok().flatten();
             let sql_changed = sql_fp_needs_rebuild(
                 cur_fp.as_deref(),
