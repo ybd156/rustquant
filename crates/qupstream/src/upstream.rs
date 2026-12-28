@@ -173,11 +173,25 @@ fn short12(s: &str) -> String {
 }
 
 fn finalize(mut new: Value, old: &Value, ts: &str) -> (Value, bool) {
-    let changed = new != *old;
+    // `checked_at` 每次运行都会刷新，不参与「是否有变化」的比较，避免无上游变化时也开 PR。
+    let changed = strip_checked(&new) != strip_checked(old);
     if changed {
         new["updated_at"] = Value::String(ts.to_string());
     }
     (new, changed)
+}
+
+fn strip_checked(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "checked_at")
+                .map(|(k, x)| (k.clone(), strip_checked(x)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(strip_checked).collect()),
+        other => other.clone(),
+    }
 }
 
 fn commit_info(commits: &Value) -> Result<(String, Option<String>, String), String> {
@@ -331,19 +345,23 @@ pub fn sync_wencai(old: &Value, http: &dyn Http, ts: &str) -> SyncOutcome {
 pub fn parse_endpoints(readme: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in readme.lines() {
-        let s = line.trim().trim_matches(|c| c == '|' || c == '`' || c == ' ').trim();
-        let up = s.to_uppercase();
-        if up.starts_with("GET /V1/") || up.starts_with("POST /V1/") {
-            let mut it = s.split_whitespace();
-            let m = it.next().unwrap_or("").to_uppercase();
-            let p = it.next().unwrap_or("");
-            if p.is_empty() {
-                continue;
-            }
-            let tok = format!("{m} {p}");
-            if !out.contains(&tok) {
-                out.push(tok);
-            }
+        // 同时支持 Markdown 表格行（`| GET | /v1/health |`）与普通行（`GET /v1/health — 说明`）。
+        let s = line.replace(['|', '`'], " ");
+        let mut it = s.split_whitespace();
+        let m = it.next().unwrap_or("").to_uppercase();
+        if m != "GET" && m != "POST" {
+            continue;
+        }
+        let p = it
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | '，' | '。' | '；' | '）'));
+        if !p.to_lowercase().starts_with("/v1/") {
+            continue;
+        }
+        let tok = format!("{m} {p}");
+        if !out.contains(&tok) {
+            out.push(tok);
         }
     }
     out
@@ -743,7 +761,7 @@ pub fn run_upstream_sync_cli(args: &[String]) -> Result<(), String> {
         std::fs::write(&manifest_path, manifest_to_string(&outcome.new))
             .map_err(|e| format!("写入 {manifest_path} 失败：{e}"))?;
     }
-    let body = render_body(kind, &outcome, &now_utc());
+    let body = render_body(kind, &outcome, &ts);
     std::fs::write(&body_out, body).map_err(|e| format!("写入 {body_out} 失败：{e}"))?;
 
     append_github_output("changed", outcome.changed);
@@ -807,7 +825,14 @@ mod tests {
     fn parse_endpoints_extracts_table_rows() {
         let readme = "# API\n| 方法 | 路径 |\n| `GET` | `/v1/health` |\n| POST | /v1/buy |\n```\nGET /v1/health\nPOST /v1/sell\n```\n";
         let eps = parse_endpoints(readme);
-        assert_eq!(eps, vec!["POST /v1/buy".to_string(), "POST /v1/sell".to_string()]);
+        assert_eq!(
+            eps,
+            vec![
+                "GET /v1/health".to_string(),
+                "POST /v1/buy".to_string(),
+                "POST /v1/sell".to_string()
+            ]
+        );
         // Direct method+path lines as in the real README
         let eps2 = parse_endpoints("GET /v1/health — 健康检查\nPOST /v1/buy — 下单\nGET /v1/health\n");
         assert_eq!(eps2, vec!["GET /v1/health".to_string(), "POST /v1/buy".to_string()]);
@@ -815,6 +840,8 @@ mod tests {
 
     #[test]
     fn quark_unchanged_is_noop_and_changed_detects_critical_files() {
+        const DATA_STATUS_V1: &[u8] =
+            b"{\"latest_date\":\"2026-01-01\",\"manifest_version\":\"v1\",\"updated_at\":\"2026-01-01T00:00:00+08:00\"}";
         let old = json!({
             "updated_at": "2026-01-01T00:00:00Z",
             "a_stock_quark": {
@@ -824,8 +851,8 @@ mod tests {
                 "commit_message": "init",
                 "checked_at": "2026-01-01T00:00:00Z",
                 "files": {
-                    "sync_datahub.py": {"sha256": sha256_bytes(b"v1"), "size": 2},
-                    "data_status.json": {"sha256": sha256_bytes(b"{\"latest_date\":\"2026-01-01\"}"), "size": 24}
+                    "sync_datahub.py": {"sha256": sha256_bytes(b"v1"), "size": b"v1".len()},
+                    "data_status.json": {"sha256": sha256_bytes(DATA_STATUS_V1), "size": DATA_STATUS_V1.len()}
                 },
                 "data_latest_date": "2026-01-01",
                 "data_manifest_version": "v1",
@@ -839,7 +866,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_json(&commit_url, json!([{"sha": "aaa", "commit": {"committer": {"date": "2026-01-01T00:00:00Z"}, "message": "init\n\ndetails"}}]))
             .with_bytes(&raw("sync_datahub.py"), b"v1")
-            .with_bytes(&raw("data_status.json"), b"{\"latest_date\":\"2026-01-01\"}")
+            .with_bytes(&raw("data_status.json"), DATA_STATUS_V1)
             .with_missing(&raw("test_sync_datahub.py"))
             .with_missing(&raw("README.md"));
         let out = sync_quark(&old, &http, "2026-02-01T00:00:00Z");

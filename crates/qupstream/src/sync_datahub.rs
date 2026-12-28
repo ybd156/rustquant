@@ -947,6 +947,6 @@ mod tests {
     #[test]
     fn normalize_prefixes_matches_python_lstrip() {
         let out = normalize_prefixes(&["stock\\1d\\".to_string(), "./reference/x".to_string(), "  ".to_string(), "a".to_string()]);
-        assert_eq!(out, vec!["stock/1d\\".to_string(), "reference/x".to_string(), "a".to_string()]);
+        assert_eq!(out, vec!["stock/1d/".to_string(), "reference/x".to_string(), "a".to_string()]);
     }
 }
