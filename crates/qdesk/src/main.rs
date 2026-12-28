@@ -461,6 +461,10 @@ impl App {
         if self.busy {
             return;
         }
+        if self.wf_auto_rx.is_some() {
+            self.log(0, "启动自动检查正在推进预测账本，请稍候…");
+            return;
+        }
         self.error = None;
         self.busy = true;
         self.wf_auto_checked = true;

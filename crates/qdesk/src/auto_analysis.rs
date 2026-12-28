@@ -1642,10 +1642,11 @@ mod tests {
 
     #[test]
     fn summary_prefers_key_sentence_and_keeps_order() {
-        let content = "今天天气不错。央行宣布降准 0.5 个百分点，释放长期资金约 1 万亿元。市场反应积极。";
+        let content = "今天天气不错。市场反应积极。央行宣布降准 0.5 个百分点，释放长期资金约 1 万亿元。公司发布业绩预增公告。";
         let b = extract_summary("央行降准", content, 2);
-        assert!(!b.is_empty());
+        assert_eq!(b.len(), 2);
         assert!(b[0].contains("降准"), "got {b:?}");
+        assert!(b[1].contains("业绩预增"), "got {b:?}");
         // 正文为空时退化为标题
         let t = extract_summary("某部门发布通知", "", 2);
         assert_eq!(t, vec!["某部门发布通知".to_string()]);
