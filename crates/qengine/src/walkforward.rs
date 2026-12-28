@@ -38,6 +38,11 @@ use crate::strategy_b::{
 
 pub const SCHEMA: &str = "rustquant.walkforward.v1";
 pub const BENCH_CODE: &str = "000300.SH";
+/// 结算口径版本：递增后 `advance_with` 会对已有账本按新口径重新结算（T+1 可买/可卖约束、
+/// 卖出跌停/停牌顺延），并据此重算自学习权重与汇总。
+pub const SETTLE_VERSION: u32 = 2;
+/// 跌停/停牌无法卖出时最多顺延的交易日数（与 intraday 回撤口径一致）。
+pub const SELL_DELAY_MAX_DAYS: usize = 5;
 
 fn fin(x: f64) -> f64 {
     if x.is_finite() {
@@ -351,6 +356,9 @@ pub struct Settlement {
     pub n_picks: usize,
     pub n_valid: usize,
     pub n_tradable: usize,
+    /// 实际参与收益/命中率/IC 聚合的股票数（可买可卖口径；无可用时退回全部有报价股票）
+    #[serde(default)]
+    pub n_used: usize,
     pub beat_bench: bool,
     /// 结算时所用的最新数据日
     pub settled_at_data_date: String,
@@ -418,6 +426,9 @@ pub struct CurvePoint {
     pub date: String,
     pub nav: f64,
     pub bench_nav: f64,
+    /// 扣费净口径净值（未启用净口径的旧账本为 0）
+    #[serde(default)]
+    pub net_nav: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -448,6 +459,12 @@ pub struct YearRow {
     pub ret: f64,
     pub bench_ret: f64,
     pub excess: f64,
+    /// 扣费净口径年度收益
+    #[serde(default)]
+    pub net_ret: f64,
+    /// 扣费净口径超额（净收益 − 基准收益）
+    #[serde(default)]
+    pub net_excess: f64,
     pub hit_rate: f64,
     pub ic: Option<f64>,
     pub n: usize,
@@ -486,6 +503,33 @@ pub struct WfSummary {
     pub beat_rate: f64,
     pub avg_hit_rate: f64,
     pub avg_ic: Option<f64>,
+    /// 扣费净口径（每次预测按换手估算双边成本：佣金+过户费+印花税+滑点）
+    #[serde(default)]
+    pub net_total_return: f64,
+    #[serde(default)]
+    pub net_cagr: f64,
+    #[serde(default)]
+    pub net_sharpe: f64,
+    #[serde(default)]
+    pub net_max_drawdown: f64,
+    #[serde(default)]
+    pub net_calmar: f64,
+    #[serde(default)]
+    pub net_excess_total: f64,
+    #[serde(default)]
+    pub net_excess_cagr: f64,
+    /// 年均费用拖累（毛年化 − 净年化）
+    #[serde(default)]
+    pub fee_drag_cagr: f64,
+    /// 平均单期换手（单边权重变动之和，0..1）
+    #[serde(default)]
+    pub avg_turnover: f64,
+    /// 参与 OOS 拼接的期数（折边界重叠已去重）
+    #[serde(default)]
+    pub n_periods: usize,
+    /// 折边界重叠被截断（不计入重复覆盖）的期数
+    #[serde(default)]
+    pub n_overlap_truncated: usize,
     pub curve: Vec<CurvePoint>,
     pub yearly: Vec<YearRow>,
     pub fold_stats: Vec<FoldStat>,
@@ -530,6 +574,9 @@ pub struct Ledger {
     /// 自学习闭环汇总（派生；t23）
     #[serde(default)]
     pub learn_summary: LearnSummary,
+    /// 结算口径版本（旧账本缺省为 0，低版本会在 `advance_with` 中重新结算）
+    #[serde(default)]
+    pub settle_version: u32,
 }
 
 impl Ledger {
@@ -560,6 +607,7 @@ impl Ledger {
             composite_predictions: Vec::new(),
             weights: Vec::new(),
             learn_summary: LearnSummary::default(),
+            settle_version: SETTLE_VERSION,
         }
     }
 }
@@ -584,6 +632,7 @@ pub fn ledger_changed(old: &Ledger, new: &Ledger) -> bool {
         || old.composite_predictions != new.composite_predictions
         || old.weights != new.weights
         || old.learn_summary != new.learn_summary
+        || old.settle_version != new.settle_version
     }
 
 // ---------------------------------------------------------------------------
@@ -1196,24 +1245,20 @@ fn settle_prediction(
     }
     let buy_date = calendar[buy_idx];
     let sell_date = calendar[sell_idx];
-    let bench_buy = index_close_on_or_before(md, BENCH_CODE, buy_date);
-    let bench_sell = index_close_on_or_before(md, BENCH_CODE, sell_date);
-    let bench_ret = match (bench_buy, bench_sell) {
-        (Some(a), Some(b)) if a > 0.0 => b / a - 1.0,
-        _ => 0.0,
-    };
 
     let is_cb = p.params.strategy == "cb_low";
     let mut results: Vec<PickResult> = Vec::with_capacity(p.picks.len());
-    let mut xs: Vec<f64> = Vec::new();
-    let mut ys: Vec<f64> = Vec::new();
-    let mut sum_ret = 0.0;
     let mut n_valid = 0usize;
     let mut n_tradable = 0usize;
-    let mut n_hit = 0usize;
+    // 可买可卖口径（主口径）与全部有报价口径（兜底，仅在没有任何可买可卖股票时使用）
+    let mut used = Bucket::default();
+    let mut fallback = Bucket::default();
+    let mut max_sell_used: Option<Date> = None;
+    let mut max_sell_all: Option<Date> = None;
     for pick in &p.picks {
         let mut ret: Option<f64> = None;
         let mut tradable = false;
+        let mut pick_sell = sell_date;
         if is_cb {
             if let Some(e) = ext {
                 let bo = e
@@ -1237,12 +1282,13 @@ fn settle_prediction(
         } else if let Some(id) = md.id_of(&pick.symbol) {
             if let Some(Some(s)) = md.series.get(id as usize) {
                 let buy_px = s.adj_open_at(buy_date);
-                let sell_px = s
-                    .adj_open_at(sell_date)
-                    .or_else(|| adj_close_on_or_before(s, sell_date));
-                if let (Some(b), Some(se)) = (buy_px, sell_px) {
+                // 卖出：开盘跌停/停牌顺延（最多 SELL_DELAY_MAX_DAYS 个交易日），无法买入（T+1 一字涨停）不成交
+                if let (Some(b), Some((sd, se))) =
+                    (buy_px, stock_sell(md, s, &pick.symbol, calendar, sell_idx))
+                {
                     if b > 0.0 && se > 0.0 {
                         ret = Some(se / b - 1.0);
+                        pick_sell = sd;
                         let limit_up = match s.open_at(buy_date) {
                             Some(px) => md.is_limit_up(&pick.symbol, buy_date, px),
                             None => true,
@@ -1255,15 +1301,19 @@ fn settle_prediction(
         let hit = ret.map(|v| v > 0.0);
         if let Some(v) = ret {
             n_valid += 1;
-            sum_ret += v;
-            if v > 0.0 {
-                n_hit += 1;
+            fallback.add(pick.score, v, hit.unwrap_or(false));
+            if max_sell_all.map(|d| pick_sell > d).unwrap_or(true) {
+                max_sell_all = Some(pick_sell);
             }
-            xs.push(pick.score);
-            ys.push(v);
         }
         if tradable {
             n_tradable += 1;
+            if let Some(v) = ret {
+                used.add(pick.score, v, hit.unwrap_or(false));
+                if max_sell_used.map(|d| pick_sell > d).unwrap_or(true) {
+                    max_sell_used = Some(pick_sell);
+                }
+            }
         }
         results.push(PickResult {
             symbol: pick.symbol.clone(),
@@ -1277,14 +1327,33 @@ fn settle_prediction(
         // 数据尚不足以结算（停牌等），保持 pending，等下一数据版本
         return None;
     }
-    let ret = sum_ret / n_valid as f64;
-    let hit_rate = n_hit as f64 / n_valid as f64;
-    let ic = spearman(&xs, &ys).map(fin);
+    let (bucket, actual_sell, n_used) = if used.n > 0 {
+        let n = used.n;
+        (used, max_sell_used.unwrap_or(sell_date), n)
+    } else {
+        // 全部不可买（如一字涨停）：退回全部有报价股票，避免永久 pending
+        let n = fallback.n;
+        (fallback, max_sell_all.unwrap_or(sell_date), n)
+    };
+    let bench_buy = index_close_on_or_before(md, BENCH_CODE, buy_date);
+    let bench_sell = index_close_on_or_before(md, BENCH_CODE, actual_sell);
+    let bench_ret = match (bench_buy, bench_sell) {
+        (Some(a), Some(b)) if a > 0.0 => b / a - 1.0,
+        _ => 0.0,
+    };
+    let ret = bucket.sum_ret / bucket.n as f64;
+    let hit_rate = bucket.n_hit as f64 / bucket.n as f64;
+    let ic = spearman(&bucket.xs, &bucket.ys).map(fin);
     let excess = ret - bench_ret;
+    let hold_days = calendar
+        .binary_search(&actual_sell)
+        .map(|i| i.saturating_sub(buy_idx))
+        .unwrap_or(r)
+        .max(1);
     Some(Settlement {
         buy_date: format_date(buy_date),
-        sell_date: format_date(sell_date),
-        hold_days: r,
+        sell_date: format_date(actual_sell),
+        hold_days,
         ret: fin(ret),
         bench_ret: fin(bench_ret),
         excess: fin(excess),
@@ -1293,10 +1362,73 @@ fn settle_prediction(
         n_picks: p.picks.len(),
         n_valid,
         n_tradable,
+        n_used,
         beat_bench: excess > 0.0,
         settled_at_data_date: format_date(last_date),
         picks: results,
     })
+}
+
+/// 一个聚合桶：可买可卖口径与兜底口径复用同一结构。
+#[derive(Default)]
+struct Bucket {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    sum_ret: f64,
+    n_hit: usize,
+    n: usize,
+}
+
+impl Bucket {
+    fn add(&mut self, score: f64, ret: f64, hit: bool) {
+        self.n += 1;
+        self.sum_ret += ret;
+        if hit {
+            self.n_hit += 1;
+        }
+        self.xs.push(score);
+        self.ys.push(ret);
+    }
+}
+
+/// 股票卖出：从 `sell_idx` 起顺延（开盘跌停或停牌当日无法卖出），最多 `SELL_DELAY_MAX_DAYS` 个交易日；
+/// 顺延窗口内仍无法卖出（且数据已完整覆盖窗口）则按窗口末交易日收盘估值。
+/// 数据尚未覆盖整个窗口且未卖出 → 返回 None（保持 pending，等下一数据版本）。
+fn stock_sell(
+    md: &MarketData,
+    s: &Series,
+    symbol: &str,
+    calendar: &[Date],
+    sell_idx: usize,
+) -> Option<(Date, f64)> {
+    let last_idx = calendar.len().checked_sub(1)?;
+    let want_idx = sell_idx.checked_add(SELL_DELAY_MAX_DAYS)?;
+    let cap_idx = want_idx.min(last_idx);
+    for k in sell_idx..=cap_idx {
+        let d = calendar[k];
+        let Some(raw) = s.open_at(d) else {
+            continue; // 停牌
+        };
+        if md.is_limit_down(symbol, d, raw) {
+            continue; // 跌停卖不出
+        }
+        if let Some(px) = s.adj_open_at(d).or_else(|| adj_close_on_or_before(s, d)) {
+            if px > 0.0 {
+                return Some((d, px));
+            }
+        }
+    }
+    if want_idx > last_idx {
+        // 数据还没覆盖到顺延窗口末端：等下一数据版本再结算
+        return None;
+    }
+    let d = calendar[cap_idx];
+    let px = adj_close_on_or_before(s, d)?;
+    if px > 0.0 {
+        Some((d, px))
+    } else {
+        None
+    }
 }
 
 /// 自学习权重更新所用的信号：`excess`（已结算超额）或 `ic`（已结算 IC）。
@@ -1378,6 +1510,19 @@ pub fn advance_with(
     };
     if cfg.include_ext && store.is_some() && ext_ctx.is_none() {
         progress("未找到扩展数据（B_all5 多因子 / 可转债），ball5 / cb_low 候选已跳过");
+    }
+
+    // 结算口径升级（t35）：旧账本按当前口径重新结算已有预测，并重建权重快照/资金池净值
+    if ledger.settle_version < SETTLE_VERSION {
+        let old = ledger.settle_version;
+        let (n, pending) = resettle_ledger(&mut ledger, md, &calendar, ext_ctx.as_ref(), last_date);
+        ledger.composite_predictions.clear();
+        ledger.pool_nav.clear();
+        ledger.settle_version = SETTLE_VERSION;
+        progress(&format!(
+            "结算口径升级 v{} → v{}：重新结算 {} 条预测（{} 条待定）",
+            old, SETTLE_VERSION, n, pending
+        ));
     }
 
     let existing_dates: HashSet<String> =
@@ -1821,7 +1966,7 @@ pub fn advance_with(
         if settled_learn > 0 {
             progress(&format!("结算自学习预测 {} 条", settled_learn));
         }
-        ledger.learn_summary = compute_learn_summary(&ledger, &arms);
+        ledger.learn_summary = compute_learn_summary(&ledger, &arms, Some(md), ext_ctx.as_ref());
     }
 
     // ---- 2.5) 资金池：更新生效参数、追加每日净值（append-only，只补新日期） ----
@@ -1831,8 +1976,74 @@ pub fn advance_with(
     append_pool_nav(&mut ledger);
 
     // ---- 3) 汇总（只读派生） ----
-    ledger.summary = compute_summary(&ledger);
+    ledger.summary = compute_summary_with(&ledger, Some(md), ext_ctx.as_ref());
     ledger
+}
+
+/// 结算口径升级（t35）：对旧账本按当前口径重新结算已有预测（T+1 可买/可卖约束、
+/// 卖出跌停/停牌顺延），并按重算后的观测与现有快照的 `as_of` 重建权重快照。
+/// 返回 (重算条数, 变回 pending 的条数)。
+fn resettle_ledger(
+    ledger: &mut Ledger,
+    md: &MarketData,
+    calendar: &[Date],
+    ext: Option<&ExtCtx>,
+    last_date: Date,
+) -> (usize, usize) {
+    let mut changed = 0usize;
+    let mut pending = 0usize;
+    for list in [
+        &mut ledger.predictions,
+        &mut ledger.learn_predictions,
+        &mut ledger.composite_predictions,
+    ] {
+        for p in list.iter_mut() {
+            if p.settlement.is_none() {
+                continue;
+            }
+            match settle_prediction(md, calendar, ext, p, last_date) {
+                Some(st) => {
+                    p.settlement = Some(st);
+                    p.status = "settled".into();
+                    changed += 1;
+                }
+                None => {
+                    p.settlement = None;
+                    p.status = "pending".into();
+                    pending += 1;
+                }
+            }
+        }
+    }
+    let arm_ids: Vec<String> = ledger
+        .weights
+        .first()
+        .map(|w| w.weights.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    if !arm_ids.is_empty() {
+        let mut obs: Vec<Obs> = Vec::new();
+        for p in &ledger.learn_predictions {
+            if let Some(st) = &p.settlement {
+                if let Some(sig) = learn_signal(st, &ledger.policy) {
+                    obs.push(Obs {
+                        arm_id: p.arm_id.clone(),
+                        sell_date: st.sell_date.clone(),
+                        signal: sig,
+                    });
+                }
+            }
+        }
+        let policy = ledger.policy.clone();
+        let mut rebuilt: Vec<WeightSnapshot> = Vec::new();
+        for old in ledger.weights.iter() {
+            let snap = update_weights(rebuilt.last(), &arm_ids, &obs, &policy, &old.as_of);
+            if rebuilt.is_empty() || snap.changed {
+                rebuilt.push(snap);
+            }
+        }
+        ledger.weights = rebuilt;
+    }
+    (changed, pending)
 }
 
 /// 从已结算预测重建样本外净值序列，并把尚未记录的日期追加到 `pool_nav`。
@@ -1885,6 +2096,7 @@ fn append_pool_nav(ledger: &mut Ledger) {
 #[derive(Default)]
 struct YearAcc {
     nav: f64,
+    net_nav: f64,
     bench_nav: f64,
     hit_sum: f64,
     n: usize,
@@ -1896,6 +2108,7 @@ impl YearAcc {
     fn new() -> Self {
         Self {
             nav: 1.0,
+            net_nav: 1.0,
             bench_nav: 1.0,
             hit_sum: 0.0,
             n: 0,
@@ -1929,7 +2142,19 @@ fn fold_empty_stat(f: &FoldRecord) -> FoldStat {
 }
 
 /// 由账本中的历史记录派生汇总（OOS 拼接曲线、逐折/逐年度表、平均命中率/IC、参数演化）。
+///
+/// 不带行情数据时无法重算折边界重叠期的截断收益，退化为「跳过与下一期重叠的周期」。
 pub fn compute_summary(ledger: &Ledger) -> WfSummary {
+    compute_summary_with(ledger, None, None)
+}
+
+/// 同 [`compute_summary`]，但可带行情/扩展数据：折边界重叠的周期按下一期买入日截断后重算收益
+/// （t20 口径），并输出扣费净口径指标与净值。
+pub fn compute_summary_with(
+    ledger: &Ledger,
+    md: Option<&MarketData>,
+    ext: Option<&ExtCtx>,
+) -> WfSummary {
     let mut s = WfSummary::default();
     s.n_folds = ledger.folds.len();
     s.n_predictions = ledger.predictions.len();
@@ -1965,13 +2190,26 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         return s;
     }
 
+    // ---- 逐期有效收益（折边界/折内持仓重叠截断到下一期买入日，避免重叠区间复利两次） ----
+    let (eff, n_trunc) = effective_periods(md, ext, &settled);
+
+    // 费用口径（与 t20 去重口径一致：买入侧 佣金+过户费+滑点，卖出侧再加印花税）
+    let cfg = &ledger.config;
+    let slip = cfg.slippage_bps / 10000.0;
+    let cost_buy = cfg.commission_rate + cfg.transfer_fee_rate + slip;
+    let cost_sell = cfg.commission_rate + cfg.stamp_duty_rate + cfg.transfer_fee_rate + slip;
+
     let mut nav = 1.0_f64;
     let mut bnav = 1.0_f64;
+    let mut net_nav = 1.0_f64;
     let mut excess_wins = 0usize;
     let mut hit_sum = 0.0;
     let mut ic_sum = 0.0;
     let mut ic_n = 0usize;
     let mut years: BTreeMap<i32, YearAcc> = BTreeMap::new();
+    let mut n_periods = 0usize;
+    let mut turn_sum = 0.0;
+    let mut prev_w: HashMap<String, f64> = HashMap::new();
 
     let first_buy = settled[0]
         .settlement
@@ -1983,62 +2221,96 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         date: first_buy.clone(),
         nav: 1.0,
         bench_nav: 1.0,
+        net_nav: 1.0,
     });
     let mut curve_dates: Vec<Date> = Vec::new();
     let mut curve_nav: Vec<f64> = Vec::new();
     let mut curve_bench: Vec<f64> = Vec::new();
+    let mut curve_net: Vec<f64> = Vec::new();
     if let Some(d) = parse_date(&first_buy) {
         curve_dates.push(d);
         curve_nav.push(1.0);
         curve_bench.push(1.0);
+        curve_net.push(1.0);
     }
 
-    for p in &settled {
-        let Some(st) = p.settlement.as_ref() else {
+    for i in 0..settled.len() {
+        let Some(e) = eff[i].as_ref() else {
             continue;
         };
-        nav *= 1.0 + st.ret;
-        bnav *= 1.0 + st.bench_ret;
+        let p = settled[i];
+        let st = p.settlement.as_ref().unwrap();
+        let eff_sell = e.eff_sell.clone();
+        let r_g = e.r_g;
+        let r_b = e.r_b;
+        let hit = e.hit;
+        let ic = e.ic;
+        let beat = e.beat;
+        // ---- 换手与费用（等价 t20 口径：权重按等权名单，turn = 0.5·Σ|Δw|，首期 turn = 1） ----
+        let w: HashMap<String, f64> = pick_weights(st);
+        let turn = if prev_w.is_empty() {
+            1.0
+        } else {
+            let mut keys: HashSet<&String> = HashSet::new();
+            keys.extend(w.keys());
+            keys.extend(prev_w.keys());
+            let mut diff = 0.0;
+            for k in keys {
+                diff += (w.get(k).copied().unwrap_or(0.0)
+                    - prev_w.get(k).copied().unwrap_or(0.0))
+                .abs();
+            }
+            0.5 * diff
+        };
+        prev_w = w;
+        let cost = turn * (cost_buy + cost_sell);
+        let r_n = (1.0 + r_g) * (1.0 - cost) - 1.0;
+        turn_sum += turn;
+        n_periods += 1;
+
+        nav *= 1.0 + r_g;
+        bnav *= 1.0 + r_b;
+        net_nav *= 1.0 + r_n;
         s.curve.push(CurvePoint {
-            date: st.sell_date.clone(),
+            date: eff_sell.clone(),
             nav: fin(nav),
             bench_nav: fin(bnav),
+            net_nav: fin(net_nav),
         });
-        if let Some(d) = parse_date(&st.sell_date) {
+        if let Some(d) = parse_date(&eff_sell) {
             curve_dates.push(d);
             curve_nav.push(fin(nav));
             curve_bench.push(fin(bnav));
+            curve_net.push(fin(net_nav));
         }
-        if st.beat_bench {
+        if beat {
             excess_wins += 1;
         }
-        hit_sum += st.hit_rate;
-        if let Some(ic) = st.ic {
-            ic_sum += ic;
+        hit_sum += hit;
+        if let Some(x) = ic {
+            ic_sum += x;
             ic_n += 1;
         }
-        let year = st
-            .sell_date
+        let year = eff_sell
             .get(0..4)
             .and_then(|x| x.parse::<i32>().ok())
             .unwrap_or(0);
         let acc = years.entry(year).or_insert_with(YearAcc::new);
-        acc.nav *= 1.0 + st.ret;
-        acc.bench_nav *= 1.0 + st.bench_ret;
-        acc.hit_sum += st.hit_rate;
+        acc.nav *= 1.0 + r_g;
+        acc.net_nav *= 1.0 + r_n;
+        acc.bench_nav *= 1.0 + r_b;
+        acc.hit_sum += hit;
         acc.n += 1;
-        if let Some(ic) = st.ic {
-            acc.ic_sum += ic;
+        if let Some(x) = ic {
+            acc.ic_sum += x;
             acc.ic_n += 1;
         }
     }
-    s.oos_end = settled
-        .last()
-        .and_then(|p| p.settlement.as_ref())
-        .map(|x| x.sell_date.clone());
+    s.oos_end = s.curve.last().map(|c| c.date.clone());
 
     let cm = period_metrics(&curve_dates, &curve_nav);
     let bm = period_metrics(&curve_dates, &curve_bench);
+    let nm = period_metrics(&curve_dates, &curve_net);
     s.total_return = fin(cm.total_return);
     s.cagr = fin(cm.cagr);
     s.sharpe = fin(cm.sharpe);
@@ -2048,8 +2320,31 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
     s.bench_cagr = fin(bm.cagr);
     s.excess_total = fin(cm.total_return - bm.total_return);
     s.excess_cagr = fin(cm.cagr - bm.cagr);
-    s.beat_rate = fin(excess_wins as f64 / settled.len() as f64);
-    s.avg_hit_rate = fin(hit_sum / settled.len() as f64);
+    s.net_total_return = fin(nm.total_return);
+    s.net_cagr = fin(nm.cagr);
+    s.net_sharpe = fin(nm.sharpe);
+    s.net_max_drawdown = fin(nm.max_drawdown);
+    s.net_calmar = fin(nm.calmar);
+    s.net_excess_total = fin(nm.total_return - bm.total_return);
+    s.net_excess_cagr = fin(nm.cagr - bm.cagr);
+    s.fee_drag_cagr = fin(cm.cagr - nm.cagr);
+    s.avg_turnover = fin(if n_periods > 0 {
+        turn_sum / n_periods as f64
+    } else {
+        0.0
+    });
+    s.n_periods = n_periods;
+    s.n_overlap_truncated = n_trunc;
+    s.beat_rate = fin(if n_periods > 0 {
+        excess_wins as f64 / n_periods as f64
+    } else {
+        0.0
+    });
+    s.avg_hit_rate = fin(if n_periods > 0 {
+        hit_sum / n_periods as f64
+    } else {
+        0.0
+    });
     s.avg_ic = if ic_n > 0 {
         Some(fin(ic_sum / ic_n as f64))
     } else {
@@ -2062,6 +2357,8 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
             ret: fin(acc.nav - 1.0),
             bench_ret: fin(acc.bench_nav - 1.0),
             excess: fin(acc.nav - acc.bench_nav),
+            net_ret: fin(acc.net_nav - 1.0),
+            net_excess: fin(acc.net_nav - acc.bench_nav),
             hit_rate: fin(acc.hit_sum / acc.n.max(1) as f64),
             ic: if acc.ic_n > 0 {
                 Some(fin(acc.ic_sum / acc.ic_n as f64))
@@ -2095,11 +2392,17 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         let mut fdates: Vec<Date> = Vec::new();
         let mut fnavs: Vec<f64> = Vec::new();
         let mut fbenches: Vec<f64> = Vec::new();
-        // 曲线起点：该折第一笔预测的买入日、净值 1.0（否则首笔收益会被漏算）
-        if let Some(d) = preds
+        // 逐折统计与 OOS 曲线共用同一套「有效周期」（重叠期已截断/跳过），不再重复复利
+        let fold_first_buy = settled
             .iter()
-            .find_map(|p| p.settlement.as_ref().and_then(|st| parse_date(&st.buy_date)))
-        {
+            .enumerate()
+            .find(|(i, p)| p.fold_id == f.fold_id && eff[*i].is_some())
+            .and_then(|(_, p)| {
+                p.settlement
+                    .as_ref()
+                    .and_then(|st| parse_date(&st.buy_date))
+            });
+        if let Some(d) = fold_first_buy {
             fdates.push(d);
             fnavs.push(1.0);
             fbenches.push(1.0);
@@ -2108,25 +2411,30 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
         let mut fic_sum = 0.0;
         let mut fic_n = 0usize;
         let mut wins = 0usize;
-        for p in &preds {
-            let Some(st) = p.settlement.as_ref() else {
+        let mut fcount = 0usize;
+        for (i, p) in settled.iter().enumerate() {
+            if p.fold_id != f.fold_id {
+                continue;
+            }
+            let Some(e) = eff[i].as_ref() else {
                 continue;
             };
-            fnav *= 1.0 + st.ret;
-            fbnav *= 1.0 + st.bench_ret;
-            if let Some(d) = parse_date(&st.sell_date) {
+            fnav *= 1.0 + e.r_g;
+            fbnav *= 1.0 + e.r_b;
+            if let Some(d) = parse_date(&e.eff_sell) {
                 fdates.push(d);
                 fnavs.push(fin(fnav));
                 fbenches.push(fin(fbnav));
             }
-            fh += st.hit_rate;
-            if let Some(ic) = st.ic {
+            fh += e.hit;
+            if let Some(ic) = e.ic {
                 fic_sum += ic;
                 fic_n += 1;
             }
-            if st.beat_bench {
+            if e.beat {
                 wins += 1;
             }
+            fcount += 1;
         }
         let fm = period_metrics(&fdates, &fnavs);
         let fb = period_metrics(&fdates, &fbenches);
@@ -2148,17 +2456,192 @@ pub fn compute_summary(ledger: &Ledger) -> WfSummary {
             max_drawdown: fin(fm.max_drawdown),
             bench_return,
             excess,
-            hit_rate: fin(fh / n_settled as f64),
+            hit_rate: fin(fh / fcount.max(1) as f64),
             ic: if fic_n > 0 {
                 Some(fin(fic_sum / fic_n as f64))
             } else {
                 None
             },
             beat_bench: excess > 0.0,
-            beat_rate: fin(wins as f64 / n_settled as f64),
+            beat_rate: fin(wins as f64 / fcount.max(1) as f64),
         });
     }
     s
+}
+
+/// 一期预测的等权名单权重（可买可卖股票优先；没有时退回全部名单）。
+fn pick_weights(st: &Settlement) -> HashMap<String, f64> {
+    let used: Vec<&PickResult> = st
+        .picks
+        .iter()
+        .filter(|x| x.tradable && x.ret.is_some())
+        .collect();
+    let src: Vec<&PickResult> = if used.is_empty() {
+        st.picks.iter().collect()
+    } else {
+        used
+    };
+    if src.is_empty() {
+        return HashMap::new();
+    }
+    let w = 1.0 / src.len() as f64;
+    src.iter().map(|x| (x.symbol.clone(), w)).collect()
+}
+
+/// 折边界重叠期按截断日重算的组合/基准收益、命中率与 IC。
+struct Recomp {
+    ret: f64,
+    bench_ret: f64,
+    hit_rate: f64,
+    ic: Option<f64>,
+}
+
+/// 把一期预测的持有期截断到 `trunc` 日（以 `trunc` 日开盘卖出，无开盘价则用当日收盘），
+/// 重新计算组合收益（可买可卖股票口径）、基准收益、命中率与 Spearman IC。
+fn recompute_period_until(
+    md: &MarketData,
+    ext: Option<&ExtCtx>,
+    st: &Settlement,
+    params: &Candidate,
+    buy_date: Date,
+    trunc: Date,
+) -> Option<Recomp> {
+    let is_cb = params.strategy == "cb_low";
+    let mut used = Bucket::default();
+    let mut fallback = Bucket::default();
+    for pick in &st.picks {
+        let mut ret: Option<f64> = None;
+        let mut tradable = false;
+        if is_cb {
+            if let Some(e) = ext {
+                let bo = e
+                    .cb_rows
+                    .get(&buy_date)
+                    .and_then(|m| m.get(&pick.symbol))
+                    .copied();
+                let so = e
+                    .cb_rows
+                    .get(&trunc)
+                    .and_then(|m| m.get(&pick.symbol))
+                    .copied();
+                if let (Some((bo, _, _)), Some((so, sc, _))) = (bo, so) {
+                    let sell_px = if so > 0.0 { so } else { sc };
+                    if bo > 0.0 && sell_px > 0.0 {
+                        ret = Some(sell_px / bo - 1.0);
+                        tradable = true;
+                    }
+                }
+            }
+        } else if let Some(id) = md.id_of(&pick.symbol) {
+            if let Some(Some(s)) = md.series.get(id as usize) {
+                let buy_px = s.adj_open_at(buy_date);
+                let sell_px = s
+                    .adj_open_at(trunc)
+                    .or_else(|| adj_close_on_or_before(s, trunc));
+                if let (Some(b), Some(se)) = (buy_px, sell_px) {
+                    if b > 0.0 && se > 0.0 {
+                        ret = Some(se / b - 1.0);
+                        let limit_up = match s.open_at(buy_date) {
+                            Some(px) => md.is_limit_up(&pick.symbol, buy_date, px),
+                            None => true,
+                        };
+                        tradable = !limit_up;
+                    }
+                }
+            }
+        }
+        if let Some(v) = ret {
+            fallback.add(pick.score, v, v > 0.0);
+            if tradable {
+                used.add(pick.score, v, v > 0.0);
+            }
+        }
+    }
+    let b = if used.n > 0 { used } else { fallback };
+    if b.n == 0 {
+        return None;
+    }
+    let bench_buy = index_close_on_or_before(md, BENCH_CODE, buy_date);
+    let bench_sell = index_close_on_or_before(md, BENCH_CODE, trunc);
+    let bench_ret = match (bench_buy, bench_sell) {
+        (Some(a), Some(x)) if a > 0.0 => x / a - 1.0,
+        _ => 0.0,
+    };
+    Some(Recomp {
+        ret: fin(b.sum_ret / b.n as f64),
+        bench_ret: fin(bench_ret),
+        hit_rate: fin(b.n_hit as f64 / b.n as f64),
+        ic: spearman(&b.xs, &b.ys).map(fin),
+    })
+}
+
+/// 单期有效收益（t35：持仓重叠时截断到下一期买入日，避免重叠区间被复利两次）。
+struct EffPeriod {
+    eff_sell: String,
+    r_g: f64,
+    r_b: f64,
+    hit: f64,
+    ic: Option<f64>,
+    beat: bool,
+}
+
+/// 对一组按 `predict_date` 升序、已结算的预测逐期计算有效收益：
+/// 若下一期买入日早于本期卖出日（折边界重叠、或跌停/停牌顺延导致的重叠），把本期
+/// 卖出日截断到下一期买入日重算（需要行情数据）；无法重算（无行情数据）的周期返回
+/// `None`（跳过，下一期已覆盖同一时段）。返回 `(有效周期列表, 被截断的周期数)`。
+fn effective_periods(
+    md: Option<&MarketData>,
+    ext: Option<&ExtCtx>,
+    preds: &[&Prediction],
+) -> (Vec<Option<EffPeriod>>, usize) {
+    let mut n_trunc = 0usize;
+    let mut eff: Vec<Option<EffPeriod>> = Vec::with_capacity(preds.len());
+    for i in 0..preds.len() {
+        let p = preds[i];
+        let Some(st) = p.settlement.as_ref() else {
+            eff.push(None);
+            continue;
+        };
+        let mut e = EffPeriod {
+            eff_sell: st.sell_date.clone(),
+            r_g: st.ret,
+            r_b: st.bench_ret,
+            hit: st.hit_rate,
+            ic: st.ic,
+            beat: st.beat_bench,
+        };
+        let next_buy = preds
+            .get(i + 1)
+            .and_then(|np| np.settlement.as_ref())
+            .map(|x| x.buy_date.clone());
+        if let Some(nb) = next_buy.as_ref() {
+            if nb.as_str() < st.sell_date.as_str() {
+                let rec = match (md, parse_date(&st.buy_date), parse_date(nb)) {
+                    (Some(m), Some(buy), Some(trunc)) => {
+                        recompute_period_until(m, ext, st, &p.params, buy, trunc)
+                    }
+                    _ => None,
+                };
+                match rec {
+                    Some(x) => {
+                        e.eff_sell = nb.clone();
+                        e.r_g = x.ret;
+                        e.r_b = x.bench_ret;
+                        e.hit = x.hit_rate;
+                        e.ic = x.ic;
+                        e.beat = e.r_g > e.r_b;
+                        n_trunc += 1;
+                    }
+                    None => {
+                        eff.push(None);
+                        continue;
+                    }
+                }
+            }
+        }
+        eff.push(Some(e));
+    }
+    (eff, n_trunc)
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,7 +2688,12 @@ impl LearnYearAcc {
 ///   （见 [`crate::selflearn::update_weights`]）。
 /// * **逐臂表现**：各臂自己的 top N 预测结算（权重学习的观测来源）。
 /// * 平均命中率 / 平均 IC / 胜基准比例取自学习组合（共识）的已结算预测。
-pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary {
+pub fn compute_learn_summary(
+    ledger: &Ledger,
+    arms: &[LearnArm],
+    md: Option<&MarketData>,
+    ext: Option<&ExtCtx>,
+) -> LearnSummary {
     let mut s = LearnSummary::default();
     s.policy = ledger.policy.clone();
     s.n_arms = arms.len();
@@ -2243,37 +2731,45 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
     s.n_composite = comp.len();
     s.n_composite_settled = comp.iter().filter(|p| p.settlement.is_some()).count();
     s.n_composite_pending = s.n_composite - s.n_composite_settled;
-    let eq_map: HashMap<&str, &Settlement> = ledger
+    // t35：composite 周期同样可能因跌停/停牌顺延而重叠 → 截断到下一期买入日（与折口径一致）。
+    let comp_settled_preds: Vec<&Prediction> = comp
+        .iter()
+        .filter(|p| p.settlement.is_some())
+        .copied()
+        .collect();
+    let (comp_eff, _n_comp_trunc) = effective_periods(md, ext, &comp_settled_preds);
+    let mut eq_preds: Vec<&Prediction> = ledger
         .composite_predictions
         .iter()
-        .filter(|p| p.arm_id == COMPOSITE_ARM_EQUAL)
-        .filter_map(|p| {
-            p.settlement
-                .as_ref()
-                .map(|st| (p.predict_date.as_str(), st))
-        })
+        .filter(|p| p.arm_id == COMPOSITE_ARM_EQUAL && p.settlement.is_some())
         .collect();
-    let comp_settled: Vec<(&str, &Settlement)> = comp
+    eq_preds.sort_by(|a, b| a.predict_date.cmp(&b.predict_date));
+    let (eq_eff, _) = effective_periods(md, ext, &eq_preds);
+    let eq_map: HashMap<&str, &EffPeriod> = eq_preds
         .iter()
-        .filter_map(|p| {
-            p.settlement
-                .as_ref()
-                .map(|st| (p.predict_date.as_str(), st))
-        })
+        .zip(eq_eff.iter())
+        .filter_map(|(p, e)| e.as_ref().map(|x| (p.predict_date.as_str(), x)))
+        .collect();
+    let comp_settled: Vec<(&Prediction, &EffPeriod)> = comp_settled_preds
+        .iter()
+        .zip(comp_eff.iter())
+        .filter_map(|(p, e)| e.as_ref().map(|x| (*p, x)))
         .collect();
 
-    if let Some((first_date, _)) = comp_settled.first() {
-        let first_date = first_date.to_string();
+    if let Some((first_pred, _)) = comp_settled.first() {
+        let first_date = first_pred.predict_date.clone();
         s.oos_start = Some(first_date.clone());
         s.curve.push(CurvePoint {
             date: first_date.clone(),
             nav: 1.0,
             bench_nav: 1.0,
+            net_nav: 0.0,
         });
         s.equal_curve.push(CurvePoint {
             date: first_date.clone(),
             nav: 1.0,
             bench_nav: 1.0,
+            net_nav: 0.0,
         });
         let mut curve_dates: Vec<Date> = Vec::new();
         let mut curve_nav: Vec<f64> = Vec::new();
@@ -2294,10 +2790,11 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
         let mut ic_sum = 0.0_f64;
         let mut ic_n = 0usize;
         let mut wins = 0usize;
-        for (date, st) in &comp_settled {
-            let r = st.ret;
-            let br = st.bench_ret;
-            let er = eq_map.get(date).map(|e| e.ret).unwrap_or(r);
+        for (p, e) in &comp_settled {
+            let date = &p.predict_date;
+            let r = e.r_g;
+            let br = e.r_b;
+            let er = eq_map.get(date.as_str()).map(|x| x.r_g).unwrap_or(r);
             nav *= 1.0 + r;
             bnav *= 1.0 + br;
             eq_nav *= 1.0 + er;
@@ -2305,11 +2802,13 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
                 date: date.to_string(),
                 nav: fin(nav),
                 bench_nav: fin(bnav),
+                net_nav: 0.0,
             });
             s.equal_curve.push(CurvePoint {
                 date: date.to_string(),
                 nav: fin(eq_nav),
                 bench_nav: fin(bnav),
+                net_nav: 0.0,
             });
             if let Some(d) = parse_date(date) {
                 curve_dates.push(d);
@@ -2318,12 +2817,12 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
                 curve_eq.push(fin(eq_nav));
             }
             last_date = date.to_string();
-            hit_sum += st.hit_rate;
-            if let Some(ic) = st.ic {
+            hit_sum += e.hit;
+            if let Some(ic) = e.ic {
                 ic_sum += ic;
                 ic_n += 1;
             }
-            if st.beat_bench {
+            if e.beat {
                 wins += 1;
             }
             let year = date
@@ -2335,13 +2834,13 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
             acc.equal_nav *= 1.0 + er;
             acc.bench_nav *= 1.0 + br;
             acc.pred_n += 1;
-            acc.hit_sum += st.hit_rate;
+            acc.hit_sum += e.hit;
             acc.hit_n += 1;
-            if let Some(ic) = st.ic {
+            if let Some(ic) = e.ic {
                 acc.ic_sum += ic;
                 acc.ic_n += 1;
             }
-            if st.beat_bench {
+            if e.beat {
                 acc.beat_n += 1;
             }
         }
@@ -2393,14 +2892,10 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
 
         // ---- 逐折：学习组合 vs 等权基线 vs 沪深300 ----
         for f in &ledger.folds {
-            let fs_settled: Vec<(&str, &Settlement)> = comp
+            let fs_settled: Vec<(&str, &EffPeriod)> = comp_settled
                 .iter()
-                .filter(|p| p.fold_id == f.fold_id)
-                .filter_map(|p| {
-                    p.settlement
-                        .as_ref()
-                        .map(|st| (p.predict_date.as_str(), st))
-                })
+                .filter(|(p, _)| p.fold_id == f.fold_id)
+                .map(|(p, e)| (p.predict_date.as_str(), *e))
                 .collect();
             let mut fs = LearnFoldStat {
                 fold_id: f.fold_id,
@@ -2438,10 +2933,10 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
             let mut fic = 0.0_f64;
             let mut ficn = 0usize;
             let mut fwins = 0usize;
-            for (date, st) in &fs_settled {
-                let er = eq_map.get(date).map(|e| e.ret).unwrap_or(st.ret);
-                fnav *= 1.0 + st.ret;
-                fbnav *= 1.0 + st.bench_ret;
+            for (date, e) in &fs_settled {
+                let er = eq_map.get(date).map(|x| x.r_g).unwrap_or(e.r_g);
+                fnav *= 1.0 + e.r_g;
+                fbnav *= 1.0 + e.r_b;
                 feq *= 1.0 + er;
                 if let Some(d) = parse_date(date) {
                     fdates.push(d);
@@ -2449,12 +2944,12 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
                     fbn.push(fin(fbnav));
                     feqv.push(fin(feq));
                 }
-                fh += st.hit_rate;
-                if let Some(ic) = st.ic {
+                fh += e.hit;
+                if let Some(ic) = e.ic {
                     fic += ic;
                     ficn += 1;
                 }
-                if st.beat_bench {
+                if e.beat {
                     fwins += 1;
                 }
             }
@@ -2513,6 +3008,8 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
             }
         }
         if !ps.is_empty() {
+            // t35：逐臂周期同样做重叠截断（与折/学习组合口径一致）。
+            let (peff, _) = effective_periods(md, ext, &ps);
             let mut adates: Vec<Date> = Vec::new();
             let mut anavs: Vec<f64> = Vec::new();
             let mut anav = 1.0_f64;
@@ -2526,28 +3023,30 @@ pub fn compute_learn_summary(ledger: &Ledger, arms: &[LearnArm]) -> LearnSummary
             let mut ic_s = 0.0;
             let mut ic_n = 0usize;
             let mut wins = 0usize;
-            for p in &ps {
-                let Some(st) = p.settlement.as_ref() else {
+            let mut n_used = 0usize;
+            for (p, e) in ps.iter().zip(peff.iter()) {
+                let Some(e) = e.as_ref() else {
                     continue;
                 };
-                anav *= 1.0 + st.ret;
+                n_used += 1;
+                anav *= 1.0 + e.r_g;
                 if let Some(d) = parse_date(&p.predict_date) {
                     adates.push(d);
                     anavs.push(fin(anav));
                 }
-                sum_ret += st.ret;
-                sum_ex += st.excess;
-                sum_h += st.hit_rate;
-                if let Some(ic) = st.ic {
+                sum_ret += e.r_g;
+                sum_ex += e.r_g - e.r_b;
+                sum_h += e.hit;
+                if let Some(ic) = e.ic {
                     ic_s += ic;
                     ic_n += 1;
                 }
-                if st.beat_bench {
+                if e.beat {
                     wins += 1;
                 }
             }
             let am = period_metrics(&adates, &anavs);
-            let n = ps.len() as f64;
+            let n = n_used.max(1) as f64;
             ap.total_return = fin(am.total_return);
             ap.cagr = fin(am.cagr);
             ap.sharpe = fin(am.sharpe);
@@ -2714,11 +3213,13 @@ mod tests {
             date: "2014-01-10".into(),
             nav: 1.0522476419925781,
             bench_nav: 0.9624896159777963,
+            net_nav: 0.0,
         });
         l.summary.curve.push(CurvePoint {
             date: "2026-12-17".into(),
             nav: 2.397607758992394,
             bench_nav: 1.8470747920722976,
+            net_nav: 0.0,
         });
         let txt = serde_json::to_string_pretty(&l).unwrap();
         let back: Ledger = serde_json::from_str(&txt).unwrap();
@@ -2756,6 +3257,7 @@ mod tests {
                 n_picks: 20,
                 n_valid: 20,
                 n_tradable: 20,
+                n_used: 20,
                 beat_bench: ret > bench,
                 settled_at_data_date: "2020-01-13".into(),
                 picks: vec![],
@@ -2783,7 +3285,7 @@ mod tests {
             mk_c(COMPOSITE_ARM_POLICY, 0.06, 0.02, 0.55, 0.20),
             mk_c(COMPOSITE_ARM_EQUAL, 0.06, 0.02, 0.55, 0.20),
         ];
-        let s = compute_learn_summary(&l, &arms);
+        let s = compute_learn_summary(&l, &arms, None, None);
         assert_eq!(s.policy, WeightPolicy::Equal);
         assert_eq!(s.n_arms, arms.len());
         assert_eq!(s.n_settled, 2);
@@ -2824,4 +3326,218 @@ mod tests {
         assert!((z[2] - z[1]).abs() < 1e-12);
         assert!((z[3] - (0.25 - 0.5) / 0.2887).abs() < 1e-12);
     }
+
+    // ---- t35：折边界重叠去重 + 净口径 + T+1 可买/可卖约束 ----
+
+    fn dt(s: &str) -> Date {
+        parse_date(s).unwrap()
+    }
+
+    /// 合成行情：10 个交易日、2 只股票（AAA 每日 +1 元，BBB 每日 −1 元，前复权价=原始价）、
+    /// 沪深 300 每日 +1%。无涨跌停约束（由测试自行插入）。
+    fn build_overlap_md() -> (MarketData, Vec<Date>) {
+        let cal: Vec<Date> = [
+            "2023-12-25",
+            "2023-12-26",
+            "2023-12-27",
+            "2023-12-28",
+            "2023-12-29",
+            "2024-01-02",
+            "2024-01-03",
+            "2024-01-04",
+            "2024-01-05",
+            "2024-01-08",
+        ]
+        .iter()
+        .map(|s| dt(s))
+        .collect();
+        let mk = |base: f64, step: f64| -> Series {
+            let mut s = Series::default();
+            for (i, &d) in cal.iter().enumerate() {
+                let px = base + step * i as f64;
+                s.dates.push(d);
+                s.open.push(px);
+                s.high.push(px);
+                s.low.push(px);
+                s.close.push(px);
+                s.volume.push(1e6);
+                s.amount.push(1e8);
+                s.adj_open.push(px);
+                s.adj_close.push(px);
+            }
+            s
+        };
+        let mut day_symbols: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
+        for &d in &cal {
+            day_symbols.insert(d, vec![0, 1]);
+        }
+        let mut idx = Vec::new();
+        let mut lvl = 1000.0;
+        for &d in &cal {
+            idx.push((d, lvl));
+            lvl *= 1.01;
+        }
+        let md = MarketData {
+            symbols: vec!["AAA".into(), "BBB".into()],
+            symbol_id: [("AAA".to_string(), 0u32), ("BBB".to_string(), 1u32)]
+                .into_iter()
+                .collect(),
+            series: vec![Some(mk(10.0, 1.0)), Some(mk(20.0, -1.0))],
+            day_symbols,
+            limits: crate::market::FastMap::default(),
+            st: HashMap::new(),
+            mv: crate::market::FastMap::default(),
+            list_dates: HashMap::new(),
+            adj: HashMap::new(),
+            index: [("000300.SH".to_string(), idx)].into_iter().collect(),
+        };
+        (md, cal)
+    }
+
+    fn overlap_pred(fold_id: usize, predict: &str, rebalance: usize) -> Prediction {
+        Prediction {
+            pool_id: "walkforward".into(),
+            predict_date: predict.into(),
+            data_cutoff: predict.into(),
+            fold_id,
+            params: Candidate {
+                strategy: "microcap".into(),
+                lookback: 60,
+                top: 2,
+                rebalance,
+            },
+            picks: vec![
+                Pick {
+                    rank: 1,
+                    symbol: "AAA".into(),
+                    score: 1.0,
+                    weight: 0.5,
+                },
+                Pick {
+                    rank: 2,
+                    symbol: "BBB".into(),
+                    score: 0.5,
+                    weight: 0.5,
+                },
+            ],
+            status: "pending".into(),
+            settlement: None,
+            arm_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn oos_curve_dedups_fold_boundary_overlap_and_reports_net() {
+        let (md, cal) = build_overlap_md();
+        let last = *cal.last().unwrap();
+        // 折 1：predict 2023-12-26（T+1 买入 12-27），rebalance=5 → 名义卖出 2024-01-04
+        // 折 2：predict 2024-01-02（T+1 买入 01-03），rebalance=2 → 卖出 2024-01-05
+        // → 折 2 买入日 01-03 早于折 1 卖出日 01-04：折 1 必须截断到 01-03 开盘，避免重叠区间复利两次
+        let mut p1 = overlap_pred(1, "2023-12-26", 5);
+        let mut p2 = overlap_pred(2, "2024-01-02", 2);
+        p1.settlement = settle_prediction(&md, &cal, None, &p1, last);
+        p2.settlement = settle_prediction(&md, &cal, None, &p2, last);
+        let st1 = p1.settlement.clone().expect("p1 settled");
+        let st2 = p2.settlement.clone().expect("p2 settled");
+        assert_eq!(st1.buy_date, "2023-12-27");
+        assert_eq!(st1.sell_date, "2024-01-04");
+        assert_eq!(st2.buy_date, "2024-01-03");
+        assert_eq!(st2.sell_date, "2024-01-05");
+        assert!((st1.ret - (17.0 / 12.0 - 1.0 + 13.0 / 18.0 - 1.0) / 2.0).abs() < 1e-12);
+
+        let cfg = WfConfig::default();
+        let mut l = Ledger::new(&cfg, &DataVersion::default());
+        l.predictions = vec![p1.clone(), p2.clone()];
+
+        let s = compute_summary_with(&l, Some(&md), None);
+        // 截断后的两期收益：折 1 = 12-27 开盘 → 01-03 开盘（AAA 16/12-1、BBB 14/18-1）
+        let r1: f64 = ((16.0 / 12.0 - 1.0) + (14.0 / 18.0 - 1.0)) / 2.0; // 1/18
+        let r2: f64 = ((18.0 / 16.0 - 1.0) + (12.0 / 14.0 - 1.0)) / 2.0; // -1/112
+        assert!((r1 - 1.0 / 18.0).abs() < 1e-12);
+        assert!((r2 + 1.0 / 112.0).abs() < 1e-12);
+        let b1 = 1.01_f64.powi(4) - 1.0;
+        let b2 = 1.01_f64.powi(2) - 1.0;
+        let cost: f64 = 0.0003 + 0.00001 + 0.0005 + 0.0003 + 0.0005 + 0.00001 + 0.0005; // 0.00212
+        assert!((cost - 0.00212).abs() < 1e-12);
+        let gross = (1.0 + r1) * (1.0 + r2) - 1.0;
+        let net = (1.0 + r1) * (1.0 - cost) * (1.0 + r2) - 1.0;
+        let bench = (1.0 + b1) * (1.0 + b2) - 1.0;
+
+        assert_eq!(s.n_settled, 2);
+        assert_eq!(s.n_periods, 2, "两期都计入 OOS");
+        assert_eq!(s.n_overlap_truncated, 1, "折边界重叠期被截断 1 次");
+        // 曲线：起点（首期买入日）+ 截断日 01-03 + 第二期卖出日 01-05（不是 01-04）
+        assert_eq!(s.curve.len(), 3);
+        assert_eq!(s.curve[0].date, "2023-12-27");
+        assert_eq!(s.curve[1].date, "2024-01-03");
+        assert_eq!(s.curve[2].date, "2024-01-05");
+        assert!((s.curve[1].nav - (1.0 + r1)).abs() < 1e-12);
+        assert!((s.curve[2].nav - (1.0 + gross)).abs() < 1e-12);
+        assert!((s.curve[1].net_nav - (1.0 + r1) * (1.0 - cost)).abs() < 1e-12);
+        assert!((s.curve[2].net_nav - (1.0 + net)).abs() < 1e-12);
+        assert!((s.total_return - gross).abs() < 1e-12);
+        assert!((s.net_total_return - net).abs() < 1e-12);
+        assert!((s.bench_total_return - bench).abs() < 1e-12);
+        assert!((s.net_excess_total - (net - bench)).abs() < 1e-12);
+        assert!((s.avg_turnover - 0.5).abs() < 1e-12, "首期换手 1、次期名单不变换手 0");
+        assert!((s.beat_rate - 0.5).abs() < 1e-12);
+        assert!((s.avg_hit_rate - 0.5).abs() < 1e-12);
+        assert_eq!(s.yearly.len(), 1);
+        assert_eq!(s.yearly[0].year, 2024);
+        assert_eq!(s.yearly[0].n, 2);
+        assert!((s.yearly[0].ret - gross).abs() < 1e-12);
+        assert!((s.yearly[0].net_ret - net).abs() < 1e-12);
+        assert!((s.yearly[0].bench_ret - bench).abs() < 1e-12);
+
+        // 不带行情数据：无法重算截断收益 → 跳过重叠期（只计第 2 期），绝不重复计入
+        let s0 = compute_summary(&l);
+        assert_eq!(s0.n_periods, 1);
+        assert_eq!(s0.curve.len(), 2);
+        assert_eq!(s0.curve[1].date, "2024-01-05");
+        assert!((s0.total_return - r2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn settle_excludes_unbuyable_pick_and_defers_limit_down_sell() {
+        let (mut md, cal) = build_overlap_md();
+        let last = *cal.last().unwrap();
+        // AAA 在买入日 12-27 一字涨停（开盘 = 涨停价）→ 买不进，不计入收益/命中率/IC
+        md.limits.insert(
+            (0u32, dt("2023-12-27")),
+            qcore::Limit {
+                up: Some(12.0),
+                down: None,
+            },
+        );
+        // BBB 在名义卖出日 01-02 跌停（开盘 = 跌停价）→ 卖不出，顺延到下一交易日 01-03 开盘成交
+        md.limits.insert(
+            (1u32, dt("2024-01-02")),
+            qcore::Limit {
+                up: None,
+                down: Some(15.0),
+            },
+        );
+        // predict 12-26（T+1 买入 12-27），rebalance=3 → 名义卖出 01-02（idx 5）
+        let mut p = overlap_pred(1, "2023-12-26", 3);
+        let st = settle_prediction(&md, &cal, None, &p, last).expect("settled");
+        assert_eq!(st.buy_date, "2023-12-27");
+        assert!(!st.picks[0].tradable, "AAA 涨停买不进");
+        assert!(st.picks[1].tradable);
+        assert_eq!(st.n_valid, 2);
+        assert_eq!(st.n_tradable, 1);
+        assert_eq!(st.n_used, 1, "只有可买可卖的 BBB 参与聚合");
+        // BBB：12-27 开盘 18 → 01-03 开盘 14（01-02 跌停顺延）
+        let want = 14.0 / 18.0 - 1.0;
+        assert!((st.ret - want).abs() < 1e-12, "ret={} want={}", st.ret, want);
+        assert_eq!(st.hit_rate, 0.0);
+        assert!(st.ic.is_none(), "n_used=1 时 IC 为 null");
+        assert_eq!(st.sell_date, "2024-01-03", "卖出日顺延到 01-03");
+        assert_eq!(st.hold_days, 4);
+        // 基准按实际卖出日 01-03（idx 6）与买入日 12-27（idx 2）计
+        let b = 1.01_f64.powi(4) - 1.0;
+        assert!((st.bench_ret - b).abs() < 1e-12);
+        p.settlement = Some(st);
+        assert_eq!(p.status, "pending", "结算函数不改状态字段");
+    }
+
 }
