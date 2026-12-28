@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use qpaper::{
     archive_pool, create_pool, daily_auto_check, daily_status, daily_tick,
     reset_pool, restore_pool, run_pools_at, set_auto_enabled, start_pool, stop_pool,
@@ -15,7 +15,7 @@ use crate::opt;
 
 /// 已支持的 `paper` 子命令（用于识别 `paper <子命令> help` 这种无横线的帮助写法）。
 const PAPER_SUBCOMMANDS: &[&str] = &[
-    "list", "ls", "create", "new", "run", "exec", "auto", "daily", "show", "detail", "start",
+    "list", "ls", "create", "new", "run", "exec", "auto", "daily", "plan", "rebalance", "show", "detail", "start",
     "stop", "archive", "restore", "reset", "edit", "delete", "rm", "help",
 ];
 
@@ -48,6 +48,7 @@ pub fn cmd_paper(args: &[String]) -> Result<()> {
         "create" | "new" => cmd_create(args),
         "run" | "exec" => cmd_run(args),
         "auto" | "daily" => cmd_auto(args),
+        "plan" | "rebalance" => cmd_plan(args),
         "show" | "detail" => cmd_show(args),
         "start" => cmd_set_status(args, "start"),
         "stop" => cmd_set_status(args, "stop"),
@@ -61,7 +62,7 @@ pub fn cmd_paper(args: &[String]) -> Result<()> {
             Ok(())
         }
         other => Err(anyhow!(
-            "未知 paper 子命令: {other}（可用: list | create | run | show | auto | start | stop | archive | restore | reset | edit | delete）"
+            "未知 paper 子命令: {other}（可用: list | create | run | show | auto | plan | start | stop | archive | restore | reset | edit | delete）"
         )),
     }
 }
@@ -72,7 +73,7 @@ pub fn print_paper_help() {
 
 用法:
   rustquant paper [list]   [--db PATH]                                 列出全部资金池（状态/初始资金/总资产/收益率/今日盈亏）
-  rustquant paper create   [--db PATH] --name NAME --strategy lowvol|microcap|momentum|reversal
+  rustquant paper create   [--db PATH] --name NAME --strategy lowvol|microcap|momentum|reversal|b_all5|cb_low|etf3
                            [--lookback 250] [--top 10] [--rebalance 10]
                            [--capital 1000000] [--start YYYY-MM-DD]
                            [--market-filter 000300.SH:20] [--board main|all]
@@ -81,6 +82,8 @@ pub fn print_paper_help() {
                            [--universe 600000.SH,600036.SH]   自选股票池（逗号分隔，留空=全市场按 board）
                            [--commission 0.0003] [--commission-min 5] [--stamp 0.0005]
                            [--transfer 0.00001] [--slippage-bps 5]
+                           etf3 = ETF 三资产 40/30/30（510300/513100/518880，250 交易日再平衡，万 3 佣金/最低 5 元/免印花税/免过户费/滑点 5bp）；
+                           未显式给出的参数套用 etf3 模板，起始日默认 2014-01-01 可改。
   rustquant paper run      [--db PATH] [--pool pool-001[,pool-002]] [--end YYYY-MM-DD] [--data-root PATH] [--json true|false]
                            把池推进到最新交易日（调仓日收盘选股→次日开盘撮合；同一交易日只执行一次）
   rustquant paper show     [--db PATH] --pool POOL [--nav 10] [--orders 15] [--trades 15] [--json true|false]
@@ -90,6 +93,10 @@ pub fn print_paper_help() {
                            每日自动任务：检查数据是否推进到新交易日 → 推进待执行池 → 生成三策略每日候选名单
                            （walkforward 当前参数 / B_all5 多因子 / 可转债低价）→ 写运行记录；同一交易日幂等。
                            --force 忽略自动开关强制执行；--enable 修改自动模式开关；--status 只看状态不执行。
+  rustquant paper plan     [--capital 10000] [--held 510300=0,513100=0,518880=0] [--start YYYY-MM-DD]
+                           [--csv PATH] [--json true|false]
+                           实盘执行助手：按最新收盘价给出 ETF 三资产 40/30/30 的目标份额与调仓清单（100 股整手，
+                           买入费用不超预算、现金不为负；--start 为年度再平衡锚点，可省略）。只读 ETF 分片库。
   rustquant paper start|stop|archive|restore|reset|delete [--db PATH] --pool POOL
 
 说明:
@@ -288,11 +295,16 @@ fn cmd_list(args: &[String]) -> Result<()> {
 
 fn cmd_create(args: &[String]) -> Result<()> {
     let store = open_store(args)?;
-    let mut base = PoolConfig::default();
-    if opt(args, "--start").is_none() {
+    let etf3 = opt(args, "--strategy").map(|s| s == "etf3").unwrap_or(false);
+    let mut base = if etf3 {
+        qpaper::etf3_template(1_000_000.0, &qpaper::default_start_date())
+    } else {
+        PoolConfig::default()
+    };
+    if opt(args, "--start").is_none() && !etf3 {
         base.start_date = qpaper::default_start_date();
     }
-    if opt(args, "--name").is_none() {
+    if opt(args, "--name").is_none() && !etf3 {
         base.name = "虚拟资金池".to_string();
     }
     let cfg = apply_args(base, args)?;
@@ -307,6 +319,80 @@ fn cmd_create(args: &[String]) -> Result<()> {
     );
     println!("  账本数据库: {}", store.path().display());
     println!("下一步: rustquant paper run --pool {}", pool.pool_id);
+    Ok(())
+}
+
+/// `rustquant paper plan`：实盘执行助手 —— 1 万元 ETF 三资产 40/30/30 再平衡清单（只读 ETF 分片库，不写账本）。
+fn cmd_plan(args: &[String]) -> Result<()> {
+    let data = qpaper::Etf3Data::load()?;
+    let capital: f64 = match opt(args, "--capital") {
+        Some(v) => v
+            .replace(',', "")
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("--capital 不是有效数字: {v}"))?,
+        None => 10000.0,
+    };
+    let mut holdings = std::collections::HashMap::new();
+    for (sym, _, _) in qpaper::etf3::ETF3_TARGET.iter() {
+        holdings.insert((*sym).to_string(), 0i64);
+    }
+    if let Some(v) = opt(args, "--held") {
+        for part in v.split(|c: char| c == ',' || c == ';' || c == ' ' || c == '，') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (sym, q) = part
+                .split_once('=')
+                .ok_or_else(|| anyhow!("--held 格式应为 510300=1000,513100=0,518880=0: {part}"))?;
+            let qty: i64 = q
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("--held 份额不是整数: {q}"))?;
+            holdings.insert(sym.trim().to_string(), qty);
+        }
+    }
+    let start = match opt(args, "--start") {
+        Some(v) => Some(
+            qcore::parse_date(&v).ok_or_else(|| anyhow!("--start 需为 YYYY-MM-DD: {v}"))?,
+        ),
+        None => None,
+    };
+    let p = qpaper::etf3::plan(capital, &holdings, &data, start)?;
+    if let Some(path) = opt(args, "--csv") {
+        std::fs::write(&path, qpaper::etf3::plan_csv(&p))
+            .with_context(|| format!("写 CSV 失败: {path}"))?;
+        if !opt_bool(args, "--json", false)? {
+            println!("已导出 CSV: {path}");
+        }
+    }
+    if opt_bool(args, "--json", false)? {
+        let legs: Vec<serde_json::Value> = p
+            .legs
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "symbol": l.symbol, "name": l.name, "weight": l.weight, "price": l.price,
+                    "held_qty": l.held_qty, "target_qty": l.target_qty, "delta_qty": l.delta_qty,
+                    "side": l.side, "amount": l.amount, "fee": l.fee,
+                    "drift_before": l.drift_before, "drift_after": l.drift_after,
+                })
+            })
+            .collect();
+        let v = serde_json::json!({
+            "capital": p.capital, "asof": p.asof, "cash": p.cash, "market_value": p.market_value,
+            "legs": legs, "sell_amount": p.sell_amount, "sell_fee": p.sell_fee,
+            "buy_amount": p.buy_amount, "buy_fee": p.buy_fee, "est_fee": p.est_fee,
+            "cash_after": p.cash_after, "next_signal": p.next_signal,
+            "next_signal_days": p.next_signal_days, "signal_today": p.signal_today,
+            "note": p.note, "data_source": data.source,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{}", qpaper::etf3::plan_text(&p));
+        println!("数据源: {}（只读 DuckDB，未回退 Parquet）", data.source);
+    }
     Ok(())
 }
 

@@ -9,6 +9,8 @@
 //!   paper_positions / paper_nav / paper_runs`）
 //! - [`run_pools`] / [`run_one`]：自动虚拟交易（快照/DuckDB 缓存载入，幂等）
 //! - [`create_pool`] / [`update_pool_config`] / [`reset_pool`] / [`archive_pool`]：池管理
+//! - [`etf3`]：ETF 三资产年度再平衡（510300 40% / 513100 30% / 518880 30%，独立 ETF 分片库
+//!   `etf_daily.duckdb`；`run_pools` 自动分派）+ 执行助手 [`etf3::plan`]（最新收盘价再平衡清单）
 //!
 //! 口径：
 //! - 调仓日（起始日期起第 `di % rebalance == 0` 个交易日）收盘选股 → 生成委托 → **次日开盘**撮合；
@@ -17,6 +19,7 @@
 
 pub mod daily;
 pub mod engine;
+pub mod etf3;
 pub mod ext;
 pub mod model;
 pub mod regime;
@@ -31,6 +34,7 @@ pub use engine::{
     latest_data_date, latest_data_date_at, open_data_store, open_data_store_at, pools_needing_run,
     run_one, run_pools, run_pools_at, run_with_md, RunRequest,
 };
+pub use etf3::{etf3_fee, template as etf3_template, Etf3Data, Plan, PlanLeg};
 pub use model::*;
 pub use regime::{
     overlay_choices_text, overlay_label, overlay_valid, RegimeSeries, RegimeSignal,
