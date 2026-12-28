@@ -13,10 +13,33 @@ use qpaper::{
 
 use crate::opt;
 
+/// 已支持的 `paper` 子命令（用于识别 `paper <子命令> help` 这种无横线的帮助写法）。
+const PAPER_SUBCOMMANDS: &[&str] = &[
+    "list", "ls", "create", "new", "run", "exec", "auto", "daily", "show", "detail", "start",
+    "stop", "archive", "restore", "reset", "edit", "delete", "rm", "help",
+];
+
+/// 是否属于帮助请求：
+/// - `--help` / `-h` 出现在任意位置；
+/// - `paper help ...`；
+/// - `paper <子命令> help`（`help` 紧跟子命令且子命令已知；作为参数值出现如 `--name help` 不算）。
+pub fn is_help_request(args: &[String]) -> bool {
+    let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    if rest.iter().any(|a| *a == "--help" || *a == "-h") {
+        return true;
+    }
+    match rest.as_slice() {
+        ["help", ..] => true,
+        [sub, "help", ..] => PAPER_SUBCOMMANDS.contains(sub),
+        _ => false,
+    }
+}
+
 pub fn cmd_paper(args: &[String]) -> Result<()> {
     let sub = args.get(2).map(String::as_str).unwrap_or("list");
-    // `--help` / `-h` 出现在任意位置都只打印帮助：不能落到 create/run 等子命令去做真实操作。
-    if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+    // `--help` / `-h`（以及 `paper help` / `paper <子命令> help`）只打印帮助：
+    // 不能落到 create/run 等子命令去做真实操作（曾实测 `paper create help` 会建池）。
+    if is_help_request(args) {
         print_paper_help();
         return Ok(());
     }
@@ -88,6 +111,22 @@ fn open_store(args: &[String]) -> Result<PaperStore> {
         Some(p) => PaperStore::open(Path::new(&p)),
         None => PaperStore::open_default(),
     }
+}
+
+/// 打开虚拟资金池账本（paper.duckdb）；文件被桌面端 / 并行任务占用时短退避重试
+/// （3 次共 4.5s），仍失败给出带处置建议的提示。
+fn open_store_retry(args: &[String]) -> Result<PaperStore> {
+    let delays = qpaper::daily::LOCK_RETRY_DELAYS_MS;
+    qpaper::daily::retry_on_db_lock(&delays, || open_store(args), |n, ms, _e| {
+        eprintln!("虚拟资金池账本被其它进程占用，第 {n} 次重试前等待 {ms} ms…");
+    })
+    .map_err(|e| {
+        if qpaper::daily::is_db_lock_error(&e) {
+            anyhow!("{}", qpaper::daily::describe_db_error(&e))
+        } else {
+            e
+        }
+    })
 }
 
 fn root_opt(args: &[String]) -> Option<PathBuf> {
@@ -353,7 +392,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
 /// `rustquant paper auto`：每日自动任务（检查数据更新 → 推进待执行池 → 三策略每日候选名单 → 运行记录）。
 fn cmd_auto(args: &[String]) -> Result<()> {
-    let store = open_store(args)?;
+    let store = open_store_retry(args)?;
     let root = root_opt(args);
     if let Some(v) = opt(args, "--enable") {
         let on = opt_bool(args, "--enable", true)?;
@@ -606,4 +645,76 @@ fn cmd_delete(args: &[String]) -> Result<()> {
     store.delete_pool(&id)?;
     println!("已删除资金池 {}（其账本记录一并删除）", id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn is_help_request_matrix() {
+        for a in [
+            vec!["rustquant", "paper", "--help"],
+            vec!["rustquant", "paper", "-h"],
+            vec!["rustquant", "paper", "help"],
+            vec!["rustquant", "paper", "create", "--help"],
+            vec!["rustquant", "paper", "create", "-h"],
+            vec!["rustquant", "paper", "create", "help"],
+            vec!["rustquant", "paper", "run", "help"],
+            vec!["rustquant", "paper", "auto", "-h"],
+        ] {
+            assert!(is_help_request(&args(&a)), "应识别为帮助请求: {a:?}");
+        }
+        // 参数值恰好是 "help" 不能当帮助请求，否则 create 会被静默忽略
+        for a in [
+            vec!["rustquant", "paper"],
+            vec!["rustquant", "paper", "create", "--name", "help"],
+            vec!["rustquant", "paper", "create", "--name", "虚拟资金池"],
+            vec!["rustquant", "paper", "run", "--pool", "help"],
+            vec!["rustquant", "paper", "show", "--pool", "pool-001"],
+        ] {
+            assert!(!is_help_request(&args(&a)), "不应识别为帮助请求: {a:?}");
+        }
+    }
+
+    #[test]
+    fn help_forms_never_create_pool() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("qcli_paper_help_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("paper.duckdb");
+        let db_s = db.to_string_lossy().to_string();
+
+        for form in [
+            vec!["rustquant", "paper", "create", "--help", "--db", db_s.as_str()],
+            vec!["rustquant", "paper", "create", "-h", "--db", db_s.as_str()],
+            vec!["rustquant", "paper", "create", "help", "--db", db_s.as_str()],
+            vec!["rustquant", "paper", "help", "--db", db_s.as_str()],
+        ] {
+            cmd_paper(&args(&form)).unwrap_or_else(|e| panic!("{form:?} 应只打印帮助: {e:#}"));
+            assert!(!db.exists(), "帮助请求不应创建账本文件: {form:?}");
+        }
+
+        // 正向对照：同一入口的正常 create 必须真的建库并写入 pool-001（证明上面的断言有判别力）
+        cmd_paper(&args(&[
+            "rustquant", "paper", "create", "--db", db_s.as_str(),
+            "--name", "帮助对照", "--strategy", "lowvol", "--start", "2026-01-05",
+        ]))
+        .expect("正常 create 应成功");
+        assert!(db.exists(), "正常 create 应创建账本文件");
+        let store = PaperStore::open(&db).expect("打开账本");
+        let pools = store.list_pools().expect("列池");
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].pool_id, "pool-001");
+        assert_eq!(pools[0].config.name, "帮助对照");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

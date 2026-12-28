@@ -33,6 +33,60 @@ pub const AUTO_PARTIAL: &str = "partial";
 pub const AUTO_ERROR: &str = "error";
 pub const AUTO_DISABLED: &str = "disabled";
 
+/// 数据库文件被其它进程占用（并行 `data sync` 正在写库 / 桌面端持有 DuckDB 文件）时的
+/// 短退避序列（毫秒）：最多重试 3 次，累计等待 4.5s。
+pub const LOCK_RETRY_DELAYS_MS: [u64; 3] = [1000, 1500, 2000];
+
+/// 判断错误链是否属于数据库文件锁冲突（DuckDB「另一个程序正在使用此文件」/锁获取失败等）。
+/// 只匹配明确的锁冲突特征，避免把普通 IO 错误误判为占用。
+pub fn is_db_lock_error(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_lowercase();
+    s.contains("另一个程序")
+        || s.contains("使用此文件")
+        || s.contains("could not set lock")
+        || s.contains("conflicting lock")
+        || s.contains("database is locked")
+        || s.contains("os error 32")
+}
+
+/// 锁冲突短退避重试：`f` 失败且属于数据库锁冲突时，按 `delays_ms` 依次等待后重试；
+/// 非锁错误或重试耗尽后返回最后一次错误。`on_retry(第几次, 等待毫秒, 错误)` 用于把重试写进日志。
+pub fn retry_on_db_lock<T>(
+    delays_ms: &[u64],
+    mut f: impl FnMut() -> Result<T>,
+    mut on_retry: impl FnMut(usize, u64, &anyhow::Error),
+) -> Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempt >= delays_ms.len() || !is_db_lock_error(&e) {
+                    return Err(e);
+                }
+                let wait = delays_ms[attempt];
+                on_retry(attempt + 1, wait, &e);
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// 把数据库锁冲突错误转成带处置建议的提示（已退避重试仍失败）；其它错误原样附原因。
+pub fn describe_db_error(e: &anyhow::Error) -> String {
+    if is_db_lock_error(e) {
+        let total: u64 = LOCK_RETRY_DELAYS_MS.iter().sum();
+        format!(
+            "数据库文件被其它进程占用（多为并行 data sync 正在写库或桌面端正在运行），已退避重试 {} 次（累计 {:.1}s）仍失败，请稍后重试；原始错误：{e:#}",
+            LOCK_RETRY_DELAYS_MS.len(),
+            total as f64 / 1000.0
+        )
+    } else {
+        format!("{e:#}")
+    }
+}
+
 /// 待执行的池（运行中且尚未处理到最新交易日）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PendingPool {
@@ -152,12 +206,21 @@ pub fn daily_auto_check(
 pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -> Result<DailyReport> {
     let started_at = now_local();
     let t0 = Instant::now();
+    let mut logs: Vec<String> = Vec::new();
 
     // 1) 数据更新检查：本地快照 / DuckDB 分片库的最新交易日（不回退 Parquet 直读）
-    let latest = match latest_data_date_at(data_root) {
+    let latest = match retry_on_db_lock(
+        &LOCK_RETRY_DELAYS_MS,
+        || latest_data_date_at(data_root),
+        |n, ms, _e| {
+            logs.push(format!(
+                "数据检查：本地数据库被其它进程占用，第 {n} 次重试前等待 {ms} ms"
+            ));
+        },
+    ) {
         Ok(d) => d,
         Err(e) => {
-            let msg = format!("数据检查失败：{e:#}");
+            let msg = format!("数据检查失败：{}", describe_db_error(&e));
             let _ = finish_tick(store, trigger, &started_at, t0, None, None, Vec::new(), None, Some(msg.clone()));
             return Err(anyhow!(msg));
         }
@@ -169,7 +232,6 @@ pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -
     let running_total = pools.iter().filter(|p| p.status == STATUS_RUNNING).count();
     let need = pools_needing_run(store, latest)?;
     let need_ids: Vec<String> = need.iter().map(|p| p.pool_id.clone()).collect();
-    let mut logs: Vec<String> = Vec::new();
     logs.push(format!(
         "数据检查：最新交易日 {data_date}（本地快照/DuckDB 分片库）；运行中池 {running_total} 个，待执行 {} 个",
         need_ids.len()
@@ -182,7 +244,15 @@ pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -
             pool_ids: Some(need_ids),
             end: None,
         };
-        match run_pools_at(store, &req, data_root) {
+        match retry_on_db_lock(
+            &LOCK_RETRY_DELAYS_MS,
+            || run_pools_at(store, &req, data_root),
+            |n, ms, _e| {
+                logs.push(format!(
+                    "自动交易：数据库被其它进程占用，第 {n} 次重试前等待 {ms} ms（退避重试后继续）"
+                ));
+            },
+        ) {
             Ok(b) => {
                 logs.push(format!(
                     "自动交易：执行 {} 个池 · 数据源 {} · 载入 {:.2}s · 执行 {:.2}s",
@@ -194,7 +264,7 @@ pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -
                 batch = Some(b);
             }
             Err(e) => {
-                let msg = format!("自动交易执行失败：{e:#}");
+                let msg = format!("自动交易执行失败：{}", describe_db_error(&e));
                 let _ = finish_tick(store, trigger, &started_at, t0, Some(latest), None, logs, None, Some(msg.clone()));
                 return Err(anyhow!(msg));
             }
@@ -203,13 +273,22 @@ pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -
 
     // 4) 自动筛选每日候选名单（策略级：walkforward 当前参数 + B_all5 + 可转债低价）
     let screened = if store.candidates(&data_date, None)?.is_empty() {
-        match screen_daily(data_root, latest) {
+        let res = retry_on_db_lock(
+            &LOCK_RETRY_DELAYS_MS,
+            || screen_daily(data_root, latest),
+            |n, ms, _e| {
+                logs.push(format!(
+                    "每日候选筛选：数据库被其它进程占用，第 {n} 次重试前等待 {ms} ms"
+                ));
+            },
+        );
+        match res {
             Ok((rows, note)) => {
                 logs.push(note);
                 Some(rows)
             }
             Err(e) => {
-                logs.push(format!("每日候选筛选失败（不影响池交易）：{e:#}"));
+                logs.push(format!("每日候选筛选失败（不影响池交易）：{}", describe_db_error(&e)));
                 None
             }
         }

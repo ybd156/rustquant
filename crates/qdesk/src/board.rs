@@ -88,6 +88,8 @@ pub struct Breadth {
     pub total: usize,
     pub limit_up: usize,
     pub limit_down: usize,
+    /// true = 头部涨跌停家数已用涨跌停池长度校正（精确）；false = 与桶同口径的近似值。
+    pub limit_from_pool: bool,
     pub buckets: Vec<Bucket>,
     pub gainers: Vec<StockRow>,
     pub losers: Vec<StockRow>,
@@ -195,6 +197,7 @@ fn breadth_from(b: &qb::MarketBreadth, gainers: Vec<StockRow>, losers: Vec<Stock
         total: b.total,
         limit_up: b.limit_up,
         limit_down: b.limit_down,
+        limit_from_pool: false,
         buckets: b
             .buckets
             .iter()
@@ -350,9 +353,11 @@ pub fn fetch_board(prev: Option<&BoardData>, heavy: bool) -> BoardData {
     // 涨跌停家数用池子长度校正
     if !out.limit_up.is_empty() {
         out.breadth.limit_up = out.limit_up.len();
+        out.breadth.limit_from_pool = true;
     }
     if !out.limit_down.is_empty() {
         out.breadth.limit_down = out.limit_down.len();
+        out.breadth.limit_from_pool = true;
     }
 
     // 昨收 = 上证指数现价 − 涨跌额（指数列表首位固定为上证指数）
@@ -715,10 +720,29 @@ fn draw_bars(ui: &mut egui::Ui, buckets: &[Bucket], height: f32) {
         p.text(
             Pos2::new(x0 + bw / 2.0, rect.bottom() - label_h / 2.0),
             Align2::CENTER_CENTER,
-            b.label.as_str(),
+            bucket_display_label(&b.label),
             FontId::proportional(10.0),
             MUTED,
         );
+    }
+}
+
+/// 柱状图两端桶标签改写：qrealtime 的「涨停 / 跌停」桶按全A涨跌幅 ±9.8% 近似统计，
+/// 与涨跌停池家数不是同一口径，轴上直接写阈值，避免与头部「涨停 N / 跌停 N」混淆。
+fn bucket_display_label(label: &str) -> &str {
+    match label {
+        "涨停" => "≥9.8%",
+        "跌停" => "≤-9.8%",
+        _ => label,
+    }
+}
+
+/// 全A涨跌分布卡片的口径说明（按头部涨跌停是否来自涨跌停池校正切换）。
+fn breadth_note(limit_from_pool: bool) -> &'static str {
+    if limit_from_pool {
+        "注：头部涨停/跌停家数按东财涨跌停池校正（精确家数）；柱状图两端「≥9.8% / ≤-9.8%」桶为全A涨跌幅近似统计（含 20cm/30cm 等未封板个股），两者口径不同，桶计数通常大于头部家数。"
+    } else {
+        "注：本轮未取到涨跌停池，头部涨停/跌停与柱状图两端桶同为全A涨跌幅 ≥9.8% / ≤-9.8% 的近似口径（含 20cm/30cm 等未封板个股）。"
     }
 }
 
@@ -746,6 +770,8 @@ fn breadth_card(ui: &mut egui::Ui, b: &Breadth) {
         });
         ui.add_space(4.0);
         draw_bars(ui, &b.buckets, 132.0);
+        ui.add_space(2.0);
+        ui.label(RichText::new(breadth_note(b.limit_from_pool)).size(FS_MICRO).color(FAINT));
     });
 }
 
@@ -1141,6 +1167,7 @@ mod tests {
         let m = breadth_from(&b, gain, vec![]);
         assert_eq!(m.total, 5320);
         assert_eq!(m.limit_up, 19);
+        assert!(!m.limit_from_pool, "未经涨跌停池校正时不应标记为池口径");
         assert_eq!(m.buckets.len(), 2);
         assert_eq!(m.buckets[0].label, "跌停");
         assert_eq!(m.buckets[0].count, 28);
@@ -1169,5 +1196,24 @@ mod tests {
         assert_eq!(s.name, "银行");
         assert_eq!(s.up, 30);
         assert_eq!(s.leader, "工商银行");
+    }
+
+    #[test]
+    fn bucket_labels_disambiguate_limit_buckets() {
+        // 两端桶改写成涨跌幅阈值，避免与头部「涨停 N / 跌停 N」的池口径家数混淆
+        assert_eq!(bucket_display_label("涨停"), "≥9.8%");
+        assert_eq!(bucket_display_label("跌停"), "≤-9.8%");
+        assert_eq!(bucket_display_label(">7%"), ">7%");
+        assert_eq!(bucket_display_label("平"), "平");
+    }
+
+    #[test]
+    fn breadth_note_switches_with_pool_source() {
+        let pool = breadth_note(true);
+        let approx = breadth_note(false);
+        assert_ne!(pool, approx);
+        assert!(pool.contains("涨跌停池") && pool.contains("≥9.8%"));
+        assert!(pool.contains("口径不同"));
+        assert!(approx.contains("未取到涨跌停池") && approx.contains("同为"));
     }
 }
