@@ -183,6 +183,38 @@ let report = sync_policy_once(&store, &HttpClient::default_client(), 30); // Pol
 
 其它辅助：`normalize_code`（`sh600000` / `600000.SH` / 裸 6 位 → `600000.SH`）、`default_watchlist()`（默认 000300.SH、399006.SZ、000001.SH、399001.SZ + 600519.SH、000858.SZ、601318.SH、600036.SH、300750.SZ、000001.SZ）、`parse_eastmoney / parse_tencent / parse_sina`、`parse_cls / parse_eastmoney_news / parse_sina_news`（可离线调用，便于固定样例测试）。
 
+### 2.1 盘面总览（`board`，t30）
+
+```rust
+use qrealtime::board::{
+    // 子项（无参便捷版 + `*_with(&HttpClient)` 复用版）
+    fetch_index_quotes, fetch_breadth, fetch_limit_pool, fetch_limit_up_pool, fetch_limit_down_pool,
+    fetch_sectors, fetch_leaders, fetch_laggards, fetch_sh_intraday, fetch_board,
+    // 结构
+    IndexQuote, MarketBreadth, BreadthBucket, BREADTH_BUCKET_LABELS, LimitStock,
+    SectorQuote, MinutePoint, MarketBoard, INDEX_CODES, RANK_LIMIT,
+};
+
+let board: MarketBoard = fetch_board()?; // 8 个子项并行、错误隔离（全部失败才 Err；部分失败进 board.errors）
+// MarketBoard { indices, breadth, limit_up, limit_down, sectors, leaders, laggards, sh_intraday, errors }
+```
+
+| 子项 | 主源 | 兜底源 | 说明 |
+| --- | --- | --- | --- |
+| `indices` 6 大指数 | 腾讯 `qt.gtimg.cn`（sh000001/sz399001/sz399006/sh000300/sh000688/bj899050） | 东财 `ulist.np/get` | `IndexQuote{code,name,price,change,pct,amount,time}`；`amount` 单位元；`time` 为行情时间 `YYYY-MM-DD HH:MM:SS` |
+| `breadth` 全 A 涨跌分布 | 新浪 `Market_Center.getHQNodeData?node=hs_a`（56 页 × 100，含北交所） | 东财 `clist`（4 板块） | 11 桶：跌停/<-7%/-7~-5/-5~-3/-3~0/平/0~3/3~5/5~7/>7%/涨停；`limit_up/limit_down` 为 `|pct| >= 9.8` 近似 |
+| `limit_up` / `limit_down` 涨停/跌停池 | 东财 `push2ex.eastmoney.com/getTopicZTPool|getTopicDTPool`（`date` 缺失时向前回看 7 天） | — | `LimitStock{code,name,price,pct,amount,turnover,reason,streak,first_time,last_time}` |
+| `sectors` 行业板块榜 | 东财 `clist` `fs=m:90+t:2`（约 495 个细分行业，按涨跌幅降序） | 腾讯 `proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?board_type=hy`（申万一级 31 个） | 兜底源 `turnover` 为万元（×10000 转元），`zgb` 拆涨/跌家数，`lzg` 作领涨股 |
+| `leaders` / `laggards` 领涨/领跌 | 东财 `clist`（4 板块） | 新浪 `getHQNodeData`（`sort=changepercent`） | 各 20 条（`RANK_LIMIT`） |
+| `sh_intraday` 上证分时 | 东财 `stock/trends2/get?secid=1.000001` | 腾讯 `web.ifzq.gtimg.cn/appstock/app/minute/query?code=sh000001` | `MinutePoint{time,price,avg,volume,amount}`；盘前东财为空自动走腾讯 |
+
+实测（2026-12-28 09:25–09:35，`cargo run -q -p qrealtime --example board_live -- [all|index|breadth|sectors|pool|rank|intraday]`）：
+
+- 指数 6 条（sh000001 3548.47 -0.26%、bj899050 768.75 +0.03%）；分时 1 点（09:30 price=3548.47）；涨停 2 条 / 跌停 18 条；领涨领跌各 20 条；
+- 全 A：`total=5584 up=2494 down=2782 flat=308 limit_up=22 limit_down=33`（新浪源，约 7s）；
+- **东财 `push2.eastmoney.com` 限流**：连续 60+ 次 `clist` 请求后该域名及镜像（`1./7./82.push2`、`push2delay`、`push2his`）全部连接失败（curl `000`），约 10 分钟未恢复；`push2ex`、`qt.gtimg.cn`、新浪域名正常。因此 breadth 改为新浪优先，sectors 在东财失败时自动走腾讯板块榜（实测返回 31 条：电力设备 +1.06%、煤炭 +0.93% … 农林牧渔 -1.37%）；
+- 板块榜条数/口径差异：东财 495 细分行业 vs 腾讯 31 申万一级，兜底时 `code` 形如 `pt01801730`。
+
 ## 3. 存储
 
 - 库文件：`<workspace>/.cache/db/realtime.duckdb`（与 qdata 的 `meta.duckdb` 同目录；环境变量 `RUSTQUANT_DB` 可覆盖目录，便于隔离测试）。
@@ -213,4 +245,4 @@ let report = sync_policy_once(&store, &HttpClient::default_client(), 30); // Pol
 
 ## 6. CI
 
-推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（69 个单测，不依赖网络）。
+推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（93 个单测，不依赖网络；board 23 个）。

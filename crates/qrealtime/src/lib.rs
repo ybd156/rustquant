@@ -48,6 +48,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod board;
 pub mod crypto;
 pub mod classify;
 pub mod http;

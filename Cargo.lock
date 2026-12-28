@@ -3927,6 +3927,7 @@ dependencies = [
  "duckdb",
  "encoding_rs",
  "qcore",
+ "serde",
  "serde_json",
  "ureq",
 ]
