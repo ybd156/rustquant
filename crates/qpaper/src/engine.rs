@@ -266,6 +266,7 @@ fn process_day(
     d: Date,
     di: usize,
     data_source: &str,
+    ext: Option<&crate::ext::ExtData>,
 ) -> Result<Option<DayOutcome>> {
     let ds = format_date(d);
     let pool_id = live.pool.pool_id.clone();
@@ -358,13 +359,12 @@ fn process_day(
     let mut new_signal = String::new();
     if di % cfg.rebalance.max(1) == 0 {
         new_signal = ds.clone();
-        let strategy = cfg
-            .strategy_kind()
-            .ok_or_else(|| anyhow!("未知策略: {}", cfg.strategy))?;
         let sp = cfg.select_params();
         let universe_list = cfg.universe_list();
         let uni: Option<HashSet<u32>> = if universe_list.is_empty() {
             None
+        } else if cfg.is_cb() {
+            Some(crate::screen::cb_universe_ids(md, &universe_list))
         } else {
             Some(qengine::universe_ids(md, &universe_list))
         };
@@ -376,7 +376,24 @@ fn process_day(
             None => (true, String::new()),
         };
         let mut targets: Vec<(u32, f64)> = if risk_on {
-            let mut scored = strategy.select_scored_in(md, d, &sp, uni.as_ref());
+            let mut scored: Vec<(u32, f64)> = if cfg.is_b_all5() {
+                match ext {
+                    Some(e) => crate::screen::select_b_all5(md, d, &cfg, e, uni.as_ref()),
+                    None => {
+                        logs.push(format!(
+                            "{ds} 选股跳过：缺少扩展数据（财务/市值/筹码），无法计算 B_all5"
+                        ));
+                        Vec::new()
+                    }
+                }
+            } else if cfg.is_cb() {
+                crate::screen::select_cb_low(md, d, &cfg, uni.as_ref())
+            } else {
+                let strategy = cfg
+                    .strategy_kind()
+                    .ok_or_else(|| anyhow!("未知策略: {}", cfg.strategy))?;
+                strategy.select_scored_in(md, d, &sp, uni.as_ref())
+            };
             scored.truncate(sp.top_k.max(1));
             scored
         } else {
@@ -676,7 +693,31 @@ pub fn run_pools_at(
         .map_err(|e| anyhow!("从本地快照/DuckDB 库载入行情失败（不回退 Parquet）: {e:#}"))?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let data_source = "本地缓存（快照/DuckDB 分片库，不回退 Parquet）";
-    execute_selected(store, &selected, &md, data_source, load_secs, &mut report)?;
+    // 研究落地选股所需的扩展数据（仅当选中池里有对应策略才载入）
+    let ext = if selected.iter().any(|p| p.config.is_b_all5()) {
+        Some(
+            crate::ext::ExtData::load(&data_store, &md, load_start, end)
+                .map_err(|e| anyhow!("载入扩展数据（财务/市值/筹码）失败: {e:#}"))?,
+        )
+    } else {
+        None
+    };
+    let cb_md = if selected.iter().any(|p| p.config.is_cb()) {
+        crate::screen::load_cb_market(&data_store, &md, load_start, end)
+            .map_err(|e| anyhow!("载入可转债日线面板失败: {e:#}"))?
+    } else {
+        None
+    };
+    execute_selected(
+        store,
+        &selected,
+        &md,
+        data_source,
+        load_secs,
+        &mut report,
+        ext.as_ref(),
+        cb_md.as_ref(),
+    )?;
     Ok(report)
 }
 
@@ -693,10 +734,20 @@ pub fn run_with_md(
     if selected.is_empty() {
         return Ok(report);
     }
-    execute_selected(store, &selected, md, data_source, load_secs, &mut report)?;
+    execute_selected(
+        store,
+        &selected,
+        md,
+        data_source,
+        load_secs,
+        &mut report,
+        None,
+        None,
+    )?;
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_selected(
     store: &PaperStore,
     selected: &[Pool],
@@ -704,6 +755,8 @@ fn execute_selected(
     data_source: &str,
     load_secs: f64,
     report: &mut BatchReport,
+    ext: Option<&crate::ext::ExtData>,
+    cb_md: Option<&MarketData>,
 ) -> Result<()> {
     let t_run = Instant::now();
     let first_day = md.day_symbols.keys().next().cloned();
@@ -745,6 +798,21 @@ fn execute_selected(
             rep.message = format!("起始日期非法: {}", pool.config.start_date);
             report.reports.push(rep);
             continue;
+        };
+        // 可转债池用独立行情面板（无涨跌停/复权因子/ST；指数序列沿用股票市场，供择时使用）
+        let md: &MarketData = if pool.config.is_cb() {
+            match cb_md {
+                Some(cm) => cm,
+                None => {
+                    rep.message =
+                        "缺少可转债日线面板（ext_data/cb/cb_daily_panel.parquet），未执行".into();
+                    rep.latest_date = pool.last_date.clone();
+                    report.reports.push(rep);
+                    continue;
+                }
+            }
+        } else {
+            md
         };
         // 该池的交易日序列：起始日期起的全部交易日（截至数据截止日）
         let days: Vec<Date> = md
@@ -788,7 +856,7 @@ fn execute_selected(
         let mut n_rejected = 0usize;
         while di < days.len() {
             let d = days[di];
-            if let Some(out) = process_day(store, &mut live, md, d, di, data_source)? {
+            if let Some(out) = process_day(store, &mut live, md, d, di, data_source, ext)? {
                 n_orders += out.n_orders;
                 n_filled += out.n_filled;
                 n_rejected += out.n_rejected;

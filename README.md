@@ -72,8 +72,8 @@
 - **一池一策略**：策略类型（`lowvol` / `microcap` / `momentum` / `reversal`）+ 参数（回看天数、持仓数、调仓间隔、择时 `指数:均线`、股票池、板块/ST/上市天数/成交额过滤、佣金/最低佣金/印花税/过户费/滑点）+ 初始资金（自由输入）+ 起始日期 + 状态（运行/停止/归档）。可建多个池、编辑参数、重置（清空账本回到初始资金）、归档（保留历史、停止执行）。
 - **自动虚拟交易**：数据更新到新交易日后，按该池策略用当时可得数据选股；调仓日收盘生成等权目标名单与委托，**次日开盘**撮合（先卖后买；涨停不买、跌停不卖、停牌不成交；T+1；买入 100 股整数倍）；更新现金/持仓/净值。
 - **只追加账本**：DuckDB 表 `paper_pools`（配置与状态）、`paper_signals`（目标名单）、`paper_orders`（委托）、`paper_trades`（成交/拒绝回报）、`paper_positions`（持仓快照）、`paper_nav`（每日净值与基准）、`paper_runs`（每日执行记录）。同一交易日只执行一次（`paper_runs` 主键 `pool_id+trade_date`，整日单事务），已发生记录不可改写。
-- **自动模式**：应用启动或数据同步到新交易日后自动检查并执行（开关状态落 `.cache/paper_auto.flag`）；也可在页面点「立即执行调仓」（后台线程，不卡界面）。行情只从本地快照/DuckDB 分片库载入，不回退 Parquet 直读；状态栏与执行日志写明数据源与耗时。
-- **命令行（可选）**：`rustquant paper [list | create | run | show | edit | start | stop | archive | restore | reset | delete]`，详见 `rustquant paper help`；账本默认 `<workspace>/.cache/paper.duckdb`，可用 `--db` 指定。
+- **自动模式**：开关状态落账本库 `paper_auto_state`（默认开，兼容 `.cache/paper.auto` 文件）；应用启动、数据同步到新交易日或手动触发时执行**每日自动任务**——检查数据最新交易日 → 生成策略级每日候选名单（`wf_current` 滚动验证当前参数、`b_all5` 多因子、`cb_low` 可转债低价）→ 自动推进「运行中且未处理到最新交易日」的池（调仓日收盘选股、次日开盘撮合、更新现金/持仓/净值）→ 写运行记录。候选名单表 `paper_candidates`（按 `trade_date+strategy+symbol+pool_id` 只追加）与运行记录表 `paper_auto_runs` 均只追加，同一交易日重复触发为 `noop`，不重复下单。页面点「立即执行每日自动任务」/「立即执行调仓」均在后台线程执行，不卡界面。行情只从本地快照/DuckDB 分片库载入，不回退 Parquet 直读；状态栏与执行日志写明数据源与耗时。
+- **命令行（可选）**：`rustquant paper [list | create | run | show | edit | start | stop | archive | restore | reset | delete | auto | daily]`，详见 `rustquant paper help`；`paper auto [--enable true|false | --status | --force true]` 控制自动开关/查看状态/执行每日自动任务。账本默认 `<workspace>/.cache/paper.duckdb`，可用 `--db` 指定。
 
 ## 6. 已知限制
 

@@ -26,7 +26,7 @@ use qrealtime::{
     NewsItem, PolicyItem, Quote, RealtimeStore,
 };
 
-use crate::rt::SignalRow;
+use crate::rt::{SignalRow, REALTIME_DB_LOCK};
 use crate::theme::*;
 
 const ANALYSIS_SHOW_DEFAULT: usize = 12;
@@ -727,6 +727,10 @@ pub fn run_once(root: &str, cfg: &AutoConfig, inputs: &AutoInputs) -> Result<Aut
     let mut news: Vec<NewsItem> = Vec::new();
     let mut policies: Vec<PolicyItem> = Vec::new();
     let mut quotes: Vec<Quote> = Vec::new();
+    // 与 rt 采集线程串行化同一进程内的实时库打开/读写，避免 DuckDB 进程内文件锁冲突。
+    let db_guard = REALTIME_DB_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match open_store_retry() {
         Ok(store) => {
             if let Some(q) = &fetched_quotes {
@@ -767,6 +771,7 @@ pub fn run_once(root: &str, cfg: &AutoConfig, inputs: &AutoInputs) -> Result<Aut
             }
         }
     }
+    drop(db_guard);
     if news.len() > AUTO_NEWS_KEEP {
         news.truncate(AUTO_NEWS_KEEP);
     }
@@ -1642,10 +1647,11 @@ mod tests {
 
     #[test]
     fn summary_prefers_key_sentence_and_keeps_order() {
-        let content = "今天天气不错。央行宣布降准 0.5 个百分点，释放长期资金约 1 万亿元。市场反应积极。";
+        let content = "今天天气不错。市场反应积极。央行宣布降准 0.5 个百分点，释放长期资金约 1 万亿元。公司发布业绩预增公告。";
         let b = extract_summary("央行降准", content, 2);
-        assert!(!b.is_empty());
+        assert_eq!(b.len(), 2);
         assert!(b[0].contains("降准"), "got {b:?}");
+        assert!(b[1].contains("业绩预增"), "got {b:?}");
         // 正文为空时退化为标题
         let t = extract_summary("某部门发布通知", "", 2);
         assert_eq!(t, vec!["某部门发布通知".to_string()]);

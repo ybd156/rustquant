@@ -38,6 +38,15 @@
 //! store.policy_by_tag("货币政策", 20)?;
 //! store.policy_by_stock("600519", 20)?;  // 代码归一化后整词匹配
 //! let rep = qrealtime::sync_policy_once(&store, &client, 30);  // 采集一轮政策并落库
+//!
+//! // 财经日历（t31）：交易日历（本地 parquet）+ 东财数据中心 5 类事件（并发 + 错误隔离）
+//! qrealtime::fetch_trade_calendar()?;            // Vec<TradeDay>（date/is_open/prev_open/next_open）
+//! qrealtime::calendar::is_trading_date(&days, "2026-12-28");
+//! let snap = qrealtime::fetch_calendar("2026-12-01", "2026-12-31"); // CalendarSnapshot
+//! snap.ok(); snap.total();
+//! for day in snap.days() { /* CalendarDay { date, econ, ipos, unlocks, earnings, dividends } */ }
+//! snap.day("2026-12-31").earnings;  // Vec<CalendarEvent { title, detail, tag, .. }>
+//! qrealtime::fetch_econ_calendar("2026-12-28", "2027-01-05")?; // 单类抓取（另有 ipo/unlocks/earnings/dividends）
 //! ```
 //!
 //! 详细接口实测记录见 crate 内 `README.md`；`time` 模块提供北京时间、交易日/交易时段判断
@@ -49,6 +58,7 @@
 #![forbid(unsafe_code)]
 
 pub mod board;
+pub mod calendar;
 pub mod crypto;
 pub mod classify;
 pub mod http;
@@ -64,6 +74,12 @@ pub use classify::{
     Category, Classification, CATEGORIES, MAX_TAGS,
 };
 pub use http::{HttpClient, HttpConfig};
+pub use calendar::{
+    fetch_calendar, fetch_calendar_with, fetch_dividends, fetch_earnings_appoints,
+    fetch_econ_calendar, fetch_ipo_applies, fetch_trade_calendar, fetch_trade_calendar_from,
+    fetch_unlocks, CalendarDay, CalendarEvent, CalendarKind, CalendarSnapshot, DividendEvent,
+    EarningsAppoint, EconEvent, IpoApply, TradeDay, UnlockEvent,
+};
 pub use model::{content_hash, default_watchlist, normalize_code, NewsItem, Quote, DEFAULT_WATCHLIST};
 pub use news::{
     fetch_news, fetch_news_from, fetch_news_with, parse_cls, parse_eastmoney_news, parse_sina_news,

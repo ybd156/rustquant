@@ -253,7 +253,7 @@ impl App {
         // 虚拟资金池：自动模式开启时，启动后后台检查是否有新交易日待执行（不阻塞界面）。
         app.paper.auto = crate::paper::load_auto_flag();
         if root_found && app.paper.auto {
-            app.start_paper_auto();
+            app.start_paper_auto(qpaper::daily::TRIGGER_STARTUP);
         }
         if root_found && !(autorun && tab == 5) {
             // walkforward 启动自动推进：新交易日数据到位时后台 advance，历史只追加；不依赖手动按钮。
@@ -465,6 +465,10 @@ impl App {
     /// 数据未变时只重读现有账本，不改写历史预测与评分。
     pub fn start_wf(&mut self) {
         if self.busy {
+            return;
+        }
+        if self.wf_auto_rx.is_some() {
+            self.log(0, "启动自动检查正在推进预测账本，请稍候…");
             return;
         }
         self.error = None;
@@ -760,8 +764,8 @@ impl App {
                             self.db_message = o.message.clone();
                             self.db_error = None;
                             self.log(0, format!("数据库缓存 · {}", o.message));
-                            // 数据同步完成后：自动模式下标记待检查虚拟资金池。
-                            if self.paper.auto {
+                            // 真正的数据同步完成后：自动模式下标记待检查虚拟资金池（启动/只读刷新不重复触发）。
+                            if self.paper.auto && o.synced {
                                 self.paper.auto_pending = true;
                             }
                         }
@@ -779,7 +783,7 @@ impl App {
         }
         if self.paper.auto_pending && !self.paper.busy && self.paper.auto {
             self.paper.auto_pending = false;
-            self.start_paper_auto();
+            self.start_paper_auto(qpaper::daily::TRIGGER_DATA_SYNC);
         }
         self.ths.poll();
         self.wq.poll();
@@ -1703,26 +1707,7 @@ impl eframe::App for App {
                     Vec2::new(ui.available_width(), 26.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let dot = if self.busy {
-                            STATUS_BUSY
-                        } else if self.error.is_some() {
-                            STATUS_ERR
-                        } else {
-                            STATUS_OK
-                        };
-                        let (r, p) = ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
-                        p.circle_filled(r.rect.center(), 5.0, tint(dot, 50));
-                        p.circle_filled(r.rect.center(), 3.0, dot);
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&self.status)
-                                .size(FS_SMALL)
-                                .color(if self.error.is_some() {
-                                    STATUS_ERR
-                                } else {
-                                    STATUS_FG
-                                }),
-                        );
+                        // 先放右侧「数据源/耗时/版本」标签，左侧状态在剩余宽度内截断，长文案不会重叠。
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let extra = if self.tab == 10 && !self.paper.data_source.is_empty() {
                                 format!(
@@ -1747,6 +1732,32 @@ impl eframe::App for App {
                                 format!("{extra}  ·  RustQuant 桌面版 · egui 0.38")
                             };
                             ui.label(mono(right, FS_MICRO, STATUS_DIM));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let dot = if self.busy {
+                                    STATUS_BUSY
+                                } else if self.error.is_some() {
+                                    STATUS_ERR
+                                } else {
+                                    STATUS_OK
+                                };
+                                let (r, p) =
+                                    ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
+                                p.circle_filled(r.rect.center(), 5.0, tint(dot, 50));
+                                p.circle_filled(r.rect.center(), 3.0, dot);
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status)
+                                            .size(FS_SMALL)
+                                            .color(if self.error.is_some() {
+                                                STATUS_ERR
+                                            } else {
+                                                STATUS_FG
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     },
                 );

@@ -212,6 +212,8 @@ pub struct DbOutcome {
     pub shards: Vec<ShardInfo>,
     pub message: String,
     pub elapsed_secs: f64,
+    /// 本次是否为真正的数据同步（`Job::DbSync`）；只读刷新 / 启动检查为 false。
+    pub synced: bool,
 }
 
 pub enum Job {
@@ -311,6 +313,7 @@ fn do_db_refresh(store: &Store) -> Result<DbOutcome, String> {
             shards: Vec::new(),
             message: "分片库尚未建立".into(),
             elapsed_secs: t0.elapsed().as_secs_f64(),
+            synced: false,
         });
     }
     let db = qdata::db::Db::open_readonly(&path)
@@ -324,6 +327,7 @@ fn do_db_refresh(store: &Store) -> Result<DbOutcome, String> {
         shards,
         message: "状态已刷新".into(),
         elapsed_secs: t0.elapsed().as_secs_f64(),
+        synced: false,
     })
 }
 
@@ -363,6 +367,7 @@ fn do_db_sync(
             rep.elapsed_ms as f64 / 1000.0
         ),
         elapsed_secs: t0.elapsed().as_secs_f64(),
+        synced: true,
     })
 }
 
@@ -382,6 +387,7 @@ fn do_db_auto_core(
             shards: Vec::new(),
             message: "分片库尚未建立，可点击「同步核心数据」或在回测/选股载入时自动建库".into(),
             elapsed_secs: t0.elapsed().as_secs_f64(),
+            synced: false,
         });
     }
     // 启动时只做只读检查，不抢写锁（避免与并行回测/CLI 进程争用数据库）
@@ -404,6 +410,7 @@ fn do_db_auto_core(
         shards,
         message,
         elapsed_secs: t0.elapsed().as_secs_f64(),
+        synced: false,
     })
 }
 
@@ -958,7 +965,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
 fn do_paper(job: crate::paper::PaperJob, root: &str) -> Result<crate::paper::PaperOutcome, String> {
     use crate::paper::{PaperJob, PaperOp, PaperOutcome};
     use qpaper::{
-        create_pool, latest_data_date_at, pools_needing_run, restore_pool, run_pools_at,
+        create_pool, restore_pool, run_pools_at,
         update_pool_config, PaperStore, RunRequest,
     };
     use std::path::Path;
@@ -1008,34 +1015,30 @@ fn do_paper(job: crate::paper::PaperJob, root: &str) -> Result<crate::paper::Pap
             };
             want_pool = pool_id;
         }
-        PaperJob::Auto { pool_id } => {
-            let latest = latest_data_date_at(data_root)
-                .map_err(|e| format!("读取最新交易日失败: {e:#}"))?;
-            let need = pools_needing_run(&store, latest)
-                .map_err(|e| format!("检查待推进资金池失败: {e:#}"))?;
-            let latest_s = qcore::format_date(latest);
-            out.latest_data_date = latest_s.clone();
-            if need.is_empty() {
-                out.message = format!("自动检查：运行中的池均已推进到 {latest_s}");
+        PaperJob::Auto { pool_id, trigger } => {
+            // 自动模式入口：开关打开才执行（读取账本库 paper_auto_state）；同一交易日幂等。
+            let rep = qpaper::daily_auto_check(&store, data_root, trigger)
+                .map_err(|e| format!("每日自动任务失败: {e:#}"))?;
+            paper_absorb_daily(&rep, &mut out);
+            want_pool = pool_id;
+        }
+        PaperJob::Daily { pool_id } => {
+            // 手动触发每日自动任务（忽略自动开关）。
+            let rep = qpaper::daily_tick(&store, data_root, qpaper::daily::TRIGGER_MANUAL)
+                .map_err(|e| format!("每日自动任务失败: {e:#}"))?;
+            paper_absorb_daily(&rep, &mut out);
+            want_pool = pool_id;
+        }
+        PaperJob::SetAuto { on, pool_id } => {
+            qpaper::set_auto_enabled(&store, on)
+                .map_err(|e| format!("保存自动模式开关失败: {e:#}"))?;
+            crate::paper::save_auto_flag(on);
+            out.auto = Some(on);
+            out.message = if on {
+                "自动模式已开启：应用启动/数据同步后自动检查数据更新并执行每日自动任务".into()
             } else {
-                let ids: Vec<String> = need.iter().map(|p| p.pool_id.clone()).collect();
-                let req = RunRequest {
-                    pool_ids: Some(ids.clone()),
-                    end: None,
-                };
-                let rep = run_pools_at(&store, &req, data_root)
-                    .map_err(|e| format!("自动执行虚拟调仓失败: {e:#}"))?;
-                paper_absorb(&rep, &mut out);
-                out.message = format!(
-                    "自动执行 {} 个池（{}）· 最新交易日 {} · 数据源 {} · 行情载入 {:.2}s · 执行 {:.2}s",
-                    ids.len(),
-                    ids.join("、"),
-                    rep.latest_data_date,
-                    rep.data_source,
-                    rep.load_secs,
-                    rep.run_secs
-                );
-            }
+                "自动模式已关闭：仍可手动执行每日自动任务".into()
+            };
             want_pool = pool_id;
         }
         PaperJob::Op { op, pool_id } => {
@@ -1098,7 +1101,43 @@ fn do_paper(job: crate::paper::PaperJob, root: &str) -> Result<crate::paper::Pap
             .map_err(|e| format!("读取资金池详情失败: {e:#}"))?;
     }
     out.secs = t0.elapsed().as_secs_f64();
+    out.auto = store.auto_state().ok().map(|s| s.enabled);
+    out.daily = qpaper::daily::daily_status(&store, data_root).ok();
     Ok(out)
+}
+
+/// 把每日自动任务结果写入回传结构：状态 / 说明 / 日志 / 数据源 / 候选名单，以及池执行明细。
+fn paper_absorb_daily(rep: &qpaper::DailyReport, out: &mut crate::paper::PaperOutcome) {
+    out.latest_data_date = rep.data_date.clone();
+    out.secs = rep.secs;
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "每日自动任务（{}）· 状态 {} · 数据日 {} · 池 {}/{} 执行 · 候选 {} 只 · 耗时 {:.2}s",
+        rep.trigger,
+        rep.status,
+        if rep.data_date.is_empty() { "-" } else { &rep.data_date },
+        rep.pools_run,
+        rep.pools_total,
+        rep.n_candidates,
+        rep.secs
+    ));
+    if let Some(b) = &rep.batch {
+        paper_absorb(b, out);
+        lines.extend(out.logs.iter().cloned());
+        out.ran = true;
+    } else {
+        out.logs = lines.clone();
+    }
+    lines.extend(rep.logs.iter().cloned());
+    out.logs = lines;
+    out.message = if rep.message.is_empty() {
+        format!("每日自动任务：{}（{}）", rep.status, rep.trigger)
+    } else {
+        format!("每日自动任务[{}]：{}", rep.status, rep.message)
+    };
+    if !rep.data_source.is_empty() {
+        out.data_source = rep.data_source.clone();
+    }
 }
 
 /// 把批量执行结果写入回传结构：数据源 / 耗时 / 逐池明细行 + 日志。

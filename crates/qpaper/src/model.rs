@@ -18,11 +18,15 @@ pub const STATUS_STOPPED: &str = "stopped";
 pub const STATUS_ARCHIVED: &str = "archived";
 
 /// 策略选项（名称, 中文显示）。
-pub const STRATEGY_CHOICES: [(&str, &str); 4] = [
+/// 前 4 个是技术指标/风格策略（`qengine::StrategyKind`）；后 2 个是研究落地选股：
+/// `b_all5`（Study B 多因子）与 `cb_low`（可转债低价），由 `qpaper::screen` 打分。
+pub const STRATEGY_CHOICES: [(&str, &str); 6] = [
     ("lowvol", "低波动"),
     ("microcap", "微盘"),
     ("momentum", "动量"),
     ("reversal", "反转"),
+    ("b_all5", "B_all5 多因子"),
+    ("cb_low", "可转债低价"),
 ];
 
 /// 策略中文名。
@@ -118,6 +122,16 @@ impl PoolConfig {
         StrategyKind::parse(&self.strategy, self.lookback.max(1))
     }
 
+    /// B_all5 多因子选股（`qpaper::screen::select_b_all5`）。
+    pub fn is_b_all5(&self) -> bool {
+        self.strategy == "b_all5"
+    }
+
+    /// 可转债低价（独立行情面板，`qpaper::screen::select_cb_low`）。
+    pub fn is_cb(&self) -> bool {
+        self.strategy == "cb_low"
+    }
+
     /// 选股参数。
     pub fn select_params(&self) -> SelectParams {
         SelectParams {
@@ -183,7 +197,7 @@ impl PoolConfig {
         }
         if !STRATEGY_CHOICES.iter().any(|(k, _)| *k == self.strategy) {
             return Err(format!(
-                "未知策略 {}（可选: lowvol | microcap | momentum | reversal）",
+                "未知策略 {}（可选: lowvol | microcap | momentum | reversal | b_all5 | cb_low）",
                 self.strategy
             ));
         }
@@ -472,6 +486,69 @@ pub fn today_local() -> qcore::Date {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     ((secs + 8 * 3600).div_euclid(86_400)) as qcore::Date
+}
+
+/// 自动模式状态（`paper_auto_state` 单行）：开关 + 上次检查时间 / 数据日期 / 结果。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoState {
+    /// 自动模式开关：应用启动 / 数据同步后自动检查并执行。
+    pub enabled: bool,
+    /// 上次自动检查时间（本地时间）。
+    pub last_check_at: String,
+    /// 上次自动检查时看到的最新数据交易日。
+    pub last_data_date: String,
+    /// ok | noop | partial | error | disabled
+    pub last_status: String,
+    pub last_message: String,
+    pub updated_at: String,
+}
+
+impl Default for AutoState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            last_check_at: String::new(),
+            last_data_date: String::new(),
+            last_status: String::new(),
+            last_message: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// 每日自动任务运行记录（`paper_auto_runs`，只追加）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoRunRow {
+    pub run_id: String,
+    /// startup | data_sync | manual | cli
+    pub trigger: String,
+    /// 本次检查看到的最新数据交易日。
+    pub data_date: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub secs: f64,
+    pub pools_total: i32,
+    pub pools_run: i32,
+    pub pools_skipped: i32,
+    pub n_candidates: i32,
+    /// ok | noop | partial | error | disabled
+    pub status: String,
+    pub message: String,
+    pub created_at: String,
+}
+
+/// 每日候选名单一行（`paper_candidates`，按交易日 + 策略只追加）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CandidateRow {
+    pub trade_date: String,
+    /// 策略键：lowvol | microcap | momentum | reversal | b_all5 | cb_low | wf_current
+    pub strategy: String,
+    pub symbol: String,
+    pub rank: i32,
+    pub score: f64,
+    /// 来源资金池（为空表示策略级每日候选）
+    pub pool_id: String,
+    pub created_at: String,
 }
 
 #[cfg(test)]
