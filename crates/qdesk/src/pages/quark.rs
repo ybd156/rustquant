@@ -5,7 +5,7 @@
 //!   （自动打开浏览器授权页，界面同时给出可点击的授权链接作为兜底）；
 //! - 同步由 `python scripts/sync_datahub.py` 完成（只下载新增/更新文件、逐个校验 SHA256），
 //!   stdout/stderr 逐行流入界面日志，界面永不阻塞；
-//! - 每个交易日（周一至周五）`auto_time`（默认 16:30）之后、已登录且当天未自动同步过时，由后台调度线程自动触发；
+//! - 每个交易日（周一至周五）`auto_time`（默认 18:10）之后、已登录且当天未自动同步过时，由后台调度线程自动触发；
 //! - 同步成功后置位 `need_db_sync` / `need_info_refresh`，数据页随即刷新体检并触发 qdata 分片库同步；
 //! - 配置存放在 `<workspace>/.cache/settings.json` 的 `quark` 段（与 realtime / ths / wencai 等段并列）。
 
@@ -26,7 +26,7 @@ use super::{date_full, kv};
 /// a-stock-quark 主数据集公开分享链接（提取码已带在 URL 里）。
 const DEFAULT_SHARE_URL: &str = "https://pan.quark.cn/s/363de4ac7e04?pwd=D7f8";
 /// 默认自动同步时间（收盘后，本机东八区）。
-const DEFAULT_AUTO_TIME: &str = "16:30";
+const DEFAULT_AUTO_TIME: &str = "18:10";
 /// 界面日志保留的最大行数。
 const LOG_MAX: usize = 200;
 

@@ -31,7 +31,7 @@
 - **日历**：交易日历月视图读取本地 `reference/trade_calendar.parquet`（无需联网），支持翻月、回到今天、刷新；财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权 五类事件待 `qrealtime` 日历后端（t31）接入后显示，当前未接入时显示空态说明，不阻塞页面。
 - **每日总结**：读取 `<项目根>/docs/daily/index.json`（`qcore::workspace_root()` 的父目录，可用 `RUSTQUANT_DOCS_DAILY` 覆盖），按 `reports[]` 倒序展示，正文按 `path` 只读渲染 Markdown（标题/引用/列表/表格），`data_asof` 显示行情、净值/结算、新闻截止日；约每 2 秒检查 `index.json` mtime 自动刷新；文件缺失时显示空态「尚无每日总结，运行 t28_daily_summary.py 生成」。
 - **同花顺下单**：默认禁用；需在「同花顺连接」页显式开启下单开关（二次确认），且单笔金额/数量不超过配置上限；所有请求写脱敏审计日志。需先启动同花顺客户端并运行 `ths-trade` 网关；未运行时页面给出指引，不崩溃。
-- **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 16:30，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
+- **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 18:10，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
 - 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-13>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
 
 ## 2. 数据目录约定

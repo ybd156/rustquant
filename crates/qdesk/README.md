@@ -16,9 +16,9 @@
 ### 界面与行为
 
 - 卡片位置：数据管理页底部。展示：登录状态、上次同步时间与摘要、数据最新日期、自动同步开关、网盘分享链接（可改）、「立即同步 / 检测登录 / 登录夸克网盘」、实时日志（最新在上）、授权链接兜底。
-- 后台线程执行同步/登录，界面不阻塞；每交易日 `auto_time`（默认 16:30）后、周一至周五、已登录且当天未自动同步过时自动触发（调度线程每 30 秒检查一次）。
+- 后台线程执行同步/登录，界面不阻塞；每交易日 `auto_time`（默认 18:10）后、周一至周五、已登录且当天未自动同步过时自动触发（调度线程每 30 秒检查一次）。
 - 同步成功后自动重新体检并触发 qdata 分片库同步（`App::start_info` / `App::start_db_sync(false)`）。
-- 配置：`.cache/settings.json` 的 `quark` 段：`auto_sync`（默认 true）、`auto_time`（默认 `16:30`）、`share_url`、`python_path`、`node_path`、`cli_path`、`last_sync_at`、`last_sync_summary`、`last_auto_date`。环境变量 `RUSTQUANT_PYTHON` / `RUSTQUANT_NODE` / `RUSTQUANT_QUARK_CLI` 可覆盖程序路径。
+- 配置：`.cache/settings.json` 的 `quark` 段：`auto_sync`（默认 true）、`auto_time`（默认 `18:10`）、`share_url`、`python_path`、`node_path`、`cli_path`、`last_sync_at`、`last_sync_summary`、`last_auto_date`。环境变量 `RUSTQUANT_PYTHON` / `RUSTQUANT_NODE` / `RUSTQUANT_QUARK_CLI` 可覆盖程序路径。
 
 ### 手动运行（不经界面）
 
