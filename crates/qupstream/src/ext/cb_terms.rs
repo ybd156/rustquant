@@ -720,7 +720,7 @@ mod tests {
             "EXECUTE_REASON_HS": "4",
             "EXPIRE_DATE": "2025-02-01",
             "CEASE_DATE": "2025-02-10",
-        }]);
+        })];
         let mut jsl: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
         let mut redeem = BTreeMap::new();
         redeem.insert(
