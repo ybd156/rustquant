@@ -56,7 +56,7 @@ impl Default for WeightPolicy {
 }
 
 impl WeightPolicy {
-    /// CLI 名称：`equal` / `ewma_excess` / `ewma_ic`。
+    /// CLI 名称：`equal` / `ewma_excess` / `ewma_ic`（解析时连字符别名 `ewma-excess` / `ewma-ic` 等价）。
     pub fn kind_name(&self) -> &'static str {
         match self {
             WeightPolicy::Equal => "equal",
@@ -93,8 +93,10 @@ impl WeightPolicy {
     }
 
     /// 解析策略名（默认参数取设计文档 §3.3 的已验证/候选配置）。
+    /// 连字符与下划线写法均接受：`ewma-excess` ≡ `ewma_excess`，`ewma-ic` ≡ `ewma_ic`。
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
             "equal" | "eq" | "" => Some(WeightPolicy::Equal),
             "ewma_excess" | "excess" | "ewma" => Some(WeightPolicy::EwmaExcess {
                 lam: DEFAULT_LAM,
@@ -811,6 +813,17 @@ mod tests {
         assert!(WeightPolicy::parse("ewma_excess").unwrap().is_equal() == false);
         assert_eq!(WeightPolicy::parse("ewma_excess").unwrap().kind_name(), "ewma_excess");
         assert_eq!(WeightPolicy::parse("ewma_ic").unwrap().signal(), "ic");
+        // 连字符别名与下划线等价（CLI 帮助文本写 ewma-excess / ewma-ic）
+        assert_eq!(
+            WeightPolicy::parse("ewma-excess"),
+            WeightPolicy::parse("ewma_excess")
+        );
+        assert_eq!(WeightPolicy::parse("ewma-ic"), WeightPolicy::parse("ewma_ic"));
+        assert_eq!(WeightPolicy::parse(" EWMA-EXCESS ").unwrap().kind_name(), "ewma_excess");
+        assert_eq!(WeightPolicy::parse("ewma-ic").unwrap().kind_name(), "ewma_ic");
+        assert_eq!(WeightPolicy::parse("ewma-ic").unwrap().signal(), "ic");
+        assert!(WeightPolicy::parse("ewma-unknown").is_none());
+        assert!(WeightPolicy::parse("ewma_excess_extra").is_none());
         assert!(WeightPolicy::parse("nope").is_none());
         assert!(WeightPolicy::default().is_equal());
         // serde tag roundtrip
