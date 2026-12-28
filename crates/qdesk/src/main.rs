@@ -118,6 +118,8 @@ pub struct App {
     /// 截屏模式下要保留的页面页签与报告子页签（回测完成时不被重置）。
     pub shot_tab: usize,
     pub shot_report_tab: usize,
+    /// 本帧待立即应用的滚轮像素位移（由 raw_input_hook 把 Line/Page 滚轮换算成像素，跳过 egui 平滑）。
+    pub wheel_px: egui::Vec2,
     /// 同花顺连接页状态（tab = 6）。
     pub ths: crate::ths::ThsState,
     /// 问财选股页状态（tab = 7）。
@@ -245,6 +247,7 @@ impl App {
             shot_ready_since: None,
             shot_tab: tab,
             shot_report_tab: report_tab,
+            wheel_px: egui::Vec2::ZERO,
             ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
             wq: crate::wq::WqState::new(cc.egui_ctx.clone()),
             rt: crate::rt::RtState::new(cc.egui_ctx.clone()),
@@ -1988,7 +1991,61 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Windows 鼠标滚轮是 Line 单位，egui 默认先攒进 unprocessed_wheel_delta 再做约 0.1s 指数平滑，
+        // 滚动明显拖尾、不跟手。这里把 Line/Page 滚轮直接换算成像素，由 ui() 在本帧一次性应用。
+        if raw_input.events.is_empty() {
+            return;
+        }
+        let opts = ctx.options(|o| o.input_options.clone());
+        let page_h = raw_input
+            .screen_rect
+            .map(|r| r.height())
+            .unwrap_or(800.0);
+        let mut wheel = egui::Vec2::ZERO;
+        let mut keep = Vec::with_capacity(raw_input.events.len());
+        for ev in raw_input.events.drain(..) {
+            if let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = &ev
+            {
+                if !modifiers.matches_any(opts.zoom_modifier)
+                    && matches!(
+                        unit,
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page
+                    )
+                {
+                    let mut d = match unit {
+                        egui::MouseWheelUnit::Line => *delta * opts.line_scroll_speed,
+                        _ => *delta * page_h,
+                    };
+                    let is_h = modifiers.matches_any(opts.horizontal_scroll_modifier);
+                    let is_v = modifiers.matches_any(opts.vertical_scroll_modifier);
+                    if is_h && !is_v {
+                        d = egui::vec2(d.x + d.y, 0.0);
+                    } else if !is_h && is_v {
+                        d = egui::vec2(0.0, d.x + d.y);
+                    }
+                    wheel += d;
+                    continue;
+                }
+            }
+            keep.push(ev);
+        }
+        raw_input.events = keep;
+        self.wheel_px += wheel;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let wheel_px = std::mem::take(&mut self.wheel_px);
+        if wheel_px != egui::Vec2::ZERO {
+            ui.ctx().input_mut(|i| {
+                i.smooth_scroll_delta += wheel_px;
+            });
+        }
         self.poll(ui.ctx());
 
         // ---------- 底栏（全宽深色）：状态指示 + 运行统计 ----------
