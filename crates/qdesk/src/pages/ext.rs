@@ -37,9 +37,10 @@ const DEFAULT_WHAT: &str = "all";
 const LOG_MAX: usize = 200;
 
 /// 可选采集范围（与 `--what` 取值一致）。
-const WHATS: [(&str, &str); 6] = [
-    ("all", "全部（cb + lhb + moneyflow + north + attention）"),
+const WHATS: [(&str, &str); 7] = [
+    ("all", "全部（cb + cb_terms + lhb + moneyflow + north + attention）"),
     ("cb", "可转债估值（约 10 秒）"),
+    ("cb_terms", "可转债条款（约 10–30 秒）"),
     ("lhb", "龙虎榜（约 30 秒）"),
     ("moneyflow", "资金流（全市场，约 15 分钟）"),
     ("north", "北向资金（约 30 秒）"),
@@ -145,6 +146,7 @@ fn save_cfg(cfg: &ExtCfg) {
 fn normalize_what(s: &str) -> &'static str {
     match s.trim().to_ascii_lowercase().as_str() {
         "cb" => "cb",
+        "cb_terms" => "cb_terms",
         "lhb" => "lhb",
         "moneyflow" => "moneyflow",
         "north" => "north",
@@ -850,6 +852,8 @@ mod tests {
     fn what_values_are_normalized() {
         assert_eq!(normalize_what("all"), "all");
         assert_eq!(normalize_what("CB"), "cb");
+        assert_eq!(normalize_what("cb_terms"), "cb_terms");
+        assert_eq!(normalize_what(" CB_Terms "), "cb_terms");
         assert_eq!(normalize_what(" Lhb "), "lhb");
         assert_eq!(normalize_what("moneyflow"), "moneyflow");
         assert_eq!(normalize_what("north"), "north");

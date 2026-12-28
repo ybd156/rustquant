@@ -56,7 +56,7 @@ fn usage() {
   rustquant data sync  [--data-root PATH] [--db DIR]    增量同步到本地分片 DuckDB 库（单分片 ≤100MB）
   rustquant data status[--data-root PATH] [--db DIR]    查看分片库状态
   rustquant data shards[--data-root PATH] [--db DIR]    列出分片文件与大小
-  rustquant data ext   [--data-root PATH]                查看扩展数据源新鲜度（ext_data：可转债估值/龙虎榜/资金流/北向/关注度）
+  rustquant data ext   [--data-root PATH]                查看扩展数据源新鲜度（ext_data：可转债估值/可转债条款/龙虎榜/资金流/北向/关注度）
   rustquant backtest   [--data-root PATH] --strategy lowvol|microcap|momentum|reversal
                        [--lookback 250] [--top 10] [--rebalance 10]
                        [--start 2021-01-01] [--end 2026-12-24]

@@ -1,8 +1,10 @@
-//! ext_data 扩展数据源新鲜度扫描（可转债估值 / 龙虎榜 / 资金流 / 北向资金 / 关注度榜单）。
+//! ext_data 扩展数据源新鲜度扫描（可转债估值 / 可转债条款 / 龙虎榜 / 资金流 / 北向资金 / 关注度榜单）。
 //!
 //! 目录约定（root = `行情/quant_data_v2`，由 `scripts/upstream_sync_ext.py` 写入，全部为 parquet）：
 //! - `ext_data/cb/cb_daily_panel.parquet`：date(TIMESTAMP_NS), code, conv_value, premium, transfer_price, dual_low, ...
 //! - `ext_data/cb/cb_list.parquet`：可转债列表（SECURITY_CODE, TRANSFER_PRICE, ...）
+//! - `ext_data/cb/cb_terms.parquet`：可转债条款快照（zcode, asof_date, redeem_status, redeem_notice_date, put_status, adjust_upcoming_date, ...）
+//! - `ext_data/cb/cb_adjust_logs.parquet`：下修历史（zcode, meeting_date, prev_transfer_price, new_transfer_price, effective_date, ...）
 //! - `ext_data/lhb/lhb_detail_<YYYY>.parquet`：TRADE_DATE, SECURITY_CODE, ...（机构 lhb_org_*、席位 lhb_seat_* 同目录）
 //! - `ext_data/moneyflow/mf_daily_<YYYY>.parquet`：date, code, symbol, netamount, ...
 //! - `ext_data/northbound/north_deal_<YYYY>.parquet`：date, mutual_type, net_deal_amt, ...
@@ -57,11 +59,12 @@ pub fn fmt_count(n: u64) -> String {
     }
 }
 
-/// 扫描 `root/ext_data` 下五类扩展数据源的新鲜度（固定顺序：cb、lhb、moneyflow、north、attention）。
+/// 扫描 `root/ext_data` 下六类扩展数据源的新鲜度（固定顺序：cb、cb_terms、lhb、moneyflow、north、attention）。
 pub fn scan_ext_freshness(root: &Path) -> Vec<ExtFreshness> {
     let ext = root.join("ext_data");
     vec![
         scan_cb(&ext),
+        scan_cb_terms(&ext),
         scan_lhb(&ext),
         scan_moneyflow(&ext),
         scan_north(&ext),
@@ -308,7 +311,7 @@ fn missing(
     }
 }
 
-// ==================== 五类数据源 ====================
+// ==================== 六类数据源 ====================
 
 /// 可转债估值：cb_daily_panel.parquet 的 conv_value 非空行（date 为 TIMESTAMP_NS）。
 fn scan_cb(ext: &Path) -> ExtFreshness {
@@ -347,6 +350,51 @@ fn scan_cb(ext: &Path) -> ExtFreshness {
     ExtFreshness {
         key: "cb",
         label: "可转债估值",
+        latest_date: latest,
+        first_date: tally.first().map(|s| s.to_string()),
+        latest_rows,
+        total_rows: tally.total(),
+        files: ok,
+        note,
+        error: join_errs(&errs),
+    }
+}
+
+/// 可转债条款：cb_terms.parquet 的 asof_date（采集日快照，整表 as-of 该日）；下修历史 cb_adjust_logs.parquet 只计入说明。
+fn scan_cb_terms(ext: &Path) -> ExtFreshness {
+    let dir = ext.join("cb");
+    let terms = dir.join("cb_terms.parquet");
+    if !terms.is_file() {
+        return missing(
+            "cb_terms",
+            "可转债条款",
+            "cb/cb_terms.parquet",
+            &[],
+            Vec::new(),
+        );
+    }
+    let (tally, ok, errs) = tally_files(&[terms.clone()], "asof_date", None);
+    if ok == 0 {
+        return missing(
+            "cb_terms",
+            "可转债条款",
+            "cb/cb_terms.parquet",
+            &[terms],
+            errs,
+        );
+    }
+    let logs_rows = parquet_rows(&dir.join("cb_adjust_logs.parquet"));
+    let mut note = format!("条款快照 as-of asof_date（{} 个快照日）", tally.days());
+    if let Some(n) = logs_rows {
+        note.push_str(&format!(" · 下修历史 {n} 条"));
+    }
+    let (latest, latest_rows) = match tally.latest() {
+        Some((d, n)) => (Some(d.to_string()), n),
+        None => (None, 0),
+    };
+    ExtFreshness {
+        key: "cb_terms",
+        label: "可转债条款",
         latest_date: latest,
         first_date: tally.first().map(|s| s.to_string()),
         latest_rows,
@@ -594,9 +642,12 @@ mod tests {
     fn scan_empty_root_reports_all_sources_missing() {
         let root = tmp_root("empty");
         let list = scan_ext_freshness(&root);
-        assert_eq!(list.len(), 5);
+        assert_eq!(list.len(), 6);
         let keys: Vec<&str> = list.iter().map(|f| f.key).collect();
-        assert_eq!(keys, vec!["cb", "lhb", "moneyflow", "north", "attention"]);
+        assert_eq!(
+            keys,
+            vec!["cb", "cb_terms", "lhb", "moneyflow", "north", "attention"]
+        );
         for f in &list {
             assert!(f.latest_date.is_none(), "{} 应缺失", f.key);
             assert_eq!(f.total_rows, 0);
@@ -608,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_reads_all_five_sources() {
+    fn scan_reads_all_six_sources() {
         let root = tmp_root("full");
         let ext = root.join("ext_data");
 
@@ -622,6 +673,19 @@ mod tests {
         write_parquet(
             &ext.join("cb/cb_list.parquet"),
             "SELECT '113001' AS SECURITY_CODE, 12.3 AS TRANSFER_PRICE UNION ALL SELECT '113002', 9.8",
+        );
+
+        // 可转债条款：asof_date 快照日（两个快照日合并统计）；下修历史只计入说明。
+        write_parquet(
+            &ext.join("cb/cb_terms.parquet"),
+            "SELECT '113643' AS zcode, DATE '2026-12-26' AS asof_date, 'Y' AS redeem_status
+             UNION ALL SELECT '111009', DATE '2026-12-26', 'N'
+             UNION ALL SELECT '110081', DATE '2026-12-19', 'N'",
+        );
+        write_parquet(
+            &ext.join("cb/cb_adjust_logs.parquet"),
+            "SELECT '113643' AS zcode, DATE '2025-05-07' AS meeting_date, 15.03 AS prev_transfer_price
+             UNION ALL SELECT '123114', DATE '2026-11-23', 20.0",
         );
 
         // 龙虎榜：TRADE_DATE（DATE）。
@@ -684,6 +748,15 @@ mod tests {
         assert_eq!(cb.files, 1);
         assert!(cb.error.is_none());
         assert!(cb.note.contains("cb_list 2 条"), "{}", cb.note);
+
+        let ct = get("cb_terms");
+        assert_eq!(ct.latest_date.as_deref(), Some("2026-12-26"));
+        assert_eq!(ct.first_date.as_deref(), Some("2026-12-19"));
+        assert_eq!(ct.latest_rows, 2, "最新快照日 2 行");
+        assert_eq!(ct.total_rows, 3);
+        assert_eq!(ct.files, 1);
+        assert!(ct.error.is_none());
+        assert!(ct.note.contains("下修历史 2 条"), "{}", ct.note);
 
         let lhb = get("lhb");
         assert_eq!(lhb.latest_date.as_deref(), Some("2026-12-25"));

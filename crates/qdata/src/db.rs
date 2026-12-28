@@ -204,6 +204,10 @@ enum Ds {
     LhbOrg,
     /// 龙虎榜营业部买卖席位（`RPT_BILLBOARD_DAILYDETAILSBUY/SELL`，按年分片，含 direction=buy/sell）。
     LhbSeat,
+    /// 可转债条款快照（`ext_data/cb/cb_terms.parquet`：强赎/下修/回售/到期/剩余规模，asof_date=采集日）。
+    CbTerms,
+    /// 可转债下修历史（`ext_data/cb/cb_adjust_logs.parquet`，key=zcode+meeting_date）。
+    CbAdjustLogs,
 }
 
 impl Ds {
@@ -245,6 +249,8 @@ impl Ds {
             Ds::LhbDetail => "lhb_detail",
             Ds::LhbOrg => "lhb_org",
             Ds::LhbSeat => "lhb_seat",
+            Ds::CbTerms => "cb_terms",
+            Ds::CbAdjustLogs => "cb_adjust_logs",
         }
     }
 
@@ -509,6 +515,20 @@ fn collect_source_files(store: &Store) -> Vec<SrcFile> {
             String::new(),
             "cb_valuation".to_string(),
             root.join("ext_data/cb/cb_daily_panel.parquet"),
+        );
+        push(
+            "quant/ext_data/cb/cb_terms.parquet".to_string(),
+            Ds::CbTerms,
+            String::new(),
+            "cb_terms".to_string(),
+            root.join("ext_data/cb/cb_terms.parquet"),
+        );
+        push(
+            "quant/ext_data/cb/cb_adjust_logs.parquet".to_string(),
+            Ds::CbAdjustLogs,
+            String::new(),
+            "cb_adjust_logs".to_string(),
+            root.join("ext_data/cb/cb_adjust_logs.parquet"),
         );
         for (name, path) in list_parquet(&root.join("ext_data/lhb")) {
             if let Some((ds, y)) = parse_lhb_shard_name(&name) {
@@ -1495,7 +1515,9 @@ impl Db {
             | Ds::NewsCctv
             | Ds::LhbDetail
             | Ds::LhbOrg
-            | Ds::LhbSeat => format!("CREATE TABLE data AS SELECT * FROM {list}"),
+            | Ds::LhbSeat
+            | Ds::CbTerms
+            | Ds::CbAdjustLogs => format!("CREATE TABLE data AS SELECT * FROM {list}"),
             Ds::Master => return Err(anyhow!("master 不生成分片文件")),
         };
         Ok(sql)
@@ -1927,6 +1949,8 @@ mod tests {
         assert_eq!(Ds::LhbOrg.name(), "lhb_org");
         assert_eq!(Ds::LhbSeat.name(), "lhb_seat");
         assert_eq!(Ds::CbValuation.name(), "cb_valuation");
+        assert_eq!(Ds::CbTerms.name(), "cb_terms");
+        assert_eq!(Ds::CbAdjustLogs.name(), "cb_adjust_logs");
         // 分片名与 shard_sql 直通臂一致：{ds.name()}__{year}
         let (ds, y) = parse_lhb_shard_name("lhb_org_2024.parquet").unwrap();
         assert_eq!(format!("{}__{y}", ds.name()), "lhb_org__2024");
