@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use eframe::egui;
 use egui::{Align2, CornerRadius, FontId, Pos2, RichText, Sense, Stroke, Vec2};
@@ -40,8 +41,35 @@ impl DayEvents {
     }
 }
 
+fn event_item(e: qrealtime::CalendarEvent) -> EventItem {
+    EventItem {
+        title: e.title,
+        detail: e.detail,
+        tag: e.tag,
+    }
+}
+
+fn day_events_from_calendar(d: qrealtime::CalendarDay) -> DayEvents {
+    DayEvents {
+        date: d.date,
+        econ: d.econ.into_iter().map(event_item).collect(),
+        ipos: d.ipos.into_iter().map(event_item).collect(),
+        unlocks: d.unlocks.into_iter().map(event_item).collect(),
+        earnings: d.earnings.into_iter().map(event_item).collect(),
+        dividends: d.dividends.into_iter().map(event_item).collect(),
+    }
+}
+
 enum CalMsg {
     Trading(Result<Vec<Date>, String>),
+    Events {
+        req: u64,
+        year: i32,
+        month: u32,
+        days: Vec<DayEvents>,
+        warnings: Vec<String>,
+        elapsed_ms: u64,
+    },
 }
 
 pub struct CalendarState {
@@ -57,9 +85,14 @@ pub struct CalendarState {
     pub loaded: bool,
     pub error: Option<String>,
     pub events: Vec<DayEvents>,
-    /// 日历事件后端未接入时的说明（接入后置 None）。
-    pub events_note: Option<String>,
+    pub events_loading: bool,
+    pub events_loaded: bool,
+    pub events_month: Option<(i32, u32)>,
+    pub events_pending: Option<(i32, u32)>,
+    pub events_elapsed_ms: Option<u64>,
+    pub events_total: usize,
     pub events_error: Option<String>,
+    events_req: u64,
 }
 
 impl CalendarState {
@@ -80,16 +113,21 @@ impl CalendarState {
             loaded: false,
             error: None,
             events: Vec::new(),
-            events_note: Some(
-                "财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权：qrealtime 日历后端（t31）尚未接入，当前仅显示本地交易日历。"
-                    .to_string(),
-            ),
+            events_loading: false,
+            events_loaded: false,
+            events_month: None,
+            events_pending: None,
+            events_elapsed_ms: None,
+            events_total: 0,
             events_error: None,
+            events_req: 0,
         }
     }
 
     pub fn ready_for_shot(&self) -> bool {
-        self.loaded || self.error.is_some()
+        let trade_ready = self.loaded || self.error.is_some();
+        let events_ready = self.events_loaded || self.events_error.is_some();
+        trade_ready && events_ready
     }
 
     pub fn nav_badge(&self) -> Option<String> {
@@ -113,12 +151,22 @@ impl CalendarState {
         } else {
             "非交易日"
         };
-        format!(
-            "交易日历 {} 天 · 已选 {}（{}）",
-            self.trading.len(),
-            sel,
-            tag
-        )
+        if self.events_loading {
+            format!(
+                "交易日历 {} 天 · 事件加载中… · 已选 {}（{}）",
+                self.trading.len(),
+                sel,
+                tag
+            )
+        } else {
+            format!(
+                "交易日历 {} 天 · 事件 {} 条 · 已选 {}（{}）",
+                self.trading.len(),
+                self.events_total,
+                sel,
+                tag
+            )
+        }
     }
 
     /// 首次进入页面时后台读取本地交易日历（不阻塞 UI）。
@@ -127,6 +175,64 @@ impl CalendarState {
             return;
         }
         self.start_load(root);
+    }
+
+    /// 当前月份的事件若未加载（或月份已切换），后台抓取 qrealtime 5 类事件。
+    fn ensure_events(&mut self) {
+        let key = (self.year, self.month);
+        if self.events_loaded && self.events_month == Some(key) {
+            return;
+        }
+        if self.events_loading && self.events_pending == Some(key) {
+            return;
+        }
+        self.start_events(key);
+    }
+
+    fn start_events(&mut self, key: (i32, u32)) {
+        let (start, end) = match qrealtime::calendar::month_range(key.0, key.1) {
+            Ok(r) => r,
+            Err(e) => {
+                self.events_loading = false;
+                self.events_pending = None;
+                self.events_loaded = true;
+                self.events_month = Some(key);
+                self.events_error = Some(e);
+                return;
+            }
+        };
+        if self.events_month != Some(key) {
+            self.events.clear();
+            self.events_total = 0;
+        }
+        self.events_req = self.events_req.wrapping_add(1);
+        let req = self.events_req;
+        self.events_loading = true;
+        self.events_pending = Some(key);
+        self.events_elapsed_ms = None;
+        self.events_error = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let snap = qrealtime::fetch_calendar(&start, &end);
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let warnings = snap.errors.clone();
+            let days: Vec<DayEvents> = snap
+                .days()
+                .into_iter()
+                .map(day_events_from_calendar)
+                .collect();
+            let _ = tx.send(CalMsg::Events {
+                req,
+                year: key.0,
+                month: key.1,
+                days,
+                warnings,
+                elapsed_ms,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn start_load(&mut self, root: &str) {
@@ -166,6 +272,34 @@ impl CalendarState {
                         Err(e) => {
                             self.error = Some(e);
                         }
+                    }
+                }
+                CalMsg::Events {
+                    req,
+                    year,
+                    month,
+                    days,
+                    warnings,
+                    elapsed_ms,
+                } => {
+                    if req != self.events_req {
+                        continue;
+                    }
+                    self.events_loading = false;
+                    self.events_pending = None;
+                    self.events_loaded = true;
+                    self.events_month = Some((year, month));
+                    self.events_elapsed_ms = Some(elapsed_ms);
+                    self.events_total = days.iter().map(|d| d.total()).sum();
+                    self.events = days;
+                    if warnings.is_empty() {
+                        self.events_error = None;
+                    } else if self.events_total == 0 {
+                        self.events_error =
+                            Some(format!("5 类事件抓取失败：{}", warnings.join("；")));
+                    } else {
+                        self.events_error =
+                            Some(format!("部分数据源失败：{}", warnings.join("；")));
                     }
                 }
             }
@@ -218,6 +352,7 @@ impl CalendarState {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, root: &str) {
         self.ensure_loaded(root);
+        self.ensure_events();
         self.poll();
 
         let mut reload = false;
@@ -273,26 +408,68 @@ impl CalendarState {
         if reload {
             self.loaded = false;
             self.loading = false;
+            self.events_loaded = false;
+            self.events_month = None;
+            self.events_error = None;
             self.start_load(root);
+            let key = (self.year, self.month);
+            self.start_events(key);
         }
 
-        if let Some(note) = self.events_note.clone() {
-            ui.add_space(8.0);
-            strip_frame().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(note).size(FS_SMALL).color(MUTED));
-            });
-        }
-        if let Some(e) = self.events_error.clone() {
-            ui.add_space(8.0);
-            strip_frame().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("日历事件加载失败：{e}"))
+        let mut retry_events = false;
+        ui.add_space(8.0);
+        strip_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if self.events_loading {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "正在后台抓取 {:04} 年 {:02} 月 财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权…",
+                            self.year, self.month
+                        ))
                         .size(FS_SMALL)
-                        .color(UP),
-                );
+                        .color(MUTED),
+                    );
+                } else if let Some(e) = &self.events_error {
+                    ui.label(
+                        RichText::new(format!("日历事件加载失败：{e}"))
+                            .size(FS_SMALL)
+                            .color(UP),
+                    );
+                    if ghost_button(ui, "重试") {
+                        retry_events = true;
+                    }
+                } else if self.events_loaded {
+                    let ms = self.events_elapsed_ms.unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!(
+                            "数据源：qrealtime 日历（东财数据中心 5 类事件）+ 本地交易日历 · {:04} 年 {:02} 月事件 {} 条 · 加载 {:.2}s",
+                            self.year,
+                            self.month,
+                            self.events_total,
+                            ms as f64 / 1000.0
+                        ))
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost_button(ui, "重试") {
+                            retry_events = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("等待加载本月日历事件…")
+                            .size(FS_SMALL)
+                            .color(MUTED),
+                    );
+                }
             });
+        });
+        if retry_events {
+            let key = (self.year, self.month);
+            self.start_events(key);
         }
 
         ui.add_space(10.0);
@@ -448,11 +625,20 @@ impl CalendarState {
                                 );
                             }
                             if ev_n > 0 {
-                                p.text(
-                                    Pos2::new(rect.right() - 5.0, rect.bottom() - 11.0),
-                                    Align2::RIGHT_CENTER,
+                                let g = p.layout_no_wrap(
                                     format!("{ev_n} 事件"),
                                     FontId::proportional(9.5),
+                                    ACCENT,
+                                );
+                                let tx = rect.right() - 5.0 - g.size().x;
+                                p.circle_filled(
+                                    Pos2::new(tx - 5.0, rect.bottom() - 11.0),
+                                    2.2,
+                                    ACCENT,
+                                );
+                                p.galley(
+                                    Pos2::new(tx, rect.bottom() - 11.0 - g.size().y * 0.5),
+                                    g,
                                     ACCENT,
                                 );
                             }
@@ -541,12 +727,15 @@ impl CalendarState {
                 .collect();
             rows.sort_by(|a, b| a.date.cmp(&b.date));
             if rows.is_empty() {
+                let msg = if self.events_loading {
+                    "正在加载本月事件…"
+                } else if self.events_loaded {
+                    "本月暂无事件数据。"
+                } else {
+                    "等待加载本月事件…"
+                };
                 ui.label(
-                    RichText::new(
-                        "本月暂无事件数据。财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权接入 qrealtime 日历后端后自动显示。",
-                    )
-                    .size(FS_SMALL)
-                    .color(MUTED),
+                    RichText::new(msg).size(FS_SMALL).color(MUTED),
                 );
                 return;
             }

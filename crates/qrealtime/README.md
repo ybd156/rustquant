@@ -239,7 +239,7 @@ snap.day("2026-12-31").map(|d| d.total());               // 单日聚合；Calen
 
 | 类别 `CalendarKind` | reportName | 关键字段 |
 | --- | --- | --- |
-| `Econ` 财经事件/经济数据 | `RPT_ECONOMICVALUE_FOCUS` | `EconEvent{id,date,time,start,end,kind,city,title,content}`；`kind` 取 `FE_TYPE`（经济数据/行业会议/高峰论坛/事件/其他） |
+| `Econ` 财经事件/经济数据 | `RPT_CPH_FECALENDAR` | `EconEvent{id,date,time,start,end,kind,city,title,content}`；`kind` 取 `FE_TYPE`（经济数据/行业会议/高峰论坛/事件/其他） |
 | `Ipo` 新股申购 | `RPTA_APP_IPOAPPLY` | `IpoApply{code,name,apply_code,apply_date,listing_date,issue_price,online_apply_upper,issue_num,industry,market,issue_state}` |
 | `Unlock` 限售解禁 | `RPT_LIFT_STAGE` | `UnlockEvent{code,name,free_date,free_shares,lift_market_cap,shares_type,b20_adjchrate,a20_adjchrate,free_ratio,total_ratio,holder_num,market}`（`free_shares` 万股、`lift_market_cap` 万元） |
 | `Earnings` 财报预约披露 | `RPT_PUBLIC_BS_APPOIN` | `EarningsAppoint{code,name,report_name,report_date,appoint_date,first_appoint_date,actual_date,published,change,change_days,quarter,board}` |
