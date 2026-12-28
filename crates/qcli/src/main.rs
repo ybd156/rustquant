@@ -98,7 +98,7 @@ fn usage() {
                        区分资金池（pool + pool_nav/orders/fills 只追加）；行情只从 DuckDB 库载入，
                        不回落 Parquet 直读。--include-ext 把 B_all5 多因子与可转债低价轮动纳入候选
                        网格与自学习臂；自学习闭环按已结算预测（超额/IC，严格 lag2）更新各臂权重，
-                       默认 --policy equal（等权先验），ewma-excess / ewma-ic 为 shadow 候选。
+                       默认 --policy equal（等权先验），ewma-excess / ewma-ic 为 shadow 候选（下划线写法 ewma_excess / ewma_ic 同样接受）。
   rustquant serve      [--data-root PATH] [--port 8787]
   rustquant paper      [list | create | run | show | start | stop | archive | restore | reset | edit | delete]
                        虚拟资金池：每个策略实例一个独立资金池（策略/参数/初始资金/起始日期/状态），
@@ -1431,7 +1431,11 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
         policy: {
             let s = opt_or(args, "--policy", "equal");
             WeightPolicy::parse(&s)
-                .ok_or_else(|| anyhow!("未知 --policy: {s}（可用: equal | ewma-excess | ewma-ic）"))?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "未知 --policy: {s}（可用: equal | ewma-excess | ewma-ic；也接受 ewma_excess | ewma_ic）"
+                    )
+                })?
         },
     };
 
