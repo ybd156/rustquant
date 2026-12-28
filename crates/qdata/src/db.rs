@@ -821,6 +821,19 @@ fn parquet_list(paths: &[PathBuf]) -> String {
     format!("read_parquet([{}])", items.join(", "))
 }
 
+/// 同 [`parquet_list`]，但带 `union_by_name=true`：多文件列顺序/列集合有漂移时按列名合并
+/// （缺的列补 NULL）。用于源文件来自不同批次、schema 未强制一致的直通数据集（如 `etf_daily`）。
+fn parquet_list_union(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        return format!(
+            "read_parquet('{}', union_by_name=true)",
+            sql_path(&paths[0])
+        );
+    }
+    let items: Vec<String> = paths.iter().map(|p| format!("'{}'", sql_path(p))).collect();
+    format!("read_parquet([{}], union_by_name=true)", items.join(", "))
+}
+
 fn open_ro(path: &Path) -> Result<Connection> {
     open_with_retry(|| {
         let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
@@ -1503,7 +1516,6 @@ impl Db {
             | Ds::Gaps
             | Ds::CbDaily
             | Ds::CbValuation
-            | Ds::EtfDaily
             | Ds::FinQuarterly
             | Ds::Moneyflow
             | Ds::Northbound
@@ -1519,6 +1531,8 @@ impl Db {
             | Ds::LhbSeat
             | Ds::CbTerms
             | Ds::CbAdjustLogs => format!("CREATE TABLE data AS SELECT * FROM {list}"),
+            // ETF 日线来自两批源文件（列顺序/列名可能漂移），按列名合并兜底，避免整库同步被一个文件阻断。
+            Ds::EtfDaily => format!("CREATE TABLE data AS SELECT * FROM {}", parquet_list_union(&paths)),
             Ds::Master => return Err(anyhow!("master 不生成分片文件")),
         };
         Ok(sql)
@@ -1955,6 +1969,69 @@ mod tests {
         // 分片名与 shard_sql 直通臂一致：{ds.name()}__{year}
         let (ds, y) = parse_lhb_shard_name("lhb_org_2024.parquet").unwrap();
         assert_eq!(format!("{}__{y}", ds.name()), "lhb_org__2024");
+    }
+
+    #[test]
+    fn etf_shard_sql_uses_union_by_name_for_drifted_files() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("rq_t61_etf_{}_{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = Connection::open_in_memory().unwrap();
+        // 同一份数据两种 schema：旧批次列序（open,close,high,low,...,pct_chg,turnover）与新批次（open,high,low,close,...,turn,pct_chg）。
+        writer
+            .execute_batch(&format!(
+                "COPY (SELECT DATE '2026-12-25' AS date, 1.0::DOUBLE AS open, 2.0::DOUBLE AS close, 2.5::DOUBLE AS high, 0.9::DOUBLE AS low, 100::BIGINT AS volume, 200.0::DOUBLE AS amount, 1.0::DOUBLE AS pct_chg, 0.5::DOUBLE AS turnover) TO '{}' (FORMAT PARQUET)",
+                sql_path(&dir.join("old.parquet"))
+            ))
+            .unwrap();
+        writer
+            .execute_batch(&format!(
+                "COPY (SELECT DATE '2026-12-26' AS date, 2.0::DOUBLE AS open, 2.5::DOUBLE AS high, 0.9::DOUBLE AS low, 2.1::DOUBLE AS close, 1000::BIGINT AS volume, 2100.0::DOUBLE AS amount, 0.7::DOUBLE AS turn, 5.0::DOUBLE AS pct_chg) TO '{}' (FORMAT PARQUET)",
+                sql_path(&dir.join("new.parquet"))
+            ))
+            .unwrap();
+        let mk = |name: &str, path: PathBuf| SrcFile {
+            rel: format!("quant/ext_data/etf/1d/{name}"),
+            ds: Ds::EtfDaily,
+            part_key: String::new(),
+            shard: "etf_daily".to_string(),
+            path,
+            size: 0,
+            mtime: 0,
+        };
+        let s_old = mk("old.parquet", dir.join("old.parquet"));
+        let s_new = mk("new.parquet", dir.join("new.parquet"));
+        let db = Db {
+            dir: dir.clone(),
+            meta: Connection::open_in_memory().unwrap(),
+        };
+        let sql = db.shard_sql(Ds::EtfDaily, &[&s_old, &s_new]).unwrap();
+        assert!(
+            sql.contains("union_by_name=true"),
+            "etf_daily shard_sql 必须带 union_by_name: {sql}"
+        );
+        // 兜底 SQL 真能跑通：旧批次缺 turn、新批次缺 turnover，两边行都保留，缺失列补 NULL。
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch(&sql).unwrap();
+        let (n, n_turn, n_turnover): (i64, i64, i64) = mem
+            .query_row("SELECT COUNT(*), COUNT(turn), COUNT(turnover) FROM data", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((n, n_turn, n_turnover), (2, 1, 1));
+        // 负控：不带 union_by_name 的旧写法对同样两文件直接报 schema mismatch（t50 阻断的根因）。
+        let bad = format!(
+            "SELECT COUNT(*) FROM {}",
+            parquet_list(&[s_old.path.clone(), s_new.path.clone()])
+        );
+        assert!(
+            mem.query_row(&bad, [], |r| r.get::<_, i64>(0)).is_err(),
+            "负控失败：旧写法本应因列漂移报错"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
