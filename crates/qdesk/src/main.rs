@@ -1095,6 +1095,8 @@ impl App {
             .id_salt("nav_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // 关闭默认 8px 项间距，只保留下面显式的 2px，保证 15 项在默认窗口内全部可见。
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (idx, icon, name, badge) in nav {
                     if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
                         self.tab = idx;
