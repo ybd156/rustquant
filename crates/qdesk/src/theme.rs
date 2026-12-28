@@ -566,6 +566,8 @@ pub enum NavIcon {
     Link,
     Realtime,
     Wallet,
+    Calendar,
+    Daily,
 }
 
 fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
@@ -678,6 +680,64 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
                 color,
             );
             p.circle_filled(Pos2::new(c.x + 3.6, c.y), 0.9, color);
+        }
+        NavIcon::Calendar => {
+            // 日历：圆角方框 + 顶部两个挂环 + 网格点
+            p.rect_stroke(
+                egui::Rect::from_min_size(Pos2::new(c.x - 6.0, c.y - 4.8), Vec2::new(12.0, 10.6)),
+                CornerRadius::same(2),
+                Stroke::new(1.5, color),
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 6.0, c.y - 1.6), Pos2::new(c.x + 6.0, c.y - 1.6)],
+                Stroke::new(1.3, color),
+            );
+            for dx in [-3.4f32, 0.0, 3.4] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + dx, c.y - 5.4),
+                        Pos2::new(c.x + dx, c.y - 3.6),
+                    ],
+                    Stroke::new(1.5, color),
+                );
+                for dy in [1.2f32, 3.6] {
+                    p.circle_filled(Pos2::new(c.x + dx, c.y + dy), 0.9, color);
+                }
+            }
+        }
+        NavIcon::Daily => {
+            // 日报：文档轮廓 + 折角 + 两行文字
+            let r = egui::Rect::from_min_size(Pos2::new(c.x - 4.8, c.y - 6.4), Vec2::new(9.6, 12.8));
+            p.rect_stroke(
+                r,
+                CornerRadius::same(1),
+                Stroke::new(1.5, color),
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 1.2, c.y - 6.4),
+                    Pos2::new(c.x + 4.8, c.y - 2.8),
+                ],
+                Stroke::new(1.3, color),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 4.8, c.y - 2.8),
+                    Pos2::new(c.x + 1.2, c.y - 2.8),
+                ],
+                Stroke::new(1.3, color),
+            );
+            for dy in [0.4f32, 2.8] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 2.6, c.y + dy),
+                        Pos2::new(c.x + 2.8, c.y + dy),
+                    ],
+                    Stroke::new(1.2, color),
+                );
+            }
         }
     }
 }
