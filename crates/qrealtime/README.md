@@ -117,14 +117,14 @@ curl -s --max-time 8 -H "Referer: https://finance.sina.com.cn/7x24/" \
 | 源 | URL | 解析要点 |
 |---|---|---|
 | 中国政府网·最新政策 | `https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json`（需 `Referer: https://www.gov.cn/zhengce/zuixin/`） | JSON 列表，`TITLE / URL / DOCRELPUBTIME` |
-| 证监会·证监会要闻 | `https://www.csrc.gov.cn/csrc/c100027/common_list.shtml` | `<a href="/csrc/c100027/content_XXXX.shtml" title=...>`，日期在锚后 |
-| 证监会·政策文件 | `https://www.csrc.gov.cn/csrc/c100039/common_list.shtml` | 列表在 JS 里用 `var curHref='/csrc/c100028/cXXXX/content.shtml'` 输出，按 `content.shtml` 回退到目录 ID |
-| 央行·沟通交流 | `https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html` | `<td>` 行，`title` 属性为完整标题（锚文本会被截断成「…」），日期 `<span class="hui12">` |
+| 证监会·时政要闻 | `https://www.csrc.gov.cn/csrc/c100027/common_list.shtml` | 列表实为中国政府网要闻链接（`https://www.gov.cn/yaowen/liebiao/YYYYMM/content_XXXX.htm`，部分节点为 `http://`）；只收 gov.cn 的 `/content_` 或 `/yaowen/` 链接，页脚「联系我们 / 法律声明」与根链接 `http://www.gov.cn/` 会被排除；日期在锚后 |
+| 证监会·政策文件 | `https://www.csrc.gov.cn/csrc/c100039/common_list.shtml` | 列表在 JS 里用 `var curHref='/csrc/c100028/cXXXX/content.shtml'` 输出；只收含 `/c100028/` 且含 `content` 的链接（历史节点可能是 `c7634324` 等，ID 从链接取） |
+| 央行·沟通交流 | `https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html` | `<td>` 行，`title` 属性为完整标题（锚文本会被截断成「…」），日期 `<span class="hui12">`；导航链接 `/goutongjiaoliu/113456/113469/index.html` 会被排除（去 `index.html` 后末段目录名需为 ≥12 位数字） |
 | 发改委·新闻发布 | `https://www.ndrc.gov.cn/xwdt/xwfb/` | `<li>` 列表，`./202612/t20261225_1410824.html`，日期 `2026/12/25` |
 | 财政部·财政新闻 | `https://www.mof.gov.cn/zhengwuxinxi/caizhengxinwen/` | `<li>` 列表，`title='单引号'`、`&nbsp;` 实体、绝对/相对链接混用 |
 | 上交所·新闻 | `https://www.sse.com.cn/aboutus/mediacenter/hotandd/` | `<dd>` 列表，`<span>日期</span>` 在 `<a>` 之前 |
 | 深交所·新闻 | `https://www.szse.cn/aboutus/trends/news/index.html` | 标题/链接藏在 `<script>` 的 `var curTitle/curHref` 里（含 `//` 注释行需跳过），日期在 `<span class="time">` |
-| 东方财富·政策快讯 | `https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=346&order=1&needInteractData=0&page_index=1&page_size=20&req_trace=...` | JSON `data.list[]`：`code / title / summary / showTime / url`；分类非 政策/宏观 的条目丢弃 |
+| 东方财富·政策快讯 | `https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=346&order=1&needInteractData=0&page_index=1&page_size=20&req_trace=...` | JSON `data.list[]`：`code / title / summary / showTime / url`；按标题/摘要做分类打分后原样保留（该列混有 政策/宏观/行业/公司/市场 类条目，实测首条可能是「市场」类） |
 
 分类与抽取（`classify.rs`，纯函数、离线可测）：
 
@@ -171,7 +171,7 @@ let latest_news = store.latest_news(20)?;
 // 一步组合（错误隔离，失败原因进 SyncReport，不丢已成功的一半）
 let report: SyncReport = sync_once(&store, &HttpClient::default_client(), &qrealtime::default_watchlist(), 20);
 
-// 政策/要闻：10 源并发抓取（单源失败隔离），只保留 政策/宏观 两个分类
+// 政策/要闻：10 源并发抓取（单源失败隔离），合并去重后按时间倒序取前 limit 条（仅财联社电报源过滤为 政策/宏观 两类）
 let items: Vec<PolicyItem> = fetch_policy(30)?;
 // PolicyItem { id, ts, source, title, content, url, hash, category, tags, stocks, sentiment, sentiment_label, importance, fetched_at }
 store.insert_policy(&items)?;                       // INSERT OR IGNORE，主键 hash
@@ -213,4 +213,4 @@ let report = sync_policy_once(&store, &HttpClient::default_client(), 30); // Pol
 
 ## 6. CI
 
-推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（68 个单测，不依赖网络）。
+推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（69 个单测，不依赖网络）。

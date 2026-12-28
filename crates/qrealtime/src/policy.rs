@@ -543,23 +543,37 @@ pub fn parse_govcn_policy(text: &str, fetched_at: i64) -> Result<Vec<PolicyItem>
 
 /// 解析证监会 · 时政要闻列表（`c100027`）。
 pub fn parse_csrc_list(html: &str, fetched_at: i64) -> Vec<PolicyItem> {
+    // 该页是「时政要闻」，列表项都是 gov.cn 要闻；页脚「联系我们 / 法律声明」（/csrc/c100025、c100227）不是新闻
     parse_anchor_list(html, "https://www.csrc.gov.cn", "csrc", fetched_at, |h| {
-        h.contains("content.shtml") || h.contains("content_")
+        (h.starts_with("https://www.gov.cn/") || h.starts_with("http://www.gov.cn/"))
+            && (h.contains("/content_") || h.contains("/yaowen/"))
     })
 }
 
 /// 解析证监会 · 政策文件列表（`c100039`）。
 pub fn parse_csrc_policy_list(html: &str, fetched_at: i64) -> Vec<PolicyItem> {
+    // 只保留政策文件列（c100028 目录）；页脚 /csrc/c100025、/csrc/c100227 的链接剔除
     parse_anchor_list(html, "https://www.csrc.gov.cn", "csrc_policy", fetched_at, |h| {
-        h.contains("content.shtml") || h.contains("content_")
+        h.contains("/c100028/") && h.contains("content")
     })
 }
 
 /// 解析央行 · 沟通交流列表。
 pub fn parse_pbc_list(html: &str, fetched_at: i64) -> Vec<PolicyItem> {
+    // 列表项路径为 /113469/<数字ID>/index.html；导航链接 /113469/index.html 不带数字 ID，需剔除
     parse_anchor_list(html, "https://www.pbc.gov.cn", "pbc", fetched_at, |h| {
-        h.contains("/113469/") && h.ends_with("index.html")
+        h.contains("/113469/") && h.ends_with("index.html") && has_numeric_dir_id(h)
     })
+}
+
+/// 链接末段（去掉 `index.html` 后的目录名）是否为纯数字 ID（央行文章 ID 为 19 位时间戳）。
+fn has_numeric_dir_id(href: &str) -> bool {
+    let trimmed = href.trim_end_matches("index.html").trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .map(|seg| seg.len() >= 12 && seg.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
 }
 
 /// 解析发改委 · 新闻发布列表。
@@ -986,6 +1000,35 @@ mod tests {
         assert_eq!(third.id, "c7634326");
         assert_eq!(third.ts, d("2026-05-22"));
         assert!(third.title.contains("综合整治非法跨境证券期货基金经营活动实施方案"));
+    }
+
+    #[test]
+    fn nav_and_footer_links_are_filtered() {
+        // 实测页面里混有页脚「联系我们 / 法律声明」（c100025 / c100227）与政府网要闻
+        let csrc_html = r##"
+            <li><a href="/csrc/c100025/c1003151/content.shtml" title="联系我们">联系我们</a></li>
+            <li><a href="/csrc/c100227/c1362477/content.shtml" title="法律声明">法律声明</a></li>
+            <li><a href="/csrc/c100028/c7658236/content.shtml" title="证监会发布某办法">证监会发布某办法</a></li>
+            <li><a href="https://www.gov.cn/yaowen/liebiao/202612/content_7089547.htm" title="时政要闻一条">时政要闻一条</a></li>
+            <li><a href="http://www.gov.cn/" title="中国政府网">中国政府网</a></li>
+        "##;
+        let news = parse_csrc_list(csrc_html, 1);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "时政要闻一条");
+        let pol = parse_csrc_policy_list(csrc_html, 1);
+        assert_eq!(pol.len(), 1);
+        assert_eq!(pol[0].title, "证监会发布某办法");
+        assert_eq!(pol[0].id, "c7658236");
+
+        // 央行导航链接 /113469/index.html 没有数字文章 ID，需剔除
+        let pbc_html = r##"
+            <td><a href="/goutongjiaoliu/113456/113469/index.html" title="新闻发布">新闻发布</a></td>
+            <td><a href="/goutongjiaoliu/113456/113469/index.html" title="新闻">新闻</a></td>
+            <td><a href="/goutongjiaoliu/113456/113469/2026122516115374145/index.html" title="央行开展某操作">央行开展某操作</a></td>
+        "##;
+        let pbc = parse_pbc_list(pbc_html, 1);
+        assert_eq!(pbc.len(), 1);
+        assert_eq!(pbc[0].id, "2026122516115374145");
     }
 
     #[test]
