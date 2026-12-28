@@ -1090,12 +1090,18 @@ impl App {
                 },
             ),
         ];
-        for (idx, icon, name, badge) in nav {
-            if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
-                self.tab = idx;
-            }
-            ui.add_space(4.0);
-        }
+        // 导航项放进可滚动区域：窗口较矮（或页面增多）时不会溢出覆盖底部固定的数据目录信息。
+        egui::ScrollArea::vertical()
+            .id_salt("nav_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (idx, icon, name, badge) in nav {
+                    if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
+                        self.tab = idx;
+                    }
+                    ui.add_space(2.0);
+                }
+            });
     }
 
     // ==================== 顶栏：面包屑 + 数据截至 + 主行动按钮 ====================
