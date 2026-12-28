@@ -8,7 +8,7 @@
 
 // ==================== 扩展数据读取（因子/回测用，qengine::strategy_b 调用） ====================
 //!
-//! 目录约定（root = `行情/quant_data_v2`，由扩展数据采集脚本写入（仓库内不放 `.py`：当前在 `<repo 上级>/_scratch/research/upstream_sync_ext.py`，待移植为 Rust `qupstream ext`），全部为 parquet）：
+//! 目录约定（root = `行情/quant_data_v2`，由 Rust `qupstream ext` 写入，全部为 parquet）：
 //! - `ext_data/cb/cb_daily_panel.parquet`：date(TIMESTAMP_NS), code, conv_value, premium, transfer_price, dual_low, ...
 //! - `ext_data/cb/cb_list.parquet`：可转债列表（SECURITY_CODE, TRANSFER_PRICE, ...）
 //! - `ext_data/cb/cb_terms.parquet`：可转债条款快照（zcode, asof_date, redeem_status, redeem_notice_date, put_status, adjust_upcoming_date, ...）
@@ -318,7 +318,7 @@ fn parse_date_str(s: &str) -> Option<Date> {
 /// 单个扩展数据源的新鲜度摘要。
 #[derive(Clone, Debug)]
 pub struct ExtFreshness {
-    /// 与 `upstream_sync_ext.py --what` 取值一致：`cb` / `lhb` / `moneyflow` / `north` / `attention`。
+    /// 与 `qupstream ext --what` 取值一致：`cb` / `lhb` / `moneyflow` / `north` / `attention`。
     pub key: &'static str,
     /// 界面显示名。
     pub label: &'static str,
