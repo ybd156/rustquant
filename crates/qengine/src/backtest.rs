@@ -179,6 +179,348 @@ pub fn run_with_selector(
     }
 }
 
+// ==================== 参考口径执行器（B_all5 对齐 Python 独立参考） ====================
+
+fn ref_adj_asof(md: &MarketData, id: u32, date: Date) -> f64 {
+    match md.adj.get(&id) {
+        Some(v) if !v.is_empty() => {
+            let p = v.partition_point(|x| x.0 <= date);
+            if p == 0 {
+                1.0
+            } else {
+                let f = v[p - 1].1;
+                if f.is_finite() {
+                    f
+                } else {
+                    1.0
+                }
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+fn ref_open_h(md: &MarketData, id: u32, date: Date) -> f64 {
+    let Some(s) = md.series.get(id as usize).and_then(|x| x.as_ref()) else {
+        return f64::NAN;
+    };
+    let Some(i) = s.idx_at(date) else {
+        return f64::NAN;
+    };
+    let o = s.open[i];
+    if !o.is_finite() {
+        return f64::NAN;
+    }
+    o * ref_adj_asof(md, id, date)
+}
+
+fn ref_raw_open(md: &MarketData, id: u32, date: Date) -> f64 {
+    md.series
+        .get(id as usize)
+        .and_then(|x| x.as_ref())
+        .and_then(|s| s.idx_at(date).map(|i| s.open[i]))
+        .unwrap_or(f64::NAN)
+}
+
+/// close_h 沿交易日历前向填充（NaN 转 0），与参考实现 `close_h_ff` / `ch0` 一致。
+fn ref_close_h_ff(md: &MarketData, id: u32, date: Date) -> f64 {
+    let Some(s) = md.series.get(id as usize).and_then(|x| x.as_ref()) else {
+        return 0.0;
+    };
+    let mut p = s.dates.partition_point(|x| *x <= date);
+    while p > 0 {
+        let k = p - 1;
+        let c = s.close[k];
+        if c.is_finite() {
+            let v = c * ref_adj_asof(md, id, s.dates[k]);
+            if v.is_finite() {
+                return v;
+            }
+        }
+        p -= 1;
+    }
+    0.0
+}
+
+fn ref_open_px(md: &MarketData, id: u32, date: Date, prev: Option<Date>) -> f64 {
+    let o = ref_open_h(md, id, date);
+    if o.is_finite() {
+        o
+    } else if let Some(pd) = prev {
+        ref_close_h_ff(md, id, pd)
+    } else {
+        ref_close_h_ff(md, id, date)
+    }
+}
+
+fn ref_limits(md: &MarketData, id: u32, date: Date) -> (Option<f64>, Option<f64>) {
+    match md.limits.get(&(id, date)) {
+        Some(l) => (l.up, l.down),
+        None => (None, None),
+    }
+}
+
+/// 与 `scripts/research/t56_b_all5_ref.py::backtest` 逐条对齐的执行器：
+/// 分数股（归一化资金 1.0）、无整手/无 round2、卖前卖后各算一次 `eq_open`、
+/// 买卖 2% 偏离阈值、涨跌停阈值 `ld*1.0005` / `lu*0.9995`、最低佣金 `commission_min/1e6`。
+pub fn run_with_selector_ref(
+    md: &MarketData,
+    selector: &mut dyn Selector,
+    cfg: &BacktestConfig,
+    universe: Option<&HashSet<u32>>,
+) -> BacktestResult {
+    let initial = if cfg.initial_cash > 0.0 {
+        cfg.initial_cash
+    } else {
+        1.0
+    };
+    let ns = md.symbols.len();
+    let panel_dates: Vec<Date> = md.day_symbols.keys().copied().collect();
+    let panel_pos: HashMap<Date, usize> = panel_dates
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (*d, i))
+        .collect();
+    let dates: Vec<Date> = panel_dates
+        .iter()
+        .copied()
+        .filter(|d| *d >= cfg.start && *d <= cfg.end)
+        .collect();
+    let rebalance_days = cfg.rebalance_days.max(1);
+    let comm = cfg.fee.commission_rate;
+    let stamp = cfg.fee.stamp_duty_rate;
+    let transfer = cfg.fee.transfer_fee_rate;
+    let slip = cfg.fee.slippage_bps / 10_000.0;
+    let min_comm = cfg.fee.commission_min / 1_000_000.0;
+
+    let mut shares = vec![0.0f64; ns];
+    let mut cash = 1.0f64;
+    let mut pending: Option<Vec<(u32, f64)>> = None;
+    let mut curve: Vec<(Date, f64)> = Vec::with_capacity(dates.len());
+    let mut trades: Vec<TradeRecord> = Vec::new();
+    let mut total_turn = 0.0f64;
+    let mut total_fees = 0.0f64;
+
+    for (idx, &d) in dates.iter().enumerate() {
+        let prev_panel = panel_pos
+            .get(&d)
+            .and_then(|p| if *p > 0 { panel_dates.get(p - 1).copied() } else { None });
+        let mut sold_today: Vec<u32> = Vec::new();
+        if let Some(targets) = pending.take() {
+            // ---- 开盘：先按卖前权益计算目标市值，执行卖出 ----
+            let mut eq_open = cash;
+            for id in 0..ns {
+                if shares[id] > 0.0 {
+                    eq_open += shares[id] * ref_open_px(md, id as u32, d, prev_panel);
+                }
+            }
+            let tw: HashMap<u32, f64> = targets.iter().copied().collect();
+            for id in 0..ns {
+                if shares[id] <= 0.0 {
+                    continue;
+                }
+                let idu = id as u32;
+                let px = ref_open_px(md, idu, d, prev_panel);
+                let cur_val = shares[id] * px;
+                let tv = eq_open * tw.get(&idu).copied().unwrap_or(0.0);
+                let sell_qty = if tv <= 0.0 {
+                    shares[id]
+                } else if cur_val > tv * 1.02 {
+                    shares[id] - tv / px
+                } else {
+                    continue;
+                };
+                if sell_qty <= 0.0 {
+                    continue;
+                }
+                if !ref_open_h(md, idu, d).is_finite() {
+                    continue;
+                }
+                let raw = ref_raw_open(md, idu, d);
+                let (_, ld) = ref_limits(md, idu, d);
+                if let Some(ld) = ld {
+                    if raw <= ld * 1.0005 {
+                        continue;
+                    }
+                }
+                let price = px * (1.0 - slip);
+                let val = sell_qty * price;
+                let fee_amt = (val * comm).max(min_comm) + val * stamp + val * transfer;
+                cash += val - fee_amt;
+                shares[id] -= sell_qty;
+                if shares[id] < 1e-12 {
+                    shares[id] = 0.0;
+                }
+                total_turn += val;
+                total_fees += fee_amt;
+                let qf = sell_qty * initial;
+                trades.push(TradeRecord {
+                    date: d,
+                    symbol: md.symbols[id].clone(),
+                    side: Side::Sell,
+                    qty: qf.round() as i64,
+                    qty_f: qf,
+                    price,
+                    amount: val * initial,
+                    fee: fee_amt * initial,
+                    cash_after: cash * initial,
+                });
+                sold_today.push(idu);
+            }
+            // ---- 开盘：卖出后重算权益，再执行买入 ----
+            let mut eq_open = cash;
+            for id in 0..ns {
+                if shares[id] > 0.0 {
+                    eq_open += shares[id] * ref_open_px(md, id as u32, d, prev_panel);
+                }
+            }
+            for &(idu, weight) in &targets {
+                let id = idu as usize;
+                if sold_today.contains(&idu) {
+                    continue;
+                }
+                if !ref_open_h(md, idu, d).is_finite() {
+                    continue;
+                }
+                let raw = ref_raw_open(md, idu, d);
+                let (lu, _) = ref_limits(md, idu, d);
+                if let Some(lu) = lu {
+                    if raw >= lu * 0.9995 {
+                        continue;
+                    }
+                }
+                let px = ref_open_px(md, idu, d, prev_panel);
+                let tv = eq_open * weight;
+                let cur_val = shares[id] * px;
+                if cur_val >= tv * 0.98 {
+                    continue;
+                }
+                let budget = (tv - cur_val).min(cash);
+                if budget <= 1e-9 {
+                    continue;
+                }
+                let price = px * (1.0 + slip);
+                let mut qty = budget / (price * (1.0 + comm + transfer));
+                let mut cost = qty * price;
+                let mut fee_amt = (cost * comm).max(min_comm) + cost * transfer;
+                if cost + fee_amt > cash {
+                    qty = if cash > fee_amt {
+                        (cash - fee_amt) / price
+                    } else {
+                        0.0
+                    };
+                    cost = qty * price;
+                    fee_amt = (cost * comm).max(min_comm) + cost * transfer;
+                    if cost + fee_amt > cash {
+                        // 现金被一单买满时的浮点尾差（1e-18 量级）：参考实现因求积顺序
+                        // 常表现为刚好可买，这里把超出容差内的部分从数量中扣除后再判定。
+                        let excess = cost + fee_amt - cash;
+                        if excess <= 1e-12 {
+                            for _ in 0..2 {
+                                // 1 ULP 级尾差小于 cost 自身的 ULP，按相对 1e-12 缩量才能真正跨过边界。
+                                qty *= 1.0 - 1e-12;
+                                cost = qty * price;
+                                fee_amt = (cost * comm).max(min_comm) + cost * transfer;
+                                if cost + fee_amt <= cash {
+                                    break;
+                                }
+                            }
+                        }
+                        if cost + fee_amt > cash {
+                            continue;
+                        }
+                    }
+                }
+                cash -= cost + fee_amt;
+                shares[id] += qty;
+                total_turn += cost;
+                total_fees += fee_amt;
+                let qf = qty * initial;
+                trades.push(TradeRecord {
+                    date: d,
+                    symbol: md.symbols[id].clone(),
+                    side: Side::Buy,
+                    qty: qf.round() as i64,
+                    qty_f: qf,
+                    price,
+                    amount: cost * initial,
+                    fee: fee_amt * initial,
+                    cash_after: cash * initial,
+                });
+            }
+        }
+        // ---- 收盘：按 close_h_ff 盯市 ----
+        let mut eq = cash;
+        for id in 0..ns {
+            if shares[id] > 0.0 {
+                eq += shares[id] * ref_close_h_ff(md, id as u32, d);
+            }
+        }
+        curve.push((d, eq * initial));
+        // ---- 收盘：调仓日生成目标组合（次日开盘执行） ----
+        if idx % rebalance_days == 0 && idx + 1 < dates.len() {
+            let mut targets = selector.select_in(md, d, &cfg.select, universe);
+            if let Some((code, win)) = &cfg.market_filter {
+                if md.index_risk_on(code, d, *win) == Some(false) {
+                    targets.clear();
+                }
+            }
+            if let Some(exp) = &cfg.exposure {
+                let e = panel_pos
+                    .get(&d)
+                    .and_then(|i| exp.get(*i))
+                    .copied()
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                if e <= 0.0 {
+                    targets.clear();
+                } else if e < 1.0 {
+                    for t in targets.iter_mut() {
+                        t.1 *= e;
+                    }
+                }
+            }
+            pending = Some(targets);
+        }
+    }
+
+    let mut metrics = compute_metrics(&curve, 0.0);
+    metrics.total_fees = total_fees * initial;
+    metrics.n_trades = trades.len();
+    let avg_eq = if curve.is_empty() {
+        1.0
+    } else {
+        curve.iter().map(|x| x.1 / initial).sum::<f64>() / curve.len() as f64
+    };
+    metrics.turnover = if avg_eq > 0.0 {
+        total_turn / avg_eq
+    } else {
+        0.0
+    };
+    let last_d = dates.last().copied();
+    let final_positions: Vec<(String, i64, f64)> = (0..ns)
+        .filter(|&id| shares[id] > 0.0)
+        .map(|id| {
+            let px = last_d
+                .map(|d| ref_close_h_ff(md, id as u32, d))
+                .unwrap_or(0.0);
+            (
+                md.symbols[id].clone(),
+                (shares[id] * initial).round() as i64,
+                px,
+            )
+        })
+        .collect();
+    BacktestResult {
+        dates: curve.iter().map(|x| x.0).collect(),
+        equity: curve.iter().map(|x| x.1).collect(),
+        metrics,
+        trades,
+        final_positions,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

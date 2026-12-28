@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use qcore::{civil_from_days, format_date, parse_date, Date, FeeConfig, Side, TradeRecord};
 use qdata::Store;
 use qengine::{
-    align_index, compare_bench, load_ext, parse_factors, run, run_cb, run_with_selector,
+    align_index, compare_bench, load_ext, parse_factors, run, run_cb, run_with_selector_ref,
     BacktestConfig, BacktestResult, BAll5Selector, BoardFilter, CbConfig, MarketData, SelectParams,
     StrategyKind, DEFAULT_FACTORS,
 };
@@ -186,34 +186,36 @@ impl Default for BenchStats {
 
 /// FIFO 往返交易胜率（含双边费用），与桌面端口径一致。
 fn trade_win_rate(trades: &[TradeRecord]) -> f64 {
-    let mut lots: HashMap<&str, VecDeque<(i64, f64, f64)>> = HashMap::new();
+    let mut lots: HashMap<&str, VecDeque<(f64, f64, f64)>> = HashMap::new();
     let mut total = 0usize;
     let mut wins = 0usize;
     for t in trades {
-        let qty = t.qty.max(1);
+        let qty = if t.qty_f > 0.0 {
+            t.qty_f
+        } else {
+            t.qty.max(1) as f64
+        };
         match t.side {
             Side::Buy => {
                 lots.entry(t.symbol.as_str())
                     .or_default()
-                    .push_back((qty, t.price, t.fee / qty as f64));
+                    .push_back((qty, t.price, t.fee / qty));
             }
             Side::Sell => {
-                let sell_fee_ps = t.fee / qty as f64;
+                let sell_fee_ps = t.fee / qty;
                 let mut remain = qty;
                 let q = lots.entry(t.symbol.as_str()).or_default();
-                while remain > 0 {
+                while remain > 1e-12 {
                     let Some(lot) = q.front_mut() else { break };
                     let take = remain.min(lot.0);
-                    let pnl = (t.price - lot.1) * take as f64
-                        - lot.2 * take as f64
-                        - sell_fee_ps * take as f64;
+                    let pnl = (t.price - lot.1) * take - lot.2 * take - sell_fee_ps * take;
                     total += 1;
                     if pnl > 0.0 {
                         wins += 1;
                     }
                     lot.0 -= take;
                     remain -= take;
-                    if lot.0 <= 0 {
+                    if lot.0 <= 1e-12 {
                         q.pop_front();
                     }
                 }
@@ -1139,7 +1141,7 @@ fn cmd_multifactor(args: &[String]) -> Result<()> {
         exposure: None,
     };
     let t1 = Instant::now();
-    let res = run_with_selector(&md, &mut sel, &cfg, None);
+    let res = run_with_selector_ref(&md, &mut sel, &cfg, None);
     println!("回测用时 {:.2}s", t1.elapsed().as_secs_f64());
     let bench = analyze_benchmark(&md, &res);
     let m = &res.metrics;

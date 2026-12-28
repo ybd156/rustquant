@@ -127,6 +127,10 @@ pub struct ExtData {
     pub chip: HashMap<Date, Vec<(u32, f64)>>,
     /// symbol_id → 按可用日升序的 PIT 财务快照
     pub fin: Vec<Vec<(Date, FinSnap)>>,
+    /// 调仓日 → 按 symbol_id 对齐的日历 20 日均成交额（缺 bar 即 NaN）
+    pub amount20: HashMap<Date, Vec<f64>>,
+    /// 调仓日 → 按 symbol_id 对齐的日历 250 日收益标准差取负（后复权、前向填充）
+    pub lowvol250: HashMap<Date, Vec<f64>>,
 }
 
 impl ExtData {
@@ -158,6 +162,219 @@ fn prev_date(all: &[Date], d: Date) -> Option<Date> {
     }
 }
 
+/// 日历口径滚动因子（独立函数便于单测）：
+/// * `amount20`：个股自身近 20 个交易日成交额均值（窗口内缺 bar 即 NaN）；
+/// * `lowvol250`：-个股自身近 250 个交易日收益率样本标准差（后复权价、停牌日收益 0 仍参与窗口）。
+fn calendar_rolling_factors(
+    all_dates: &[Date],
+    needed: &HashSet<Date>,
+    ns: usize,
+    series: &[Option<Series>],
+    adj: &HashMap<u32, Vec<(Date, f64)>>,
+) -> (HashMap<Date, Vec<f64>>, HashMap<Date, Vec<f64>>) {
+    let mut amount20: HashMap<Date, Vec<f64>> =
+        needed.iter().map(|d| (*d, vec![f64::NAN; ns])).collect();
+    let mut lowvol250: HashMap<Date, Vec<f64>> =
+        needed.iter().map(|d| (*d, vec![f64::NAN; ns])).collect();
+    let mut needed_at: Vec<Option<Date>> = vec![None; all_dates.len()];
+    for (i, d) in all_dates.iter().enumerate() {
+        if needed.contains(d) {
+            needed_at[i] = Some(*d);
+        }
+    }
+    let nd = all_dates.len();
+    for id in 0..ns {
+        let Some(Some(s)) = series.get(id) else {
+            continue;
+        };
+        if s.dates.is_empty() {
+            continue;
+        }
+        let adj_v = adj.get(&(id as u32));
+        let mut aj = 0usize;
+        let mut si = 0usize;
+        let mut last_close = f64::NAN;
+        let mut prev_close = f64::NAN;
+        let mut ret_ring: VecDeque<f64> = VecDeque::with_capacity(251);
+        let mut ret_sum = 0.0f64;
+        let mut ret_sq = 0.0f64;
+        let mut ret_fin = 0usize;
+        let mut amt_ring: VecDeque<f64> = VecDeque::with_capacity(21);
+        let mut amt_sum = 0.0f64;
+        let mut amt_fin = 0usize;
+        for t in 0..nd {
+            let d = all_dates[t];
+            let factor = match adj_v {
+                Some(v) if !v.is_empty() => {
+                    while aj < v.len() && v[aj].0 <= d {
+                        aj += 1;
+                    }
+                    if aj > 0 {
+                        v[aj - 1].1
+                    } else {
+                        1.0
+                    }
+                }
+                _ => 1.0,
+            };
+            let mut bar_close = f64::NAN;
+            let mut bar_amt = f64::NAN;
+            if si < s.dates.len() && s.dates[si] == d {
+                bar_close = s.close[si];
+                bar_amt = s.amount[si];
+                si += 1;
+            }
+            let close_h = if bar_close.is_finite() && bar_close > 0.0 {
+                bar_close * factor
+            } else {
+                f64::NAN
+            };
+            if close_h.is_finite() {
+                last_close = close_h;
+            }
+            let cur_close = last_close;
+            let ret = if t > 0
+                && prev_close.is_finite()
+                && prev_close > 0.0
+                && cur_close.is_finite()
+                && cur_close > 0.0
+            {
+                cur_close / prev_close - 1.0
+            } else {
+                f64::NAN
+            };
+            prev_close = cur_close;
+
+            ret_ring.push_back(ret);
+            if ret.is_finite() {
+                ret_sum += ret;
+                ret_sq += ret * ret;
+                ret_fin += 1;
+            }
+            if ret_ring.len() > 250 {
+                if let Some(v) = ret_ring.pop_front() {
+                    if v.is_finite() {
+                        ret_sum -= v;
+                        ret_sq -= v * v;
+                        ret_fin -= 1;
+                    }
+                }
+            }
+            amt_ring.push_back(bar_amt);
+            if bar_amt.is_finite() {
+                amt_sum += bar_amt;
+                amt_fin += 1;
+            }
+            if amt_ring.len() > 20 {
+                if let Some(v) = amt_ring.pop_front() {
+                    if v.is_finite() {
+                        amt_sum -= v;
+                        amt_fin -= 1;
+                    }
+                }
+            }
+            if let Some(ndate) = needed_at[t] {
+                if amt_ring.len() == 20 && amt_fin == 20 {
+                    amount20.get_mut(&ndate).unwrap()[id] = amt_sum / 20.0;
+                }
+                if ret_ring.len() == 250 && ret_fin == 250 {
+                    let n = 250.0f64;
+                    let var = (ret_sq - ret_sum * ret_sum / n) / (n - 1.0);
+                    if var.is_finite() {
+                        lowvol250.get_mut(&ndate).unwrap()[id] = -var.max(0.0).sqrt();
+                    }
+                }
+            }
+        }
+    }
+    (amount20, lowvol250)
+}
+
+/// 构造 PIT 财务快照序列（独立函数便于单测）。
+/// 输入原始记录 `(symbol_id, report_date, notice_date, basic_eps, bps, parent_netprofit)`；
+/// 同一 `(id, report_date)` 保留 notice 最晚的一条；TTM 按季度累计递推；notice 次一交易日可用；
+/// 三字段逐字段 ffill（某字段缺失不再整条丢弃，NaN 不覆盖已有值）。
+fn build_fin_pit(
+    all_dates: &[Date],
+    ns: usize,
+    recs_in: Vec<(u32, Date, Date, f64, f64, f64)>,
+) -> Vec<Vec<(Date, FinSnap)>> {
+    let mut fin: Vec<Vec<(Date, FinSnap)>> = vec![Vec::new(); ns];
+    let mut recs = recs_in;
+    recs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+    // 同一 (symbol_id, report_date) 保留 notice 最晚的一条（参考实现 drop_duplicates(keep="last")）
+    let mut dedup: Vec<(u32, Date, Date, f64, f64, f64)> = Vec::new();
+    let mut pos: HashMap<(u32, Date), usize> = HashMap::new();
+    for r in recs {
+        match pos.get(&(r.0, r.1)) {
+            Some(&k) => dedup[k] = r,
+            None => {
+                pos.insert((r.0, r.1), dedup.len());
+                dedup.push(r);
+            }
+        }
+    }
+    let mut qmap: HashMap<(u32, i32, u32), f64> = HashMap::new();
+    for &(id, rd, _, eps, _, _) in &dedup {
+        let (y, m, _) = civil_from_days(rd);
+        qmap.insert((id, y, (m - 1) / 3 + 1), eps);
+    }
+    // 事件：按 (id, avail) 分组后，以组内最后一条记录（按 si, ndate, rd 排序）的各字段值
+    // 覆盖当日事件；随后逐字段 ffill（NaN 事件不抹掉此前值，与 pandas ffill 一致）。
+    let mut events: Vec<(u32, Date, f64, f64, f64)> = Vec::new();
+    for &(id, rd, nd, eps, bps, np) in &dedup {
+        let (y, m, _) = civil_from_days(rd);
+        let q = (m - 1) / 3 + 1;
+        let ttm = if q == 4 {
+            eps
+        } else {
+            let q4 = qmap.get(&(id, y - 1, 4)).copied();
+            let same = qmap.get(&(id, y - 1, q)).copied();
+            match (q4, same) {
+                (Some(q4), Some(s)) => eps + q4 - s,
+                (Some(q4), None) => eps + q4,
+                _ => f64::NAN,
+            }
+        };
+        let ttm = if ttm.is_finite() { ttm } else { f64::NAN };
+        let k = all_dates.partition_point(|x| *x <= nd);
+        if k >= all_dates.len() {
+            continue;
+        }
+        let avail = all_dates[k];
+        events.push((id, avail, ttm, bps, np));
+    }
+    let mut ei = 0usize;
+    while ei < events.len() {
+        let id = events[ei].0;
+        let mut cur = FinSnap {
+            ttm_eps: f64::NAN,
+            bps: f64::NAN,
+            parent_netprofit: f64::NAN,
+        };
+        while ei < events.len() && events[ei].0 == id {
+            let avail = events[ei].1;
+            let mut last = events[ei];
+            ei += 1;
+            while ei < events.len() && events[ei].0 == id && events[ei].1 == avail {
+                last = events[ei];
+                ei += 1;
+            }
+            if last.2.is_finite() {
+                cur.ttm_eps = last.2;
+            }
+            if last.3.is_finite() {
+                cur.bps = last.3;
+            }
+            if last.4.is_finite() {
+                cur.parent_netprofit = last.4;
+            }
+            fin[id as usize].push((avail, cur));
+        }
+    }
+    fin
+}
+
 /// 加载 B_all5 所需扩展数据：
 /// * `cap`：按年读 `reference/share_capital_daily`，滚动 20 个连续交易日（断档清零）求平均换手率；
 /// * `chip`：按年读 `reference/chip_distribution_daily`，只取调仓日；
@@ -186,6 +403,14 @@ pub fn load_ext(
             k += 1;
         }
     }
+
+    // ---------- 日历口径滚动因子（对齐 Python 参考：全市场宽表 rolling） ----------
+    // amount20 = rolling_mean(amount, 20, min_periods=20)（缺 bar 即 NaN，需连续 20 个交易日都有 bar）；
+    // lowvol250 = -rolling_std(ret1, 250, 250)，ret1 用后复权价 close_h 沿交易日历前向填充
+    // （停牌日 ret1=0 仍参与窗口；首 bar 之前的 ret1 为 NaN）。
+    let ns = md.symbols.len();
+    let (amount20, lowvol250) =
+        calendar_rolling_factors(&all_dates, &needed, ns, &md.series, &md.adj);
 
     // ---------- 市值 / 换手 ----------
     let mut cap: HashMap<Date, Vec<(u32, f64, f64)>> = HashMap::new();
@@ -267,14 +492,14 @@ pub fn load_ext(
     }
 
     // ---------- 财务（PIT + TTM） ----------
-    let mut fin: Vec<Vec<(Date, FinSnap)>> = vec![Vec::new(); md.symbols.len()];
     let mut code_to_id: HashMap<String, u32> = HashMap::new();
     for (i, sym) in md.symbols.iter().enumerate() {
         if let Some((code, _)) = sym.split_once('.') {
-            code_to_id.entry(code.to_string()).or_insert(i as u32);
+            // 与参考实现 code_map[code] = i 一致：同 6 位代码后者覆盖前者
+            code_to_id.insert(code.to_string(), i as u32);
         }
     }
-    let mut recs: Vec<(u32, Date, Date, f64, f64, f64)> = Vec::new();
+    let mut fin_recs: Vec<(u32, Date, Date, f64, f64, f64)> = Vec::new();
     for q in qdata::ext::read_fin_quarterly(store)? {
         let Some(nd) = q.notice_date else {
             continue;
@@ -282,120 +507,19 @@ pub fn load_ext(
         let Some(&id) = code_to_id.get(q.code.trim()) else {
             continue;
         };
-        if !(q.basic_eps.is_finite() && q.bps.is_finite() && q.parent_netprofit.is_finite()) {
-            continue;
-        }
-        recs.push((id, q.report_date, nd, q.basic_eps, q.bps, q.parent_netprofit));
+        fin_recs.push((id, q.report_date, nd, q.basic_eps, q.bps, q.parent_netprofit));
     }
-    recs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
-    // 同一 (symbol_id, report_date) 保留 notice 最晚的一条（参考实现 drop_duplicates(keep="last")）
-    let mut dedup: Vec<(u32, Date, Date, f64, f64, f64)> = Vec::new();
-    let mut pos: HashMap<(u32, Date), usize> = HashMap::new();
-    for r in recs {
-        match pos.get(&(r.0, r.1)) {
-            Some(&k) => dedup[k] = r,
-            None => {
-                pos.insert((r.0, r.1), dedup.len());
-                dedup.push(r);
-            }
-        }
-    }
-    let mut qmap: HashMap<(u32, i32, u32), f64> = HashMap::new();
-    for &(id, rd, _, eps, _, _) in &dedup {
-        let (y, m, _) = civil_from_days(rd);
-        qmap.insert((id, y, (m - 1) / 3 + 1), eps);
-    }
-    for &(id, rd, nd, eps, bps, np) in &dedup {
-        let (y, m, _) = civil_from_days(rd);
-        let q = (m - 1) / 3 + 1;
-        let ttm = if q == 4 {
-            Some(eps)
-        } else {
-            let q4 = qmap.get(&(id, y - 1, 4)).copied();
-            let same = qmap.get(&(id, y - 1, q)).copied();
-            match (q4, same) {
-                (Some(q4), Some(s)) => Some(eps + q4 - s),
-                (Some(q4), None) => Some(eps + q4),
-                _ => None,
-            }
-        };
-        // 与参考实现一致：TTM 缺失（如 2011 年无上年 Q4 可递推）只令 ep 为 NaN，
-        // 该期财务快照的 bps / parent_netprofit 仍然有效（bp、cfp 因子照常可用）。
-        let ttm = ttm.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
-        let k = all_dates.partition_point(|x| *x <= nd);
-        if k >= all_dates.len() {
-            continue;
-        }
-        let avail = all_dates[k];
-        fin[id as usize].push((
-            avail,
-            FinSnap {
-                ttm_eps: ttm,
-                bps,
-                parent_netprofit: np,
-            },
-        ));
-    }
-    // 同一可用日只保留最后写入的一条（参考实现按行顺序覆盖）
-    for v in fin.iter_mut() {
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut merged: Vec<(Date, FinSnap)> = Vec::with_capacity(v.len());
-        for item in v.drain(..) {
-            match merged.last_mut() {
-                Some(last) if last.0 == item.0 => *last = item,
-                _ => merged.push(item),
-            }
-        }
-        *v = merged;
-    }
+    let fin = build_fin_pit(&all_dates, md.symbols.len(), fin_recs);
 
-    Ok(ExtData { cap, chip, fin })
+    Ok(ExtData {
+        cap,
+        chip,
+        fin,
+        amount20,
+        lowvol250,
+    })
 }
 
-fn hfq_px(s: &Series, k: usize, adj: Option<&Vec<(Date, f64)>>) -> f64 {
-    let d = s.dates[k];
-    let f = match adj {
-        Some(v) if !v.is_empty() => {
-            let p = v.partition_point(|x| x.0 <= d);
-            if p == 0 {
-                v[0].1
-            } else {
-                v[p - 1].1
-            }
-        }
-        _ => 1.0,
-    };
-    s.close[k] * f
-}
-
-/// 最近 `lookback` 个交易日收益率的样本标准差（后复权价，除以 n-1）。
-fn lowvol(s: &Series, i: usize, lookback: usize, adj: Option<&Vec<(Date, f64)>>) -> Option<f64> {
-    if i < lookback {
-        return None;
-    }
-    let mut prev = hfq_px(s, i - lookback, adj);
-    if !(prev > 0.0) {
-        return None;
-    }
-    let n = lookback as f64;
-    let mut sum = 0.0f64;
-    let mut sumsq = 0.0f64;
-    for k in (i + 1 - lookback)..=i {
-        let px = hfq_px(s, k, adj);
-        if !(px > 0.0) {
-            return None;
-        }
-        let r = px / prev - 1.0;
-        sum += r;
-        sumsq += r * r;
-        prev = px;
-    }
-    if lookback < 2 {
-        return None;
-    }
-    let var = (sumsq - sum * sum / n) / (n - 1.0);
-    Some(var.max(0.0).sqrt())
-}
 
 /// B_all5 多因子选股器（配合 [`crate::backtest::run_with_selector`] 使用）。
 pub struct BAll5Selector {
@@ -417,13 +541,11 @@ impl Selector for BAll5Selector {
         p: &SelectParams,
         universe: Option<&HashSet<u32>>,
     ) -> Vec<(u32, f64)> {
-        let Some(ids) = md.day_symbols.get(&date) else {
-            return Vec::new();
-        };
         let nf = self.factors.len();
         if nf == 0 {
             return Vec::new();
         }
+        let ns = md.symbols.len();
         let cap_map: HashMap<u32, (f64, f64)> = self
             .ext
             .cap
@@ -436,36 +558,43 @@ impl Selector for BAll5Selector {
             .get(&date)
             .map(|v| v.iter().map(|&(id, w)| (id, w)).collect())
             .unwrap_or_default();
+        let amt20_vec = self.ext.amount20.get(&date);
+        let lv_vec = self.ext.lowvol250.get(&date);
 
-        // 1) 原始因子值：秩的横截面 = 当日有行情且收盘价有效的全市场股票
-        let mut raws: Vec<(u32, Vec<f64>)> = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let Some(s) = md.series.get(id as usize).and_then(|x| x.as_ref()) else {
-                continue;
-            };
-            let Some(i) = s.idx_at(date) else {
-                continue;
-            };
-            let close = s.close[i];
-            if !(close > 0.0) {
-                continue;
+        // 1) 原始因子值：秩的横截面 = 全市场所有标的（与参考宽表一致；停牌股 lowvol 仍有效）
+        let mut raws: Vec<(u32, Vec<f64>, bool)> = Vec::with_capacity(ns);
+        for id in 0..ns {
+            let idu = id as u32;
+            let mut close = f64::NAN;
+            let mut tradable = false;
+            if let Some(s) = md.series.get(id).and_then(|x| x.as_ref()) {
+                if let Some(i) = s.idx_at(date) {
+                    if s.close[i].is_finite() && s.close[i] > 0.0 {
+                        close = s.close[i];
+                    }
+                    tradable = s.open[i].is_finite();
+                }
             }
-            let (mv, t20) = cap_map.get(&id).copied().unwrap_or((f64::NAN, f64::NAN));
-            let w = chip_map.get(&id).copied().unwrap_or(f64::NAN);
-            let snap = self.ext.fin_at(id, date);
+            let (mv, t20) = cap_map.get(&idu).copied().unwrap_or((f64::NAN, f64::NAN));
+            let w = chip_map.get(&idu).copied().unwrap_or(f64::NAN);
+            let lv = lv_vec.and_then(|v| v.get(id).copied()).unwrap_or(f64::NAN);
+            let snap = self.ext.fin_at(idu, date);
             let mut vals = Vec::with_capacity(nf);
             for f in &self.factors {
                 let v = match f {
-                    Factor::Ep => snap.map(|x| x.ttm_eps / close).unwrap_or(f64::NAN),
-                    Factor::Bp => snap.map(|x| x.bps / close).unwrap_or(f64::NAN),
+                    Factor::Ep => match snap {
+                        Some(x) if close.is_finite() => x.ttm_eps / close,
+                        _ => f64::NAN,
+                    },
+                    Factor::Bp => match snap {
+                        Some(x) if close.is_finite() => x.bps / close,
+                        _ => f64::NAN,
+                    },
                     Factor::Cfp => match snap {
                         Some(x) if mv > 0.0 && mv.is_finite() => x.parent_netprofit / mv,
                         _ => f64::NAN,
                     },
-                    Factor::LowVol250 => {
-                        let adj = md.adj.get(&id);
-                        lowvol(s, i, 250, adj).map(|v| -v).unwrap_or(f64::NAN)
-                    }
+                    Factor::LowVol250 => lv,
                     Factor::Turn20Low => {
                         if t20.is_finite() {
                             -t20
@@ -474,7 +603,7 @@ impl Selector for BAll5Selector {
                         }
                     }
                     Factor::ChipDev => {
-                        if w.is_finite() && w > 0.0 {
+                        if w.is_finite() && w > 0.0 && close.is_finite() {
                             close / w - 1.0
                         } else {
                             f64::NAN
@@ -490,14 +619,14 @@ impl Selector for BAll5Selector {
                 };
                 vals.push(if v.is_finite() { v } else { f64::NAN });
             }
-            raws.push((id, vals));
+            raws.push((idu, vals, tradable));
         }
 
         // 2) 逐因子横截面百分位秩 → z（并列取平均秩）
         let mut zmat: Vec<Vec<f64>> = vec![vec![f64::NAN; nf]; raws.len()];
         for f in 0..nf {
             let mut pairs: Vec<(f64, usize)> = Vec::new();
-            for (r, (_, vals)) in raws.iter().enumerate() {
+            for (r, (_, vals, _)) in raws.iter().enumerate() {
                 if vals[f].is_finite() {
                     pairs.push((vals[f], r));
                 }
@@ -525,8 +654,11 @@ impl Selector for BAll5Selector {
 
         // 3) 等权合成 + 可交易筛选
         let mut cands: Vec<(u32, f64)> = Vec::new();
-        for (r, (id, _)) in raws.iter().enumerate() {
+        for (r, (id, _, tradable)) in raws.iter().enumerate() {
             let id = *id;
+            if !*tradable {
+                continue;
+            }
             if let Some(u) = universe {
                 if !u.contains(&id) {
                     continue;
@@ -539,18 +671,14 @@ impl Selector for BAll5Selector {
             if p.exclude_st && md.is_st(id, date) {
                 continue;
             }
-            if let Some(ld) = md.list_dates.get(&id) {
-                if date - *ld < p.min_list_days {
-                    continue;
-                }
+            match md.list_dates.get(&id) {
+                Some(ld) if date - *ld >= p.min_list_days => {}
+                _ => continue,
             }
-            let Some(s) = md.series.get(id as usize).and_then(|x| x.as_ref()) else {
-                continue;
-            };
-            let Some(amt) = s.avg_amount(date, 20) else {
-                continue;
-            };
-            if amt < p.min_amount {
+            let amt20 = amt20_vec
+                .and_then(|v| v.get(id as usize).copied())
+                .unwrap_or(f64::NAN);
+            if !(amt20.is_finite() && amt20 >= p.min_amount) {
                 continue;
             }
             let mut acc = 0.0f64;
@@ -564,7 +692,11 @@ impl Selector for BAll5Selector {
             if cnt == 0 {
                 continue;
             }
-            cands.push((id, acc / cnt as f64));
+            let sig = acc / cnt as f64;
+            if !sig.is_finite() {
+                continue;
+            }
+            cands.push((id, sig));
         }
         cands.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -1005,27 +1137,165 @@ mod tests {
         assert!(cmp.beta > 0.0);
     }
 
-    #[test]
-    fn lowvol_matches_sample_std() {
-        let dates: Vec<Date> = (0..5).map(|k| 20210101 + k).collect();
-        let close = vec![10.0, 11.0, 10.0, 11.0, 10.0];
-        let s = Series {
-            dates: dates.clone(),
+    fn mk_series(dates: Vec<Date>, close: Vec<f64>, amount: Vec<f64>) -> Series {
+        let n = dates.len();
+        Series {
+            dates,
             open: close.clone(),
             high: close.clone(),
             low: close.clone(),
-            close: close.clone(),
-            volume: vec![0.0; 5],
-            amount: vec![0.0; 5],
-            adj_open: close.clone(),
-            adj_close: close.clone(),
-        };
-        let v = lowvol(&s, 4, 4, None).unwrap();
-        let rets = [0.1, 10.0 / 11.0 - 1.0, 0.1, 10.0 / 11.0 - 1.0];
-        let mean = rets.iter().sum::<f64>() / 4.0;
-        let sd = (rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / 3.0).sqrt();
-        assert!((v - sd).abs() < 1e-12);
-        // 不足窗口返回 None
-        assert!(lowvol(&s, 3, 4, None).is_none());
+            close,
+            volume: vec![0.0; n],
+            amount,
+            adj_open: vec![1.0; n],
+            adj_close: vec![1.0; n],
+        }
     }
+
+    #[test]
+    fn rolling_amount20_is_per_symbol_calendar_window() {
+        let nd = 32usize;
+        let dates: Vec<Date> = (0..nd).map(|k| 20210101 + k as i32).collect();
+        // A：32 个交易日连续，成交额恒 10
+        let a = mk_series(dates.clone(), vec![10.0; nd], vec![10.0; nd]);
+        // B：第 5 天停牌缺 bar，其余成交额 20（窗口内含缺 bar 应为 NaN）
+        let b_idx: Vec<usize> = (0..nd).filter(|k| *k != 5).collect();
+        let b = mk_series(
+            b_idx.iter().map(|&k| dates[k]).collect(),
+            vec![10.0; b_idx.len()],
+            vec![20.0; b_idx.len()],
+        );
+        // C：第 12 天才上市（index 12..31 共 20 根），成交额恒 30
+        let c_dates: Vec<Date> = dates[12..].to_vec();
+        let c = mk_series(c_dates, vec![10.0; 20], vec![30.0; 20]);
+        let series = vec![Some(a), Some(b), Some(c)];
+        let needed: HashSet<Date> = dates.iter().copied().collect();
+        let (amount20, _) =
+            calendar_rolling_factors(&dates, &needed, 3, &series, &HashMap::new());
+        // A 第 20 个交易日（index 19）恰好满 20 根
+        assert!(amount20[&dates[18]][0].is_nan());
+        assert!((amount20[&dates[19]][0] - 10.0).abs() < 1e-12);
+        assert!((amount20[&dates[31]][0] - 10.0).abs() < 1e-12);
+        // B 窗口含第 5 天缺 bar 时 NaN；第 5 天滑出窗口（index 25 起 [6..25]）恢复为 20
+        assert!(amount20[&dates[19]][1].is_nan());
+        assert!(amount20[&dates[24]][1].is_nan());
+        assert!(amount20[&dates[25]][1].is_finite());
+        assert!((amount20[&dates[25]][1] - 20.0).abs() < 1e-12);
+        assert!((amount20[&dates[31]][1] - 20.0).abs() < 1e-12);
+        // C index 30 窗口 [11..30] 缺 11 → NaN；index 31 窗口 [12..31] 满 20 根 → 30
+        assert!(amount20[&dates[30]][2].is_nan());
+        assert!((amount20[&dates[31]][2] - 30.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rolling_lowvol250_needs_250_own_returns() {
+        let nd = 300usize;
+        let dates: Vec<Date> = (0..nd).map(|k| 20200101 + k as i32).collect();
+        let mut close = Vec::with_capacity(nd);
+        for k in 0..nd {
+            close.push(if k % 2 == 0 { 10.0 } else { 11.0 });
+        }
+        let a = mk_series(dates.clone(), close.clone(), vec![1.0; nd]);
+        let series = vec![Some(a)];
+        let needed: HashSet<Date> = dates.iter().copied().collect();
+        let (_, lowvol) =
+            calendar_rolling_factors(&dates, &needed, 1, &series, &HashMap::new());
+        // index 249 只有 249 个收益 → NaN；index 250 有 250 个收益 → 有限
+        assert!(lowvol[&dates[249]][0].is_nan());
+        let v = lowvol[&dates[250]][0];
+        assert!(v.is_finite());
+        // 手工按窗口 [1..=250] 的 250 个收益复算样本标准差
+        let rets: Vec<f64> = (1..=250)
+            .map(|k| close[k] / close[k - 1] - 1.0)
+            .collect();
+        let mean = rets.iter().sum::<f64>() / 250.0;
+        let sd = (rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / 249.0).sqrt();
+        assert!((v + sd).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fin_pit_filters_and_fieldwise_ffill() {
+        let dates = vec![
+            parse_date("2021-01-04").unwrap(),
+            parse_date("2021-01-05").unwrap(),
+            parse_date("2021-01-06").unwrap(),
+            parse_date("2021-01-07").unwrap(),
+            parse_date("2021-01-08").unwrap(),
+        ];
+        let nan = f64::NAN;
+        let recs = vec![
+            // id0 Q4：notice 01-04 → 01-05 可用；bps 缺失但记录不应被丢弃
+            (
+                0u32,
+                parse_date("2020-12-31").unwrap(),
+                parse_date("2021-01-04").unwrap(),
+                1.0,
+                nan,
+                100.0,
+            ),
+            // id0 Q1：notice 01-06 → 01-07 可用；TTM=0.2+上年Q4(1.0)=1.2；bps 补上，np 缺失应保持 100
+            (
+                0u32,
+                parse_date("2021-03-31").unwrap(),
+                parse_date("2021-01-06").unwrap(),
+                0.2,
+                5.0,
+                nan,
+            ),
+            // id1 同一 report_date 两条：保留 notice 更晚的一条（eps=3.0）
+            (
+                1u32,
+                parse_date("2020-12-31").unwrap(),
+                parse_date("2021-01-04").unwrap(),
+                1.0,
+                2.0,
+                50.0,
+            ),
+            (
+                1u32,
+                parse_date("2020-12-31").unwrap(),
+                parse_date("2021-01-06").unwrap(),
+                3.0,
+                2.5,
+                60.0,
+            ),
+        ];
+        let fin = build_fin_pit(&dates, 2, recs);
+        // notice_date 当日不可用（PIT），次一交易日才可用
+        assert!(fin[0].iter().all(|(d, _)| *d > dates[0]));
+        let s0_01_05 = fin[0]
+            .iter()
+            .find(|(d, _)| *d == dates[1])
+            .map(|(_, s)| *s)
+            .expect("id0 Q4 应在 01-05 可用");
+        assert!((s0_01_05.ttm_eps - 1.0).abs() < 1e-12);
+        assert!(s0_01_05.bps.is_nan());
+        assert!((s0_01_05.parent_netprofit - 100.0).abs() < 1e-12);
+        let s0_01_07 = fin[0]
+            .iter()
+            .find(|(d, _)| *d == dates[3])
+            .map(|(_, s)| *s)
+            .expect("id0 Q1 应在 01-07 可用");
+        assert!((s0_01_07.ttm_eps - 1.2).abs() < 1e-12);
+        assert!((s0_01_07.bps - 5.0).abs() < 1e-12);
+        // 缺失 np 的 Q1 事件不抹掉之前 np
+        assert!((s0_01_07.parent_netprofit - 100.0).abs() < 1e-12);
+        // id1 dedup：只保留 notice 01-06 的一条，在 01-07 可用，且 eps=3.0
+        assert!(fin[1].iter().all(|(d, _)| *d == dates[3]));
+        let s1 = fin[1][0].1;
+        assert!((s1.ttm_eps - 3.0).abs() < 1e-12);
+        assert!((s1.bps - 2.5).abs() < 1e-12);
+        // fin_at 在 notice 当日（01-06）仍取 Q4 快照，不偷看次日才生效的 Q1
+        let ext = ExtData {
+            cap: HashMap::new(),
+            chip: HashMap::new(),
+            fin,
+            amount20: HashMap::new(),
+            lowvol250: HashMap::new(),
+        };
+        let before = ext.fin_at(0, dates[2]).unwrap();
+        assert!((before.ttm_eps - 1.0).abs() < 1e-12);
+        assert!(ext.fin_at(0, dates[0]).is_none());
+    }
+
 }

@@ -3,7 +3,7 @@
 //! 两个子页签：
 //! * 多因子 B_all5：7 因子（ep / cfp / bp / lowvol_250 / turn20_low / chip_dev / size）
 //!   横截面秩 z 等权合成，主板、剔除 ST、上市 ≥120 日、20 日均成交额 ≥ 5000 万，
-//!   top 50 只等权、20 日调仓（qengine::load_ext + BAll5Selector + run_with_selector）；
+//!   top 50 只等权、20 日调仓（qengine::load_ext + BAll5Selector + run_with_selector_ref，撮合口径对齐 Python 参考）；
 //! * 可转债低价轮动：按前收盘价升序取最便宜的 20 只（≤130 元）、20 日调仓、开盘换仓
 //!   （qengine::run_cb）。
 //!
@@ -17,7 +17,7 @@ use egui::{Align, FontId, Layout, Pos2, RichText, Sense, Stroke, Vec2};
 use qcore::{format_date, parse_date, Date, FeeConfig, Metrics};
 use qdata::Store;
 use qengine::{
-    align_index, compare_bench, load_ext, parse_factors, run_cb, run_with_selector,
+    align_index, compare_bench, load_ext, parse_factors, run_cb, run_with_selector_ref,
     yearly_returns, BAll5Selector, BacktestConfig, BoardFilter, CbConfig, MarketData,
     SelectParams, DEFAULT_FACTORS, DEFAULT_INDEX_CODE,
 };
@@ -300,7 +300,7 @@ impl ScreenBState {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(if o.kind == 0 {
-                        "口径：① 每 20 个交易日调仓一次，调仓日收盘后计算 7 个因子的横截面秩，z=(rank−0.5)/0.2887，等权合成（缺失因子按有效因子数重新归一）；② 过滤主板、剔除 ST、上市 ≥120 个交易日、近 20 日日均成交额 ≥ 5000 万，取综合得分前 50 只等权持有；③ 次一交易日开盘按 100 股整手成交，涨停不可买、跌停不可卖、停牌不成交，佣金万三（最低 5 元）+ 卖出印花税千一 + 过户费 + 5bp 滑点；④ 财务数据按公告日次一交易日生效（PIT，TTM 递推），不引入未来信息。"
+                        "口径：① 每 20 个交易日调仓一次，调仓日收盘后计算 7 个因子的横截面秩，z=(rank−0.5)/0.2887，等权合成（缺失因子按有效因子数重新归一）；② 过滤主板、剔除 ST、上市 ≥120 个交易日、近 20 日日均成交额 ≥ 5000 万，取综合得分前 50 只等权持有；③ 次一交易日开盘按参考口径撮合：按目标权重比例成交（零股）、偏离目标 2% 才调仓、涨跌停价 ±0.05% 阈值不可成交、停牌不成交，佣金万三（最低 5 元/百万基数）+ 卖出印花税千一 + 过户费 + 5bp 滑点；④ 财务数据按公告日次一交易日生效（PIT，TTM 递推），不引入未来信息。"
                     } else {
                         "口径：① 每 20 个交易日调仓一次，调仓日按前一交易日收盘价升序取最便宜的 20 只可转债（价格上限 130 元、前一日有成交）；② 调仓日开盘先全部卖出、再等权买入新名单，开盘无价则不买；③ 单边费率 2bp + 5bp 滑点；④ 每日按最近有效收盘价估值。"
                     })
@@ -633,7 +633,7 @@ fn run_task(root: &str, kind: u8) -> Result<BOutcome, String> {
         market_filter: None,
         exposure: None,
     };
-    let res = run_with_selector(&md, &mut sel, &cfg, None);
+    let res = run_with_selector_ref(&md, &mut sel, &cfg, None);
     if res.dates.len() < 2 {
         return Err("回测区间内交易日不足，无法计算".into());
     }
