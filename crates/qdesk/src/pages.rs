@@ -812,7 +812,7 @@ impl App {
 
         // ==================== 夸克网盘自动更新 ====================
         ui.add_space(10.0);
-        let q_last_day = self.info.as_ref().map(|i| i.last_day);
+        let q_last_day = self.info.as_ref().and_then(|i| i.last_day);
         self::quark::view(ui, &self.root, q_last_day);
         if self::quark::take_need_info_refresh() {
             self.start_info();
