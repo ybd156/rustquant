@@ -56,5 +56,6 @@ jobs:
           path: |
             target/release/rustquant.exe
             target/release/rustquant-desktop.exe
+            target/release/qupstream.exe
             target/release/duckdb.dll
           if-no-files-found: error

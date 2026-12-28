@@ -60,7 +60,7 @@
 
 ## 3. 构建与发布（仅 GitHub CI）
 
-- **只通过 GitHub Actions 编译**（`.github/workflows/ci.yml`，`windows-latest`）：`cargo build --release --workspace` → `cargo test --release --workspace` → 上传 artifact `rustquant-windows-x64`（`rustquant.exe`、`rustquant-desktop.exe`、`duckdb.dll`）。本机不执行 cargo/rustc 编译。
+- **只通过 GitHub Actions 编译**（`.github/workflows/ci.yml`，`windows-latest`）：`cargo build --release --workspace` → `cargo test --release --workspace` → 上传 artifact `rustquant-windows-x64`（`rustquant.exe`、`rustquant-desktop.exe`、`qupstream.exe`、`duckdb.dll`；`qupstream.exe` 即上述扩展数据采集 CLI `qupstream ext` 与上游同步/只读查询工具，需与同目录 `duckdb.dll` 一起使用）。本机不执行 cargo/rustc 编译。
 - 更新本机程序：CI 绿灯后下载 artifact，解压到 `bin/` 替换同名文件。
 - 上游自动同步（每周）：`upstream-sync-ths.yml` 更新 `crates/qths/UPSTREAM.json`（luffy953/ths-trade 最新 commit、jyApiZx/thsapi 最新 release 与资产 URL/sha256），不把二进制提交进 git。
 - 夸克网盘数据上游自动同步（每周）：`upstream-sync-quark.yml` 更新 `crates/qdesk/UPSTREAM_QUARK.json`（insogao/a-stock-quark 最新 commit、`sync_datahub.py`/`test_sync_datahub.py`/`data_status.json`/`README.md` 的 sha256 与数据最新日期）；上游 `sync_datahub.py` 指纹变化时 PR 标 ⚠ 由人工对照 Rust 移植版 `crates/qupstream/src/sync_datahub.rs` 复核，不下载数据文件。
