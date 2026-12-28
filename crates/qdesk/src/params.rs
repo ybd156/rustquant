@@ -566,6 +566,7 @@ fn do_backtest(store: &Store, cache: &mut Cache, p: &BtParams) -> Result<BtOutco
         },
         fee,
         market_filter: filter,
+        exposure: None,
     };
     let t0 = Instant::now();
     let res = match &universe {

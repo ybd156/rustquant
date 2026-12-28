@@ -187,6 +187,8 @@ struct DayOutcome {
     n_filled: usize,
     n_rejected: usize,
     logs: Vec<String>,
+    /// 当日 Regime 信号（`paper_runs.regime_*` 同源）。
+    regime: Option<crate::regime::RegimeSignal>,
 }
 
 /// 撮合单笔委托：返回 (status, qty, price, fee_paid, note)。
@@ -267,6 +269,7 @@ fn process_day(
     di: usize,
     data_source: &str,
     ext: Option<&crate::ext::ExtData>,
+    regime: &crate::regime::RegimeSeries,
 ) -> Result<Option<DayOutcome>> {
     let ds = format_date(d);
     let pool_id = live.pool.pool_id.clone();
@@ -285,6 +288,9 @@ fn process_day(
     let cfg = live.pool.config.clone();
     let fee = cfg.fee();
     let initial = cfg.initial_capital.max(1e-9);
+    // 当日 Regime 降仓信号（φ_t 取最后一个不晚于 d 的滤波值；默认关闭时 state=off、仓位 1.0）。
+    // 调仓日用它决定目标仓位（0 → 空仓，0.5 → 半仓，1 → 不变）；非调仓日只记录不交易。
+    let sig = regime.signal(d);
     let mut pf = clone_pf(&live.pf);
     let mut logs: Vec<String> = Vec::new();
     let mut trades: Vec<TradeRow> = Vec::new();
@@ -407,8 +413,15 @@ fn process_day(
                 .map(|c| c > 0.0)
                 .unwrap_or(false)
         });
+        // Regime 降仓叠加层（默认关闭 → exposure = 1.0，行为与不加时逐笔一致）：
+        // 调仓日读取当日目标仓位系数；0 → 空仓（清空目标、全部生成卖出委托），
+        // 0.5 → 每只目标权重整体 × 0.5（其余留现金），1 → 不变。
+        let exposure = sig.target_exposure.clamp(0.0, 1.0);
+        if exposure <= 0.0 {
+            targets.clear();
+        }
         let n = targets.len();
-        let weight = if n > 0 { 1.0 / n as f64 } else { 0.0 };
+        let weight = if n > 0 { exposure / n as f64 } else { 0.0 };
         for (i, (id, score)) in targets.iter().enumerate() {
             let sym = md.symbols[*id as usize].clone();
             let close = last_price_at(md, &sym, d).unwrap_or(0.0);
@@ -514,6 +527,20 @@ fn process_day(
             n_sell,
             n_buy
         ));
+        logs.push(format!(
+            "{ds} Regime：{} [state={}, 高波概率 {:.3}, 截至 {}, 目标仓位 {}]",
+            sig.note,
+            sig.state,
+            sig.p_high,
+            if sig.asof.is_empty() { "—" } else { sig.asof.as_str() },
+            if exposure <= 0.0 {
+                "0"
+            } else if exposure < 1.0 {
+                "0.5"
+            } else {
+                "1"
+            }
+        ));
     }
 
     // 5) 单事务写入（回报/净值/预测/委托/持仓快照/执行记录/池游标）
@@ -566,6 +593,11 @@ fn process_day(
         secs,
         data_source: data_source.to_string(),
         created_at: now.clone(),
+        regime_state: sig.state.to_string(),
+        regime_p_high: sig.p_high,
+        regime_asof: sig.asof.clone(),
+        target_exposure: sig.target_exposure,
+        regime_note: sig.note.clone(),
     };
     let mut new_pool = live.pool.clone();
     new_pool.day_index = (di + 1) as i64;
@@ -608,7 +640,17 @@ fn process_day(
         n_filled,
         n_rejected,
         logs,
+        regime: Some(sig),
     }))
+}
+
+/// 把当日 Regime 信号写入池执行报告（列表/详情展示）。
+fn fill_regime(rep: &mut PoolRunReport, sig: &crate::regime::RegimeSignal) {
+    rep.regime_state = sig.state.to_string();
+    rep.regime_p_high = sig.p_high;
+    rep.regime_asof = sig.asof.clone();
+    rep.target_exposure = sig.target_exposure;
+    rep.regime_note = sig.note.clone();
 }
 
 
@@ -821,6 +863,9 @@ fn execute_selected(
             .filter(|d| **d >= start)
             .cloned()
             .collect();
+        // 该池的 Regime 降仓叠加层（默认关闭）：指数 000300.SH 由行情载入器按「截至 end 的全量历史」
+        // 载入（与 load_start 无关，覆盖 2011-01-04 起），按池的 regime_overlay 计算目标仓位系数。
+        let regime = crate::regime::RegimeSeries::from_market(md, &pool.config.regime_overlay);
         let mut live = load_live(store, pool.clone())?;
         let mut di = live.pool.day_index.max(0) as usize;
         if di > days.len() {
@@ -847,6 +892,9 @@ fn execute_selected(
             rep.total_return = sum.total_return;
             rep.today_pnl = sum.today_pnl;
             rep.latest_date = sum.latest_nav_date;
+            if let Some(last) = days.last() {
+                fill_regime(&mut rep, &regime.signal(*last));
+            }
             report.reports.push(rep);
             continue;
         }
@@ -854,12 +902,16 @@ fn execute_selected(
         let mut n_orders = 0usize;
         let mut n_filled = 0usize;
         let mut n_rejected = 0usize;
+        let mut last_sig: Option<crate::regime::RegimeSignal> = None;
         while di < days.len() {
             let d = days[di];
-            if let Some(out) = process_day(store, &mut live, md, d, di, data_source, ext)? {
+            if let Some(out) = process_day(store, &mut live, md, d, di, data_source, ext, &regime)? {
                 n_orders += out.n_orders;
                 n_filled += out.n_filled;
                 n_rejected += out.n_rejected;
+                if let Some(s) = &out.regime {
+                    last_sig = Some(s.clone());
+                }
                 rep.logs.extend(out.logs.iter().cloned());
                 report.logs.extend(
                     out.logs
@@ -886,6 +938,14 @@ fn execute_selected(
         rep.to_date = live.pool.last_date.clone();
         rep.up_to_date = true;
         rep.status = sum.pool.status.clone();
+        match &last_sig {
+            Some(s) => fill_regime(&mut rep, s),
+            None => {
+                if let Some(last) = days.last() {
+                    fill_regime(&mut rep, &regime.signal(*last));
+                }
+            }
+        }
         if rep.days_processed == 0 {
             rep.message = "已是最新，无需执行".into();
             rep.up_to_date = true;

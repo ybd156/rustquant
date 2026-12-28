@@ -77,6 +77,9 @@ pub struct PoolConfig {
     pub initial_capital: f64,
     /// 起始日期 YYYY-MM-DD：只处理该日及之后的交易日。
     pub start_date: String,
+    /// Regime 降仓叠加层（默认关闭）："" = 关闭；"hmm3_p50_zero" = 高波概率>0.5 调仓日空仓；
+    /// "hmm3_p50_half" = 高波概率>0.5 调仓日半仓。仅调仓日读取，不改变选股与成交约束。
+    pub regime_overlay: String,
 }
 
 impl Default for PoolConfig {
@@ -101,6 +104,7 @@ impl Default for PoolConfig {
             slippage_bps: f.slippage_bps,
             initial_capital: 1_000_000.0,
             start_date: String::new(),
+            regime_overlay: String::new(),
         }
     }
 }
@@ -183,6 +187,9 @@ impl PoolConfig {
         if !self.universe_list().is_empty() {
             s.push_str(&format!(" 股票池{}只", self.universe_list().len()));
         }
+        if !self.regime_overlay.is_empty() {
+            s.push_str(&format!(" regime={}", self.regime_overlay));
+        }
         s
     }
 
@@ -236,6 +243,12 @@ impl PoolConfig {
         if self.board != "main" && self.board != "all" {
             return Err("板块过滤 board 只能是 main 或 all".into());
         }
+        if !crate::regime::overlay_valid(&self.regime_overlay) {
+            return Err(format!(
+                "Regime 降仓取值非法: {}（可选: 空 = 关闭 | hmm3_p50_zero | hmm3_p50_half）",
+                self.regime_overlay
+            ));
+        }
         if !self.min_amount.is_finite() || self.min_amount < 0.0 {
             return Err("最小日均成交额不能为负".into());
         }
@@ -265,6 +278,7 @@ impl PoolConfig {
         c.market_filter = c.market_filter.trim().to_string();
         c.board = c.board.trim().to_ascii_lowercase();
         c.start_date = c.start_date.trim().to_string();
+        c.regime_overlay = c.regime_overlay.trim().to_ascii_lowercase();
         c.universe_codes = c.universe_list();
         c
     }
@@ -382,6 +396,16 @@ pub struct RunRow {
     pub secs: f64,
     pub data_source: String,
     pub created_at: String,
+    /// Regime 降仓当日状态：off（关闭）| risk_on（φ ≤ 0.5）| risk_off（φ > 0.5）。
+    pub regime_state: String,
+    /// 当日 HMM3 高波状态概率 φ_t（3 位小数）；关闭时也存（便于事后对比），无数据为 0。
+    pub regime_p_high: f64,
+    /// 概率所用交易日 YYYY-MM-DD。
+    pub regime_asof: String,
+    /// 当日目标仓位系数：1.0 / 0.5 / 0.0（关闭或无数据恒为 1.0）。
+    pub target_exposure: f64,
+    /// 展示说明（如 "hmm3_p50_zero：HMM3 高波概率 0.948 > 0.5 → 目标仓位 0"）。
+    pub regime_note: String,
 }
 
 /// 池列表/详情共用的汇总。
@@ -440,6 +464,12 @@ pub struct PoolRunReport {
     pub up_to_date: bool,
     pub message: String,
     pub logs: Vec<String>,
+    // —— 最新交易日的 Regime 降仓输出（`regime_overlay` 关闭时 state=off、target_exposure=1.0） ——
+    pub regime_state: String,
+    pub regime_p_high: f64,
+    pub regime_asof: String,
+    pub target_exposure: f64,
+    pub regime_note: String,
 }
 
 /// 一次批量执行（所有运行中的池）的结果。

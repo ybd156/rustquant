@@ -107,6 +107,8 @@ pub struct PaperState {
     pub f_start: String,
     pub f_market_filter: String,
     pub f_board: usize,
+    /// Regime 降仓叠加层：0=关闭（默认） 1=hmm3_p50_zero（>0.5 空仓） 2=hmm3_p50_half（>0.5 半仓）。
+    pub f_regime_overlay: usize,
     pub f_min_amount: String,
     pub f_min_list_days: String,
     pub f_exclude_st: bool,
@@ -152,6 +154,7 @@ impl Default for PaperState {
             f_start: String::new(),
             f_market_filter: String::new(),
             f_board: 0,
+            f_regime_overlay: 0,
             f_min_amount: "5000".into(),
             f_min_list_days: "120".into(),
             f_exclude_st: true,
@@ -192,6 +195,11 @@ impl PaperState {
         self.f_start = c.start_date.clone();
         self.f_market_filter = c.market_filter.clone();
         self.f_board = if c.board == "all" { 1 } else { 0 };
+        self.f_regime_overlay = match c.regime_overlay.as_str() {
+            "hmm3_p50_zero" => 1,
+            "hmm3_p50_half" => 2,
+            _ => 0,
+        };
         self.f_min_amount = fmt_plain(c.min_amount / 10000.0);
         self.f_min_list_days = c.min_list_days.to_string();
         self.f_exclude_st = c.exclude_st;
@@ -247,6 +255,11 @@ impl PaperState {
             rebalance,
             market_filter: self.f_market_filter.trim().to_string(),
             board: if self.f_board == 1 { "all".into() } else { "main".into() },
+            regime_overlay: match self.f_regime_overlay {
+                1 => "hmm3_p50_zero".into(),
+                2 => "hmm3_p50_half".into(),
+                _ => String::new(),
+            },
             min_amount: min_amount_wan * 10000.0,
             min_list_days,
             exclude_st: self.f_exclude_st,
@@ -931,6 +944,33 @@ impl crate::App {
                                 ui.selectable_value(&mut self.paper.f_board, 1, "全部A股");
                             });
                     });
+                    form_field(ui, "Regime 降仓叠加层", |ui| {
+                        let cur = match self.paper.f_regime_overlay {
+                            1 => "高波概率>0.5 → 空仓",
+                            2 => "高波概率>0.5 → 半仓",
+                            _ => "关闭（默认）",
+                        };
+                        egui::ComboBox::from_id_salt("paper_f_regime_overlay")
+                            .width(150.0)
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.paper.f_regime_overlay,
+                                    0,
+                                    "关闭（默认）",
+                                );
+                                ui.selectable_value(
+                                    &mut self.paper.f_regime_overlay,
+                                    1,
+                                    "高波概率>0.5 → 空仓",
+                                );
+                                ui.selectable_value(
+                                    &mut self.paper.f_regime_overlay,
+                                    2,
+                                    "高波概率>0.5 → 半仓",
+                                );
+                            });
+                    });
                     form_field(ui, "日均成交额下限(万元)", |ui| {
                         text_input(ui, &mut self.paper.f_min_amount, 66.0, "万元");
                     });
@@ -1492,6 +1532,18 @@ impl crate::App {
                                 },
                             ),
                             (
+                                "Regime 降仓",
+                                match c.regime_overlay.as_str() {
+                                    "hmm3_p50_zero" => {
+                                        "hmm3_p50_zero（HMM3 高波概率>0.5 → 调仓日空仓）".to_string()
+                                    }
+                                    "hmm3_p50_half" => {
+                                        "hmm3_p50_half（HMM3 高波概率>0.5 → 调仓日半仓）".to_string()
+                                    }
+                                    _ => "关闭（默认）".to_string(),
+                                },
+                            ),
+                            (
                                 "板块",
                                 if c.board == "all" {
                                     "全部A股".to_string()
@@ -1560,7 +1612,7 @@ impl crate::App {
                             );
                         } else {
                             egui::Grid::new("paper_runs_grid")
-                                .num_columns(10)
+                                .num_columns(11)
                                 .spacing([10.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
@@ -1572,6 +1624,7 @@ impl crate::App {
                                         "成交",
                                         "未成交",
                                         "净值",
+                                        "Regime（φ / 仓位）",
                                         "耗时",
                                         "数据源",
                                         "时间",
@@ -1587,12 +1640,46 @@ impl crate::App {
                                         ui.label(mono(format!("{}", r.n_filled), FS_SMALL, TEXT));
                                         ui.label(mono(format!("{}", r.n_rejected), FS_SMALL, MUTED));
                                         ui.label(mono(fmt_num(r.nav, 4), FS_SMALL, TEXT));
+                                        let exp_txt = if r.target_exposure <= 0.0 {
+                                            "0"
+                                        } else if r.target_exposure < 1.0 {
+                                            "0.5"
+                                        } else {
+                                            "1"
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} φ={:.3} 仓位{}",
+                                                r.regime_state, r.regime_p_high, exp_txt
+                                            ))
+                                            .size(FS_MICRO)
+                                            .color(if r.regime_state == "risk_off" {
+                                                UP
+                                            } else {
+                                                FAINT
+                                            }),
+                                        );
                                         ui.label(mono(format!("{:.2}s", r.secs), FS_MICRO, FAINT));
                                         ui.label(RichText::new(&r.data_source).size(FS_MICRO).color(FAINT));
                                         ui.label(mono(&r.created_at, FS_MICRO, FAINT));
                                         ui.end_row();
                                     }
                                 });
+                            // 最近一次执行的 Regime 说明（完整 note 文本）
+                            if let Some(r) = d.runs.first() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "最近 Regime：{}（state={}, 高波概率 {:.3}, 截至 {}）",
+                                        r.regime_note,
+                                        r.regime_state,
+                                        r.regime_p_high,
+                                        if r.regime_asof.is_empty() { "—" } else { r.regime_asof.as_str() }
+                                    ))
+                                    .size(FS_MICRO)
+                                    .color(MUTED),
+                                );
+                            }
                         }
                     }
                 }

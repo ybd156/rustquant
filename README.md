@@ -10,7 +10,7 @@
 |---|---|---|
 | 0 | 回测工作台 | 策略 / 回看 / 持仓数 / 调仓间隔 / 区间 / 初始资金 / 交易成本 → 报告（KPI、净值、回撤、月度收益、持仓、交易记录、每日收益、个股 K 线、绩效分析），可导出结果 |
 | 1 | 选股扫描 | 单日选股与关键指标，可导出 CSV |
-| 2 | 数据管理 | 数据体检 + 「数据库缓存」卡片：分片库路径、核心/全部数据集状态、分片文件数、库大小、最大分片（≤100 MB）、各数据集行数、分片明细；按钮「同步核心数据 / 同步全部数据 / 刷新状态」；「夸克网盘自动更新」卡片：登录状态、自动同步开关、立即同步、同步日志 |
+| 2 | 数据管理 | 数据体检 + 「数据库缓存」卡片：分片库路径、核心/全部数据集状态、分片文件数、库大小、最大分片（≤100 MB）、各数据集行数、分片明细；按钮「同步核心数据 / 同步全部数据 / 刷新状态」；「夸克网盘自动更新」卡片：登录状态、自动同步开关、立即同步、同步日志；「扩展数据源新鲜度」卡片：可转债估值/龙虎榜/资金流/北向/关注度 五源最新日期·条数·状态（最新/滞后 N 天/缺失）、每日自动采集开关与范围、定时兜底时间、立即采集/重新扫描、采集日志 |
 | 3 | 策略库 | 内置策略与统一过滤规则说明 |
 | 4 | 运行记录 | 本次会话的回测记录（参数、指标、净值、交易） |
 | 5 | 滚动验证 | 预测 → 验证 → 改进：OOS 指标、逐折明细、参数演化、预测账本 |
@@ -38,6 +38,7 @@
 - **实时盘面**：数据全部来自 `qrealtime::board`（`fetch_board_with`，8 子项并行 + 错误隔离）：指数（腾讯主 / 东财兜底）、全A涨跌分布（新浪全A 主，约 56 页，整次失败时 qdesk 重试一次 / 东财 clist 兜底）、涨停/跌停池（东财 push2ex）、行业板块（东财 clist 主 / 腾讯兜底）、领涨/领跌（东财 / 新浪兜底）、上证分时（东财 trends2 / 腾讯兜底）。交易时段每 10s 自动刷新轻量块（指数/涨跌停池/分时），涨跌分布与行业板块每 60s 刷新一次；盘前（09:15 前）无分时/涨跌停池数据时显示空态说明；错误条只显示一句原因（如「连接被服务端断开（疑似限流）」）。
 - **同花顺下单**：默认禁用；需在「同花顺连接」页显式开启下单开关（二次确认），且单笔金额/数量不超过配置上限；所有请求写脱敏审计日志。需先启动同花顺客户端并运行 `ths-trade` 网关；未运行时页面给出指引，不崩溃。
 - **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 18:10，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
+- **扩展数据源新鲜度与每日自动采集（ext_data）**：数据管理页「扩展数据源新鲜度」卡片只读 `<数据目录>/ext_data/*.parquet`（`qdata::ext::scan_ext_freshness`，读 parquet footer 与日期列，不依赖分片库、不受 data sync 锁影响），固定顺序展示 5 源：可转债估值（`cb/cb_daily_panel.parquet`，`conv_value` 非空行）、龙虎榜（`lhb/lhb_detail_*.parquet`，附机构/席位行数）、资金流（`moneyflow/mf_daily_*.parquet`）、北向资金（`northbound/north_deal_*.parquet`，附季度持股快照日期）、关注度榜单（`attention/em_pop_*.parquet` + `ths_hot_*.parquet`）；状态以数据最新交易日（数据体检 `last_day`）为基准，判「最新 / 滞后 N 天 / 缺失」。采集脚本 `scripts/upstream_sync_ext.py`（`--what all|cb|lhb|moneyflow|north|attention --data-root <root>`，仅标准库 + `scripts/research/ddb.py` + `<workspace>/bin/duckdb.dll`，stderr `[ext] ...` 逐行进界面日志；`moneyflow` 全市场约 15 分钟、`cb` 日增量约 10 秒、`lhb` 约 30 秒、`north` 约 30 秒、`attention` <2 秒）。触发：① 夸克网盘当日同步成功后立即自动触发（`on_quark_sync_done`）；② 交易日 `auto_time`（默认 18:20，晚于夸克 18:10）定时兜底；自动方式当日最多一次（`last_auto_date`），周末与非交易日（读 `reference/trade_calendar.parquet`）跳过；手动「立即采集」不受限制，采集完成后自动重新扫描新鲜度并刷新数据体检。配置在 `.cache/settings.json` 的 `ext` 段（`auto_sync`/`auto_time`/`what`/`python_path`/`last_run_at`/`last_summary`/`last_auto_date`）；Python 解释器定位与夸克同步共用（`RUSTQUANT_PYTHON` → `ext.python_path` → `quark.python_path` → PATH → dsh 运行时 → uv）。命令行查看：`rustquant data ext [--data-root PATH]`。
 - 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-15>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
 
 ## 2. 数据目录约定
@@ -45,6 +46,7 @@
 | 路径 | 说明 |
 |---|---|
 | `../行情/quant_data_v2`（默认，可用 `--data-root` 指定） | 原始行情数据，只读不写 |
+| `<数据目录>/ext_data/` | 扩展数据源（只读查看）：`cb/` 可转债估值、`lhb/` 龙虎榜、`moneyflow/` 资金流、`northbound/` 北向、`attention/` 关注度；由 `scripts/upstream_sync_ext.py` 写入 |
 | `<workspace>/.cache/db/`（可用 `RUSTQUANT_DB` 覆盖） | 分片 DuckDB 缓存：`meta.duckdb` + 按年/月切分的 `.duckdb` 分片，单分片 ≤ 100 MB，可随时重建、可整体拷贝 |
 | `<workspace>/.cache/snapshots/` | 二进制行情快照（按数据库指纹自动失效重建） |
 | `<workspace>/.cache/paper.duckdb`（可用 `RUSTQUANT_PAPER_DB` 覆盖） | 虚拟资金池账本（池配置、预测/委托/成交/持仓/每日净值/执行记录），只追加，重开应用继续运行 |
@@ -78,6 +80,7 @@
 - **只追加账本**：DuckDB 表 `paper_pools`（配置与状态）、`paper_signals`（目标名单）、`paper_orders`（委托）、`paper_trades`（成交/拒绝回报）、`paper_positions`（持仓快照）、`paper_nav`（每日净值与基准）、`paper_runs`（每日执行记录）。同一交易日只执行一次（`paper_runs` 主键 `pool_id+trade_date`，整日单事务），已发生记录不可改写。
 - **自动模式**：开关状态落账本库 `paper_auto_state`（默认开，兼容 `.cache/paper.auto` 文件）；应用启动、数据同步到新交易日或手动触发时执行**每日自动任务**——检查数据最新交易日 → 生成策略级每日候选名单（`wf_current` 滚动验证当前参数、`b_all5` 多因子、`cb_low` 可转债低价）→ 自动推进「运行中且未处理到最新交易日」的池（调仓日收盘选股、次日开盘撮合、更新现金/持仓/净值）→ 写运行记录。候选名单表 `paper_candidates`（按 `trade_date+strategy+symbol+pool_id` 只追加）与运行记录表 `paper_auto_runs` 均只追加，同一交易日重复触发为 `noop`，不重复下单。页面点「立即执行每日自动任务」/「立即执行调仓」均在后台线程执行，不卡界面。行情只从本地快照/DuckDB 分片库载入，不回退 Parquet 直读；状态栏与执行日志写明数据源与耗时。
 - **命令行（可选）**：`rustquant paper [list | create | run | show | edit | start | stop | archive | restore | reset | delete | auto | daily]`，详见 `rustquant paper help`；`paper auto [--enable true|false | --status | --force true]` 控制自动开关/查看状态/执行每日自动任务。账本默认 `<workspace>/.cache/paper.duckdb`，可用 `--db` 指定。
+- **Regime 降仓叠加层（默认关闭，可选）**：池参数 `regime_overlay` 取值 `""`（关闭，默认）/ `hmm3_p50_zero`（调仓日 HMM3 高波概率 φ>0.5 时目标空仓）/ `hmm3_p50_half`（φ>0.5 时目标半仓）。φ_t 用内嵌参数 `crates/qpaper/data/hmm3_params.json` 对沪深300（000300.SH）日收益做因果 HMM3 滤波（自 2011-01-04 全量递推，无未来函数；数据不足自动回退为关闭，行为与关闭逐笔一致）。与指数择时叠加：择时已空仓则保持空仓，半仓再乘仓位系数。每次执行在 `paper_runs` 记录 `regime_state`（`off` / `risk_on` / `risk_off`）、`regime_p_high`、`regime_asof`、`target_exposure`（1 / 0.5 / 0）、`regime_note`；桌面端池表单可选，执行记录表新增「Regime（φ / 仓位）」列。
 
 ## 6. 已知限制
 

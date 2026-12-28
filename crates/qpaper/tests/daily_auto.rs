@@ -96,6 +96,7 @@ fn cfg(start: Date) -> PoolConfig {
         slippage_bps: 0.0,
         initial_capital: 120_000.0,
         start_date: format_date(start),
+        regime_overlay: String::new(),
     }
 }
 

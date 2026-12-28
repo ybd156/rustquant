@@ -230,6 +230,18 @@ impl App {
             board: crate::board::BoardState::new(cc.egui_ctx.clone()),
             bscreen: crate::screen_b::ScreenBState::new(cc.egui_ctx.clone()),
         };
+        // 截屏辅助：仅 --screenshot 模式生效，RUSTQUANT_SHOT_PAPER_TAB=0..5 指定虚拟资金池详情子页
+        // （当前持仓 / 委托 / 成交 / 信号名单 / 参数 / 执行记录）。
+        if app.shot.is_some() {
+            if let Ok(v) = std::env::var("RUSTQUANT_SHOT_PAPER_TAB") {
+                if let Ok(i) = v.trim().parse::<usize>() {
+                    app.paper.detail_tab = i.min(5);
+                }
+            }
+            if std::env::var("RUSTQUANT_SHOT_PAPER_FORM").map(|v| v == "1").unwrap_or(false) {
+                app.paper.show_form = true;
+            }
+        }
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
         if root_found {
@@ -1101,6 +1113,8 @@ impl App {
             .id_salt("nav_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // 关闭默认 8px 项间距，只保留下面显式的 2px，保证 15 项在默认窗口内全部可见。
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (idx, icon, name, badge) in nav {
                     if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
                         self.tab = idx;

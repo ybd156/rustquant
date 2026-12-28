@@ -622,6 +622,7 @@ fn bt_config(cfg: &WfConfig, cand: &Candidate, start: Date, end: Date) -> Backte
         select: select_params_for(cfg, cand.top),
         fee: cfg.fee(),
         market_filter: None,
+        exposure: None,
     }
 }
 

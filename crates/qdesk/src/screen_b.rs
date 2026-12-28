@@ -631,6 +631,7 @@ fn run_task(root: &str, kind: u8) -> Result<BOutcome, String> {
         },
         fee: FeeConfig::default(),
         market_filter: None,
+        exposure: None,
     };
     let res = run_with_selector(&md, &mut sel, &cfg, None);
     if res.dates.len() < 2 {

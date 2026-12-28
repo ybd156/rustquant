@@ -19,6 +19,7 @@ pub mod daily;
 pub mod engine;
 pub mod ext;
 pub mod model;
+pub mod regime;
 pub mod screen;
 pub mod store;
 
@@ -31,6 +32,10 @@ pub use engine::{
     run_one, run_pools, run_pools_at, run_with_md, RunRequest,
 };
 pub use model::*;
+pub use regime::{
+    overlay_choices_text, overlay_label, overlay_valid, RegimeSeries, RegimeSignal,
+    OVERLAY_CHOICES, OVERLAY_HALF, OVERLAY_OFF, OVERLAY_THRESHOLD, OVERLAY_ZERO,
+};
 pub use store::{default_db_path, in_tx, PaperStore};
 
 use anyhow::{anyhow, Result};

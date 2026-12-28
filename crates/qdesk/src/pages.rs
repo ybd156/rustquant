@@ -11,6 +11,7 @@ use crate::theme::*;
 use crate::{App, HistEntry};
 
 pub mod quark;
+pub mod ext;
 
 const REPORT_TABS: [&str; 4] = ["交易记录", "每日收益", "个股K线", "绩效分析"];
 /// 工作台 5 张 KPI 卡的统一行高（含卡片内边距）。
@@ -820,6 +821,14 @@ impl App {
         if self::quark::need_db_sync() && !self.db_busy {
             self::quark::clear_need_db_sync();
             self.start_db_sync(false);
+        }
+
+        // ==================== 扩展数据源（ext_data：可转债估值/龙虎榜/资金流/北向/关注度） ====================
+        ui.add_space(10.0);
+        self::ext::view(ui, &self.root, q_last_day);
+        if self::ext::take_need_refresh() {
+            self::ext::start_scan();
+            self.start_info();
         }
     }
 
