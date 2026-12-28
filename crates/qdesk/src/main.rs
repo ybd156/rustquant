@@ -11,6 +11,7 @@
 //!   运行日志不单独占栏：在「设置」页的「最近运行日志」块里查看
 
 mod analysis;
+mod auto_analysis;
 mod charts;
 mod pages;
 mod params;
@@ -18,6 +19,8 @@ mod paper;
 mod intraday;
 mod calendar;
 mod screen_b;
+mod daily;
+mod board;
 mod ths;
 mod wq;
 mod rt;
@@ -63,6 +66,8 @@ pub struct App {
     pub wf: Option<WfOutcome>,
     /// 进入页面时是否已自动检查过数据更新（只自动触发一次）。
     pub wf_auto_checked: bool,
+    /// 启动时后台自动推进预测账本的接收端（独立线程，不占用主任务队列、不阻塞界面）。
+    pub wf_auto_rx: Option<Receiver<Result<WfOutcome, String>>>,
     pub logs: Vec<LogEntry>,
     pub report_tab: usize,
     pub symbol_sel: usize,
@@ -108,7 +113,11 @@ pub struct App {
     pub idt: crate::intraday::IntradayUiState,
     /// 日历页状态（tab = 12）。
     pub calendar: crate::calendar::CalendarState,
-    /// 多因子 / 可转债研究页状态（tab = 13）。
+    /// 每日总结页状态（tab = 13）。
+    pub daily: crate::daily::DailyState,
+    /// 实时盘面页状态（tab = 14）。
+    pub board: crate::board::BoardState,
+    /// 多因子 / 可转债研究页状态（tab = 15）。
     pub bscreen: crate::screen_b::ScreenBState,
 }
 
@@ -185,6 +194,7 @@ impl App {
             info: None,
             wf: None,
             wf_auto_checked: false,
+            wf_auto_rx: None,
             logs: Vec::new(),
             report_tab,
             symbol_sel: 0,
@@ -216,6 +226,8 @@ impl App {
             paper: crate::paper::PaperState::new(),
             idt: crate::intraday::IntradayUiState::new(cc.egui_ctx.clone()),
             calendar: crate::calendar::CalendarState::new(cc.egui_ctx.clone()),
+            daily: crate::daily::DailyState::new(cc.egui_ctx.clone()),
+            board: crate::board::BoardState::new(cc.egui_ctx.clone()),
             bscreen: crate::screen_b::ScreenBState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
@@ -234,13 +246,22 @@ impl App {
             app.rt.start();
         }
         if root_found {
+            // 自动分析管线：启动即跑首轮，交易时段定时；失败降级不阻塞界面。
+            let root_for_auto = app.root.clone();
+            app.rt.start_auto(&root_for_auto);
+        }
+        if root_found {
             // 启动时后台只读检查分片数据库缓存状态（不抢写锁，不影响并行回测）；同步可在数据页一键触发。
             app.start_db_auto_core();
         }
         // 虚拟资金池：自动模式开启时，启动后后台检查是否有新交易日待执行（不阻塞界面）。
         app.paper.auto = crate::paper::load_auto_flag();
         if root_found && app.paper.auto {
-            app.start_paper_auto();
+            app.start_paper_auto(qpaper::daily::TRIGGER_STARTUP);
+        }
+        if root_found && !(autorun && tab == 5) {
+            // walkforward 启动自动推进：新交易日数据到位时后台 advance，历史只追加；不依赖手动按钮。
+            app.start_wf_auto(&cc.egui_ctx);
         }
         if autorun {
             match tab {
@@ -259,9 +280,9 @@ impl App {
                     app.wq.start_query();
                 }
                 8 => {}
+                14 => app.board.start_refresh(),
                 10 => {}
-                13 => {}
-                2 | 3 | 9 => {}
+                2 | 3 | 9 | 12 | 13 | 15 => {}
                 _ => app.start_bt(),
             }
         }
@@ -291,7 +312,9 @@ impl App {
             10 => self.paper.loaded && !self.paper.busy,
             11 => self.idt.ready_for_shot(),
             12 => self.calendar.ready_for_shot(),
-            13 => self.bscreen.ready_for_shot(),
+            13 => self.daily.ready_for_shot(),
+            14 => self.board.ready_for_shot(),
+            15 => self.bscreen.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -449,6 +472,10 @@ impl App {
         if self.busy {
             return;
         }
+        if self.wf_auto_rx.is_some() {
+            self.log(0, "启动自动检查正在推进预测账本，请稍候…");
+            return;
+        }
         self.error = None;
         self.busy = true;
         self.wf_auto_checked = true;
@@ -458,6 +485,27 @@ impl App {
             self.busy = false;
             self.error = Some("后台线程已退出".into());
         }
+    }
+
+    /// 启动时后台自动检查并推进预测账本（独立线程；不设 busy、不切页面、失败只记日志）。
+    pub fn start_wf_auto(&mut self, ctx: &egui::Context) {
+        if self.wf_auto_rx.is_some() || self.root.trim().is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<WfOutcome, String>>();
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::params::walkforward_auto(&root);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.wf_auto_rx = Some(rx);
+        self.wf_auto_checked = true;
+        self.log(
+            0,
+            "启动自动检查：数据有新交易日时后台推进预测账本（不阻塞界面、不改写历史）",
+        );
     }
 
     pub fn start_db_refresh(&mut self) {
@@ -512,6 +560,42 @@ impl App {
     }
 
     fn poll(&mut self) {
+        let wf_auto_res = self.wf_auto_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(r) => Some(Some(r)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(res_opt) = wf_auto_res {
+            self.wf_auto_rx = None;
+            if let Some(res) = res_opt {
+                match res {
+                    Ok(o) => {
+                        for (l, t) in &o.logs {
+                            self.log(*l, t.clone());
+                        }
+                        self.log(
+                            0,
+                            format!(
+                                "自动推进预测账本完成 · 账本 v{} · {}（后台静默更新，不切换页面）",
+                                o.version,
+                                if o.changed {
+                                    "新版本（数据已推进）"
+                                } else {
+                                    "数据未推进，历史未改写"
+                                }
+                            ),
+                        );
+                        self.wf = Some(o);
+                    }
+                    Err(e) => {
+                        self.log(
+                            1,
+                            format!("自动推进预测账本失败（已降级，可到滚动验证页手动重试）：{e}"),
+                        );
+                    }
+                }
+            }
+        }
         while let Ok(msg) = self.msg_rx.try_recv() {
             match msg {
                 Msg::Bt(res) => {
@@ -685,8 +769,8 @@ impl App {
                             self.db_message = o.message.clone();
                             self.db_error = None;
                             self.log(0, format!("数据库缓存 · {}", o.message));
-                            // 数据同步完成后：自动模式下标记待检查虚拟资金池。
-                            if self.paper.auto {
+                            // 真正的数据同步完成后：自动模式下标记待检查虚拟资金池（启动/只读刷新不重复触发）。
+                            if self.paper.auto && o.synced {
                                 self.paper.auto_pending = true;
                             }
                         }
@@ -704,7 +788,7 @@ impl App {
         }
         if self.paper.auto_pending && !self.paper.busy && self.paper.auto {
             self.paper.auto_pending = false;
-            self.start_paper_auto();
+            self.start_paper_auto(qpaper::daily::TRIGGER_DATA_SYNC);
         }
         self.ths.poll();
         self.wq.poll();
@@ -997,7 +1081,9 @@ impl App {
             (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
             (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
             (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
-            (13, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
+            (13, NavIcon::Daily, "每日总结", self.daily.nav_badge()),
+            (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
+            (15, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
             (
                 10,
@@ -1084,7 +1170,9 @@ impl App {
             ),
             11 => ("盘中预测", self.idt.topbar_summary()),
             12 => ("日历", self.calendar.topbar_summary()),
-            13 => ("多因子与可转债", self.bscreen.topbar_summary()),
+            13 => ("每日总结", self.daily.topbar_summary()),
+            14 => ("实时盘面", self.board.topbar_summary()),
+            15 => ("多因子与可转债", self.bscreen.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1155,7 +1243,7 @@ impl App {
                                 self.idt.refresh(&self.root);
                             }
                         }
-                        13 => {
+                        15 => {
                             if primary_button_sized(
                                 ui,
                                 "重新运行",
@@ -1645,26 +1733,7 @@ impl eframe::App for App {
                     Vec2::new(ui.available_width(), 26.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let dot = if self.busy {
-                            STATUS_BUSY
-                        } else if self.error.is_some() {
-                            STATUS_ERR
-                        } else {
-                            STATUS_OK
-                        };
-                        let (r, p) = ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
-                        p.circle_filled(r.rect.center(), 5.0, tint(dot, 50));
-                        p.circle_filled(r.rect.center(), 3.0, dot);
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&self.status)
-                                .size(FS_SMALL)
-                                .color(if self.error.is_some() {
-                                    STATUS_ERR
-                                } else {
-                                    STATUS_FG
-                                }),
-                        );
+                        // 先放右侧「数据源/耗时/版本」标签，左侧状态在剩余宽度内截断，长文案不会重叠。
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let extra = if self.tab == 10 && !self.paper.data_source.is_empty() {
                                 format!(
@@ -1689,6 +1758,32 @@ impl eframe::App for App {
                                 format!("{extra}  ·  RustQuant 桌面版 · egui 0.38")
                             };
                             ui.label(mono(right, FS_MICRO, STATUS_DIM));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let dot = if self.busy {
+                                    STATUS_BUSY
+                                } else if self.error.is_some() {
+                                    STATUS_ERR
+                                } else {
+                                    STATUS_OK
+                                };
+                                let (r, p) =
+                                    ui.allocate_painter(Vec2::new(10.0, 10.0), Sense::hover());
+                                p.circle_filled(r.rect.center(), 5.0, tint(dot, 50));
+                                p.circle_filled(r.rect.center(), 3.0, dot);
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status)
+                                            .size(FS_SMALL)
+                                            .color(if self.error.is_some() {
+                                                STATUS_ERR
+                                            } else {
+                                                STATUS_FG
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     },
                 );
@@ -1773,7 +1868,9 @@ impl eframe::App for App {
                                 10 => self.paper_view(ui),
                                 11 => self.idt.ui(ui, &self.root),
                                 12 => self.calendar.ui(ui, &self.root),
-                                13 => self.bscreen.ui(ui, &self.root),
+                                13 => self.daily.ui(ui),
+                                14 => self.board.ui(ui),
+                                15 => self.bscreen.ui(ui, &self.root),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1883,7 +1980,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(13);
+            tab = args[i + 1].parse().unwrap_or(0).min(15);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);

@@ -15,10 +15,17 @@
 //! - 涨停不买、跌停不卖、停牌不成交；T+1；100 股整数倍（卖出允许零股）；佣金/最低佣金/印花税/过户费/滑点按池参数；
 //! - 同一交易日只执行一次（`paper_runs` 主键 `(pool_id, trade_date)`，整日写入单事务）；已发生记录不可改写。
 
+pub mod daily;
 pub mod engine;
+pub mod ext;
 pub mod model;
+pub mod screen;
 pub mod store;
 
+pub use daily::{
+    auto_enabled, daily_auto_check, daily_status, daily_tick, set_auto_enabled, AutoStatus,
+    DailyReport,
+};
 pub use engine::{
     latest_data_date, latest_data_date_at, open_data_store, open_data_store_at, pools_needing_run,
     run_one, run_pools, run_pools_at, run_with_md, RunRequest,

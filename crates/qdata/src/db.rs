@@ -185,12 +185,20 @@ enum Ds {
     BseCodeMap,
     Gaps,
     CbDaily,
+    /// 可转债日线估值面板（`ext_data/cb/cb_daily_panel.parquet`：转股价值/溢价率/纯债价值/双低/当前转股价）。
+    CbValuation,
     EtfDaily,
     FinQuarterly,
     NewsFlash,
     NewsHeadlines,
     NewsAnnouncements,
     NewsCctv,
+    /// 龙虎榜明细（东财 `RPT_DAILYBILLBOARD_DETAILSNEW`，按年分片，已剔除未来函数字段）。
+    LhbDetail,
+    /// 龙虎榜机构席位（`RPT_ORGANIZATION_TRADE_DETAILS`，按年分片）。
+    LhbOrg,
+    /// 龙虎榜营业部买卖席位（`RPT_BILLBOARD_DAILYDETAILSBUY/SELL`，按年分片，含 direction=buy/sell）。
+    LhbSeat,
 }
 
 impl Ds {
@@ -217,12 +225,16 @@ impl Ds {
             Ds::BseCodeMap => "bse_code_map",
             Ds::Gaps => "gaps",
             Ds::CbDaily => "cb_daily",
+            Ds::CbValuation => "cb_valuation",
             Ds::EtfDaily => "etf_daily",
             Ds::FinQuarterly => "fin_quarterly",
             Ds::NewsFlash => "news_flash",
             Ds::NewsHeadlines => "news_headlines",
             Ds::NewsAnnouncements => "news_announcements",
             Ds::NewsCctv => "news_cctv",
+            Ds::LhbDetail => "lhb_detail",
+            Ds::LhbOrg => "lhb_org",
+            Ds::LhbSeat => "lhb_seat",
         }
     }
 
@@ -481,6 +493,24 @@ fn collect_source_files(store: &Store) -> Vec<SrcFile> {
                 path,
             );
         }
+        push(
+            "quant/ext_data/cb/cb_daily_panel.parquet".to_string(),
+            Ds::CbValuation,
+            String::new(),
+            "cb_valuation".to_string(),
+            root.join("ext_data/cb/cb_daily_panel.parquet"),
+        );
+        for (name, path) in list_parquet(&root.join("ext_data/lhb")) {
+            if let Some((ds, y)) = parse_lhb_shard_name(&name) {
+                push(
+                    format!("quant/ext_data/lhb/{name}"),
+                    ds,
+                    y.to_string(),
+                    format!("{}__{y}", ds.name()),
+                    path,
+                );
+            }
+        }
         for (name, path) in list_parquet(&root.join("ext_data/etf/1d")) {
             push(
                 format!("quant/ext_data/etf/1d/{name}"),
@@ -541,6 +571,25 @@ fn collect_source_files(store: &Store) -> Vec<SrcFile> {
         }
     }
     out
+}
+
+/// 识别 `ext_data/lhb/lhb_{detail,org,seat}_{yyyy}.parquet` 文件名 →（数据集, 年份）。
+fn parse_lhb_shard_name(file_name: &str) -> Option<(Ds, i32)> {
+    let stem = file_name.strip_suffix(".parquet")?;
+    for (sub, ds) in [
+        ("lhb_detail", Ds::LhbDetail),
+        ("lhb_org", Ds::LhbOrg),
+        ("lhb_seat", Ds::LhbSeat),
+    ] {
+        if let Some(rest) = stem.strip_prefix(sub).and_then(|r| r.strip_prefix('_')) {
+            if rest.len() == 4 {
+                if let Ok(y) = rest.parse::<i32>() {
+                    return Some((ds, y));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 只收集核心数据集（CORE_DATASETS）的源文件，跳过年份/分钟/新闻等大量无关目录，
@@ -1353,12 +1402,16 @@ impl Db {
             | Ds::BseCodeMap
             | Ds::Gaps
             | Ds::CbDaily
+            | Ds::CbValuation
             | Ds::EtfDaily
             | Ds::FinQuarterly
             | Ds::NewsFlash
             | Ds::NewsHeadlines
             | Ds::NewsAnnouncements
-            | Ds::NewsCctv => format!("CREATE TABLE data AS SELECT * FROM {list}"),
+            | Ds::NewsCctv
+            | Ds::LhbDetail
+            | Ds::LhbOrg
+            | Ds::LhbSeat => format!("CREATE TABLE data AS SELECT * FROM {list}"),
             Ds::Master => return Err(anyhow!("master 不生成分片文件")),
         };
         Ok(sql)
@@ -1763,5 +1816,25 @@ mod tests {
         }
         assert_eq!(st_end(999999), 999999);
         assert_eq!(to_ymd(st_end(20250102)), 20250102);
+    }
+
+    #[test]
+    fn p0_source_shard_names() {
+        let d = parse_lhb_shard_name("lhb_detail_2026.parquet");
+        assert!(matches!(d, Some((Ds::LhbDetail, 2026))));
+        let o = parse_lhb_shard_name("lhb_org_2025.parquet");
+        assert!(matches!(o, Some((Ds::LhbOrg, 2025))));
+        let s = parse_lhb_shard_name("lhb_seat_2026.parquet");
+        assert!(matches!(s, Some((Ds::LhbSeat, 2026))));
+        assert!(parse_lhb_shard_name("lhb_detail_x.parquet").is_none());
+        assert!(parse_lhb_shard_name("lhb_detail_20261.parquet").is_none());
+        assert!(parse_lhb_shard_name("cb_list_2026.parquet").is_none());
+        assert_eq!(Ds::LhbDetail.name(), "lhb_detail");
+        assert_eq!(Ds::LhbOrg.name(), "lhb_org");
+        assert_eq!(Ds::LhbSeat.name(), "lhb_seat");
+        assert_eq!(Ds::CbValuation.name(), "cb_valuation");
+        // 分片名与 shard_sql 直通臂一致：{ds.name()}__{year}
+        let (ds, y) = parse_lhb_shard_name("lhb_org_2024.parquet").unwrap();
+        assert_eq!(format!("{}__{y}", ds.name()), "lhb_org__2024");
     }
 }

@@ -24,7 +24,13 @@ use qrealtime::{
     Quote, RealtimeStore,
 };
 
+use crate::auto_analysis::AutoState;
 use crate::theme::*;
+
+/// 同进程内串行化实时库（realtime.duckdb）的打开与读写：采集线程和自动分析线程若同时
+/// 各自打开同一个 DuckDB 文件，会触发「另一个程序正在使用此文件」的进程内锁冲突，
+/// 导致自动分析降级、界面出现红色告警。所有 `RealtimeStore::open_default` 调用都在此锁内。
+pub(crate) static REALTIME_DB_LOCK: Mutex<()> = Mutex::new(());
 
 /// 界面保留的新闻条数上限（来自实时库最新 N 条）。
 const NEWS_LIMIT_DEFAULT: usize = 200;
@@ -161,39 +167,55 @@ fn collector_loop(
             let mut news_out: Option<Vec<NewsItem>> = None;
             let mut counts: Option<(i64, i64)> = None;
             let mut errs: Vec<String> = Vec::new();
-            match RealtimeStore::open_default() {
-                Ok(store) => {
-                    if do_quote {
-                        if cur.is_empty() {
-                            if let Ok(q) = store.latest_quotes() {
-                                quotes_out = Some(q);
-                            }
-                        } else {
-                            match fetch_quotes_with(&client, &cur) {
-                                Ok(q) => {
-                                    if let Err(e) = store.upsert_quotes(&q) {
-                                        errs.push(format!("行情写库失败：{e:#}"));
+            // 网络抓取放在锁外，避免长时间持有实时库锁阻塞自动分析线程。
+            let fetched_quotes: Result<Vec<Quote>, String> = if do_quote && !cur.is_empty() {
+                fetch_quotes_with(&client, &cur).map_err(|e| format!("行情抓取失败：{e:#}"))
+            } else {
+                Ok(Vec::new())
+            };
+            let fetched_news: Result<Vec<NewsItem>, String> = if do_news {
+                fetch_news_with(&client, NEWS_FETCH).map_err(|e| format!("新闻抓取失败：{e:#}"))
+            } else {
+                Ok(Vec::new())
+            };
+            {
+                let _db_guard = REALTIME_DB_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match RealtimeStore::open_default() {
+                    Ok(store) => {
+                        if do_quote {
+                            if cur.is_empty() {
+                                if let Ok(q) = store.latest_quotes() {
+                                    quotes_out = Some(q);
+                                }
+                            } else {
+                                match fetched_quotes {
+                                    Ok(q) => {
+                                        if let Err(e) = store.upsert_quotes(&q) {
+                                            errs.push(format!("行情写库失败：{e:#}"));
+                                        }
+                                        quotes_out = Some(store.latest_quotes().unwrap_or(q));
                                     }
-                                    quotes_out = Some(store.latest_quotes().unwrap_or(q));
+                                    Err(e) => errs.push(e),
                                 }
-                                Err(e) => errs.push(format!("行情抓取失败：{e:#}")),
                             }
                         }
-                    }
-                    if do_news {
-                        match fetch_news_with(&client, NEWS_FETCH) {
-                            Ok(n) => {
-                                if let Err(e) = store.insert_news(&n) {
-                                    errs.push(format!("新闻写库失败：{e:#}"));
+                        if do_news {
+                            match fetched_news {
+                                Ok(n) => {
+                                    if let Err(e) = store.insert_news(&n) {
+                                        errs.push(format!("新闻写库失败：{e:#}"));
+                                    }
+                                    news_out = Some(store.latest_news(news_limit).unwrap_or(n));
                                 }
-                                news_out = Some(store.latest_news(news_limit).unwrap_or(n));
+                                Err(e) => errs.push(e),
                             }
-                            Err(e) => errs.push(format!("新闻抓取失败：{e:#}")),
                         }
+                        counts = store.counts().ok();
                     }
-                    counts = store.counts().ok();
+                    Err(e) => errs.push(format!("打开实时库失败：{e:#}")),
                 }
-                Err(e) => errs.push(format!("打开实时库失败：{e:#}")),
             }
             let now_i = now_unix();
             let q_iv = if is_trading_session(now_i) { 4 } else { 30 };
@@ -247,6 +269,8 @@ pub struct RtState {
     pub news_filter: usize,
     pub news_kw: String,
     pub store_path: String,
+    /// 自动分析管线 + 政策动态状态（tab = 8 内）。
+    pub auto: AutoState,
     codes: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     refresh: Arc<AtomicBool>,
@@ -263,33 +287,44 @@ impl RtState {
             .to_string();
         let mut quotes = Vec::new();
         let mut news = Vec::new();
+        let mut policy = Vec::new();
         let mut counts = (0i64, 0i64);
         let mut status_note = "尚未开始采集".to_string();
         // 启动时尝试读取上次落库的缓存（短暂打开实时库后关闭；被其它进程占用时忽略）。
-        match RealtimeStore::open_default() {
-            Ok(store) => {
-                if let Ok(q) = store.latest_quotes() {
-                    quotes = q;
+        {
+            let _db_guard = REALTIME_DB_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match RealtimeStore::open_default() {
+                Ok(store) => {
+                    if let Ok(q) = store.latest_quotes() {
+                        quotes = q;
+                    }
+                    if let Ok(n) = store.latest_news(cfg.news_limit) {
+                        news = n;
+                    }
+                    if let Ok(p) = store.latest_policy(80) {
+                        policy = p;
+                    }
+                    if let Ok(c) = store.counts() {
+                        counts = c;
+                    }
+                    if !quotes.is_empty() || !news.is_empty() {
+                        status_note = format!(
+                            "已读取实时库缓存：行情 {} 条 · 快讯 {} 条",
+                            quotes.len(),
+                            news.len()
+                        );
+                    }
                 }
-                if let Ok(n) = store.latest_news(cfg.news_limit) {
-                    news = n;
+                Err(e) => {
+                    status_note = format!("读取实时库缓存失败（启动采集后会重试）：{e:#}");
                 }
-                if let Ok(c) = store.counts() {
-                    counts = c;
-                }
-                if !quotes.is_empty() || !news.is_empty() {
-                    status_note = format!(
-                        "已读取实时库缓存：行情 {} 条 · 快讯 {} 条",
-                        quotes.len(),
-                        news.len()
-                    );
-                }
-            }
-            Err(e) => {
-                status_note = format!("读取实时库缓存失败（启动采集后会重试）：{e:#}");
             }
         }
         let codes = Arc::new(Mutex::new(cfg.watchlist.clone()));
+        let mut auto = AutoState::new(ctx.clone());
+        auto.set_policy(policy);
         Self {
             ctx,
             rx,
@@ -308,6 +343,7 @@ impl RtState {
             news_filter: 0,
             news_kw: String::new(),
             store_path,
+            auto,
             codes,
             stop: Arc::new(AtomicBool::new(true)),
             refresh: Arc::new(AtomicBool::new(false)),
@@ -362,6 +398,13 @@ impl RtState {
         } else {
             self.start();
         }
+    }
+
+    /// 启动自动分析管线（后台线程；enabled 控制定时调度，关闭后仍可手动「立即分析」）。
+    pub fn start_auto(&mut self, root: &str) {
+        self.auto.set_root(root);
+        self.auto.set_inputs(&self.watchlist, &[], self.running);
+        self.auto.start_loop();
     }
 
     pub fn add_code(&mut self, raw: &str) -> Result<(), String> {
@@ -443,11 +486,19 @@ impl RtState {
                 }
             }
         }
+        self.auto.poll();
+        if self.news.is_empty() {
+            if let Some(out) = &self.auto.last {
+                if !out.news.is_empty() {
+                    self.news = out.news.clone();
+                }
+            }
+        }
     }
 
     pub fn ready_for_shot(&self) -> bool {
-        // 至少完成一轮采集（成功或失败都会产生 Round）再截图，确保快讯/行情状态是最新的。
-        self.last_update.is_some()
+        // 至少完成一轮采集（成功或失败都会产生 Round），且自动分析首轮完成（或未启用）再截图。
+        self.last_update.is_some() && self.auto.ready_for_shot()
     }
 
     pub fn nav_badge(&self) -> Option<String> {
@@ -475,13 +526,22 @@ impl RtState {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, signals: &[SignalRow]) {
         self.poll();
+        self.auto.set_inputs(&self.watchlist, signals, self.running);
         self.status_card(ui);
         ui.add_space(10.0);
         self.watchlist_card(ui);
         ui.add_space(10.0);
         self.signal_card(ui, signals);
         ui.add_space(10.0);
+        if let Some(code) = self.auto.ui(ui, &self.watchlist, signals) {
+            let _ = self.add_code(&code);
+        }
+        ui.add_space(10.0);
         self.news_card(ui);
+        ui.add_space(10.0);
+        if let Some(code) = self.auto.policy_ui(ui, &self.watchlist) {
+            let _ = self.add_code(&code);
+        }
         ui.add_space(10.0);
         self.settings_card(ui);
     }

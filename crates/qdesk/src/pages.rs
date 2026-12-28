@@ -10,6 +10,8 @@ use crate::params::*;
 use crate::theme::*;
 use crate::{App, HistEntry};
 
+pub mod quark;
+
 const REPORT_TABS: [&str; 4] = ["交易记录", "每日收益", "个股K线", "绩效分析"];
 /// 工作台 5 张 KPI 卡的统一行高（含卡片内边距）。
 const KPI_ROW_H: f32 = 92.0;
@@ -806,6 +808,18 @@ impl App {
         }
         if toggle_shards {
             self.db_show_shards = !self.db_show_shards;
+        }
+
+        // ==================== 夸克网盘自动更新 ====================
+        ui.add_space(10.0);
+        let q_last_day = self.info.as_ref().and_then(|i| i.last_day);
+        self::quark::view(ui, &self.root, q_last_day);
+        if self::quark::take_need_info_refresh() {
+            self.start_info();
+        }
+        if self::quark::need_db_sync() && !self.db_busy {
+            self::quark::clear_need_db_sync();
+            self.start_db_sync(false);
         }
     }
 

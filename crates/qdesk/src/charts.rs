@@ -325,6 +325,196 @@ pub fn draw_nav(
     hovered
 }
 
+// ---------- 分时图 ----------
+
+/// 分时走势（价格线 + 均价线 + 昨收虚线）。`times` 与 `prices` 等长，`avg` 可缺省。
+/// 返回鼠标悬停的 bar 下标。
+pub fn draw_intraday(
+    ui: &mut Ui,
+    times: &[String],
+    prices: &[f64],
+    avg: &[f64],
+    prev_close: Option<f64>,
+    height: f32,
+) -> Option<usize> {
+    let width = ui.available_width().max(240.0);
+    let (resp, painter) = ui.allocate_painter(Vec2::new(width, height), Sense::hover());
+    let rect = resp.rect;
+    let n = prices.len();
+    if n < 2 {
+        return None;
+    }
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 56.0, rect.top() + 24.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 22.0),
+    );
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for i in 0..n {
+        if prices[i].is_finite() {
+            lo = lo.min(prices[i]);
+            hi = hi.max(prices[i]);
+        }
+        if let Some(a) = avg.get(i) {
+            if a.is_finite() {
+                lo = lo.min(*a);
+                hi = hi.max(*a);
+            }
+        }
+    }
+    if let Some(pc) = prev_close {
+        if pc.is_finite() {
+            lo = lo.min(pc);
+            hi = hi.max(pc);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    if !(hi > lo) {
+        hi = lo + 0.01;
+    }
+    let pad = ((hi - lo) * 0.08).max(hi.abs() * 0.0005);
+    let (lo, hi) = (lo - pad, hi + pad);
+    let span = hi - lo;
+    let x_of = |i: usize| plot.left() + plot.width() * i as f32 / (n - 1) as f32;
+    let y_of = |v: f64| plot.bottom() - plot.height() * ((v - lo) / span) as f32;
+
+    legend_item(
+        &painter,
+        Pos2::new(rect.left() + 6.0, rect.top() + 10.0),
+        CURVE,
+        "价格",
+    );
+    legend_item(
+        &painter,
+        Pos2::new(
+            rect.left() + 6.0 + legend_width("价格"),
+            rect.top() + 10.0,
+        ),
+        MA20,
+        "均价",
+    );
+    if let Some(pc) = prev_close {
+        if pc.is_finite() {
+            let pos = Pos2::new(
+                rect.left() + 6.0 + legend_width("价格") + legend_width("均价"),
+                rect.top() + 10.0,
+            );
+            dashed_line(
+                &painter,
+                &[pos, Pos2::new(pos.x + 14.0, pos.y)],
+                Stroke::new(1.5, BENCH),
+                3.0,
+                2.0,
+            );
+            painter.text(
+                Pos2::new(pos.x + 19.0, pos.y),
+                Align2::LEFT_CENTER,
+                "昨收",
+                FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+    }
+
+    y_grid(&painter, plot, lo, hi, 4, &|v| format!("{:.2}", v));
+
+    let fill = tint(CURVE, 18);
+    fill_columns(&painter, plot, n, plot.bottom(), fill, &|i| {
+        if prices[i].is_finite() {
+            Some(y_of(prices[i]))
+        } else {
+            None
+        }
+    });
+
+    if let Some(pc) = prev_close {
+        if pc.is_finite() {
+            let y = y_of(pc);
+            dashed_line(
+                &painter,
+                &[Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                Stroke::new(1.0, BENCH),
+                4.0,
+                3.0,
+            );
+        }
+    }
+
+    let avg_pts: Vec<Pos2> = (0..n)
+        .filter(|&i| avg.get(i).map(|v| v.is_finite()).unwrap_or(false))
+        .map(|i| Pos2::new(x_of(i), y_of(avg[i])))
+        .collect();
+    if avg_pts.len() >= 2 {
+        painter.add(Shape::line(avg_pts, Stroke::new(1.4, MA20)));
+    }
+    let pts: Vec<Pos2> = (0..n)
+        .filter(|&i| prices[i].is_finite())
+        .map(|i| Pos2::new(x_of(i), y_of(prices[i])))
+        .collect();
+    if pts.len() >= 2 {
+        painter.add(Shape::line(pts, Stroke::new(1.8, CURVE)));
+    }
+
+    let ticks = 4usize;
+    for k in 0..=ticks {
+        let idx = (((k as f64 / ticks as f64) * (n - 1) as f64).round() as usize).min(n - 1);
+        let x = x_of(idx);
+        let align = if k == 0 {
+            Align2::LEFT_TOP
+        } else if k == ticks {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        let label = times.get(idx).map(|s| s.as_str()).unwrap_or("");
+        painter.text(
+            Pos2::new(x, plot.bottom() + 6.0),
+            align,
+            label,
+            FontId::monospace(10.5),
+            MUTED,
+        );
+    }
+
+    let mut hovered = None;
+    if let Some(pos) = resp.hover_pos() {
+        if plot.contains(pos) {
+            let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0) as f64;
+            let idx = ((frac * (n - 1) as f64).round() as usize).min(n - 1);
+            hovered = Some(idx);
+            let x = x_of(idx);
+            painter.line_segment(
+                [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                Stroke::new(1.0, CROSSHAIR),
+            );
+            let mut lines: Vec<(String, Color32)> =
+                vec![(times.get(idx).cloned().unwrap_or_default(), MUTED)];
+            if prices[idx].is_finite() {
+                let y = y_of(prices[idx]);
+                painter.circle_filled(Pos2::new(x, y), 3.5, CURVE);
+                let pct = prev_close
+                    .filter(|pc| *pc > 0.0)
+                    .map(|pc| (prices[idx] / pc - 1.0) * 100.0);
+                let txt = match pct {
+                    Some(p) => format!("价格 {:.2}  {:+.2}%", prices[idx], p),
+                    None => format!("价格 {:.2}", prices[idx]),
+                };
+                lines.push((txt, sign_color(pct.unwrap_or(0.0))));
+            }
+            if let Some(a) = avg.get(idx) {
+                if a.is_finite() {
+                    painter.circle_filled(Pos2::new(x, y_of(*a)), 3.0, MA20);
+                    lines.push((format!("均价 {:.2}", a), MA20));
+                }
+            }
+            tooltip(&painter, rect, pos, &lines);
+        }
+    }
+    hovered
+}
+
 // ---------- 回撤 ----------
 
 pub fn draw_drawdown(ui: &mut Ui, dates: &[Date], dd: &[f64], max_idx: usize, height: f32) {

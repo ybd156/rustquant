@@ -1,0 +1,11 @@
+[ext] data_root=D:\Documents\量化学习\行情\quant_data_v2
+[ext] == cb：刷新 cb_list（东财 RPT_BOND_CB_LIST）
+[ext]   cb_list: page 3/3 rows=1072
+[ext] cb_list 刷新：1072 行（TRANSFER_VALUE 非空 1052）
+[ext] == cb：KZZ_LS 区间 2025-12-01 .. 2026-12-28
+[ext]   kzz_ls: page 10/14 rows=80000
+[ext]   kzz_ls: page 14/14 rows=108788
+[ext] KZZ_LS 抓取完成：原始 108788 行，去重后 107264 行
+[ext] cb 回填完成：{"panel_before": ["805203", "86708", "86708", "86708", "86708"], "panel_after": ["805203", "86708", "86708", "86708", "86708", "2007-07-12 00:00:00", "2026-12-25 00:00:00"], "val_rows": 107264, "val_matched_panel": 86708, "conv_value_date_min": "2025-12-01 00:00:00", "conv_value_date_max": "2026-12-25 00:00:00"}
+[ext] cb_list TRANSFER_PRICE 回填：475 行非空
+[ext] cb 完成：耗时 34.2s

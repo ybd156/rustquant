@@ -1,4 +1,4 @@
-//! 多因子 / 可转债研究页（tab = 13）。
+//! 多因子 / 可转债研究页（tab = 15）。
 //!
 //! 两个子页签：
 //! * 多因子 B_all5：7 因子（ep / cfp / bp / lowvol_250 / turn20_low / chip_dev / size）
@@ -25,8 +25,8 @@ use qengine::{
 use crate::charts;
 use crate::theme::*;
 
-/// 侧栏与顶栏里的页签编号（tab = 13）。
-pub const TAB: usize = 13;
+/// 侧栏与顶栏里的页签编号（tab = 15）。
+pub const TAB: usize = 15;
 
 const KPI_H: f32 = 92.0;
 
