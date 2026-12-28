@@ -20,13 +20,14 @@ pub const STATUS_ARCHIVED: &str = "archived";
 /// 策略选项（名称, 中文显示）。
 /// 前 4 个是技术指标/风格策略（`qengine::StrategyKind`）；后 2 个是研究落地选股：
 /// `b_all5`（Study B 多因子）与 `cb_low`（可转债低价），由 `qpaper::screen` 打分。
-pub const STRATEGY_CHOICES: [(&str, &str); 6] = [
+pub const STRATEGY_CHOICES: [(&str, &str); 7] = [
     ("lowvol", "低波动"),
     ("microcap", "微盘"),
     ("momentum", "动量"),
     ("reversal", "反转"),
     ("b_all5", "B_all5 多因子"),
     ("cb_low", "可转债低价"),
+    ("etf3", "ETF三资产 40/30/30"),
 ];
 
 /// 策略中文名。
@@ -136,6 +137,11 @@ impl PoolConfig {
         self.strategy == "cb_low"
     }
 
+    /// ETF 三资产年度再平衡（独立 ETF 分片库，`qpaper::etf3`；不选股、250 交易日再平衡）。
+    pub fn is_etf3(&self) -> bool {
+        self.strategy == "etf3"
+    }
+
     /// 选股参数。
     pub fn select_params(&self) -> SelectParams {
         SelectParams {
@@ -177,6 +183,9 @@ impl PoolConfig {
 
     /// 一行参数摘要。
     pub fn label(&self) -> String {
+        if self.is_etf3() {
+            return "etf3 510300 40% / 513100 30% / 518880 30% · 250 交易日再平衡".into();
+        }
         let mut s = format!(
             "{} lb{} top{} rb{}",
             self.strategy, self.lookback, self.top, self.rebalance
@@ -203,19 +212,24 @@ impl PoolConfig {
             return Err("资金池名称不能超过 40 个字符".into());
         }
         if !STRATEGY_CHOICES.iter().any(|(k, _)| *k == self.strategy) {
+            let keys: Vec<&str> = STRATEGY_CHOICES.iter().map(|(k, _)| *k).collect();
             return Err(format!(
-                "未知策略 {}（可选: lowvol | microcap | momentum | reversal | b_all5 | cb_low）",
-                self.strategy
+                "未知策略 {}（可选: {}）",
+                self.strategy,
+                keys.join(" | ")
             ));
         }
-        if self.lookback < 2 || self.lookback > 500 {
-            return Err("回看窗口 lookback 需在 2 ~ 500 之间".into());
-        }
-        if self.top < 1 || self.top > 100 {
-            return Err("持股数 top 需在 1 ~ 100 之间".into());
-        }
-        if self.rebalance < 1 || self.rebalance > 60 {
-            return Err("调仓周期 rebalance 需在 1 ~ 60 之间".into());
+        // ETF 三资产池不选股：lookback/top/rebalance/择时/股票池/板块等参数不适用（normalized 固定为模板值）
+        if !self.is_etf3() {
+            if self.lookback < 2 || self.lookback > 500 {
+                return Err("回看窗口 lookback 需在 2 ~ 500 之间".into());
+            }
+            if self.top < 1 || self.top > 100 {
+                return Err("持股数 top 需在 1 ~ 100 之间".into());
+            }
+            if self.rebalance < 1 || self.rebalance > 60 {
+                return Err("调仓周期 rebalance 需在 1 ~ 60 之间".into());
+            }
         }
         if !self.initial_capital.is_finite()
             || self.initial_capital < 10_000.0
@@ -226,34 +240,36 @@ impl PoolConfig {
         if qcore::parse_date(self.start_date.trim()).is_none() {
             return Err(format!("起始日期非法（需 YYYY-MM-DD）: {}", self.start_date));
         }
-        if !self.market_filter.trim().is_empty() {
-            let s = self.market_filter.trim();
-            let (code, win) = match s.split_once(':') {
-                Some((c, w)) => (c.trim(), w.trim().parse::<usize>()),
-                None => (s, Ok(20)),
-            };
-            if code.is_empty() {
-                return Err("指数择时格式应为 代码:窗口，如 000300.SH:20".into());
+        if !self.is_etf3() {
+            if !self.market_filter.trim().is_empty() {
+                let s = self.market_filter.trim();
+                let (code, win) = match s.split_once(':') {
+                    Some((c, w)) => (c.trim(), w.trim().parse::<usize>()),
+                    None => (s, Ok(20)),
+                };
+                if code.is_empty() {
+                    return Err("指数择时格式应为 代码:窗口，如 000300.SH:20".into());
+                }
+                match win {
+                    Ok(w) if (2..=250).contains(&w) => {}
+                    _ => return Err("指数择时窗口需在 2 ~ 250 之间（格式 代码:窗口）".into()),
+                }
             }
-            match win {
-                Ok(w) if (2..=250).contains(&w) => {}
-                _ => return Err("指数择时窗口需在 2 ~ 250 之间（格式 代码:窗口）".into()),
+            if self.board != "main" && self.board != "all" {
+                return Err("板块过滤 board 只能是 main 或 all".into());
             }
-        }
-        if self.board != "main" && self.board != "all" {
-            return Err("板块过滤 board 只能是 main 或 all".into());
-        }
-        if !crate::regime::overlay_valid(&self.regime_overlay) {
-            return Err(format!(
-                "Regime 降仓取值非法: {}（可选: 空 = 关闭 | hmm3_p50_zero | hmm3_p50_half）",
-                self.regime_overlay
-            ));
-        }
-        if !self.min_amount.is_finite() || self.min_amount < 0.0 {
-            return Err("最小日均成交额不能为负".into());
-        }
-        if self.min_list_days < 0 || self.min_list_days > 2000 {
-            return Err("最小上市天数需在 0 ~ 2000 之间".into());
+            if !crate::regime::overlay_valid(&self.regime_overlay) {
+                return Err(format!(
+                    "Regime 降仓取值非法: {}（可选: 空 = 关闭 | hmm3_p50_zero | hmm3_p50_half）",
+                    self.regime_overlay
+                ));
+            }
+            if !self.min_amount.is_finite() || self.min_amount < 0.0 {
+                return Err("最小日均成交额不能为负".into());
+            }
+            if self.min_list_days < 0 || self.min_list_days > 2000 {
+                return Err("最小上市天数需在 0 ~ 2000 之间".into());
+            }
         }
         let checks: [(&str, f64, f64, f64); 5] = [
             ("佣金费率", self.commission_rate, 0.0, 0.01),
@@ -280,6 +296,19 @@ impl PoolConfig {
         c.start_date = c.start_date.trim().to_string();
         c.regime_overlay = c.regime_overlay.trim().to_ascii_lowercase();
         c.universe_codes = c.universe_list();
+        if c.is_etf3() {
+            // ETF 三资产池：固定为三资产模板（不选股、不做择时/板块/股票池过滤）
+            c.lookback = 60;
+            c.top = 3;
+            c.rebalance = crate::etf3::ETF3_REBALANCE_DAYS;
+            c.board = "all".into();
+            c.market_filter = String::new();
+            c.regime_overlay = String::new();
+            c.min_amount = 0.0;
+            c.min_list_days = 0;
+            c.exclude_st = false;
+            c.universe_codes = Vec::new();
+        }
         c
     }
 }

@@ -212,6 +212,33 @@ impl PaperState {
         self.form_error = None;
     }
 
+    /// 选择「ETF 三资产 40/30/30」策略时套用模板：万 3 佣金 / 最低 5 元 / 免印花税 / 免过户费 / 滑点 5bp、
+    /// 250 交易日再平衡、Top3、无择时；名称留空（或仍是默认名）时填默认名，起始日期与资金保持用户输入。
+    pub fn apply_etf3_template(&mut self) {
+        let t = qpaper::etf3_template(1000.0, "");
+        if self.f_name.trim().is_empty()
+            || self.f_name == "虚拟资金池"
+            || self.f_name == "未命名资金池"
+        {
+            self.f_name = t.name.clone();
+        }
+        self.f_lookback = t.lookback.to_string();
+        self.f_top = t.top.to_string();
+        self.f_rebalance = t.rebalance.to_string();
+        self.f_market_filter.clear();
+        self.f_board = 1;
+        self.f_regime_overlay = 0;
+        self.f_min_amount = "0".into();
+        self.f_min_list_days = "0".into();
+        self.f_exclude_st = false;
+        self.f_universe.clear();
+        self.f_commission = fmt_plain(t.commission_rate * 10000.0);
+        self.f_commission_min = fmt_plain(t.commission_min);
+        self.f_stamp = fmt_plain(t.stamp_duty_rate * 1000.0);
+        self.f_transfer = fmt_plain(t.transfer_fee_rate * 10000.0);
+        self.f_slippage = fmt_plain(t.slippage_bps);
+    }
+
     /// 表单 → 池参数（校验失败返回第一条错误）。
     pub fn config_from_form(&self) -> Result<PoolConfig, String> {
         let strategy = STRATEGY_CHOICES
@@ -913,8 +940,12 @@ impl crate::App {
                             .width(96.0)
                             .selected_text(cur)
                             .show_ui(ui, |ui| {
-                                for (i, (_, d)) in STRATEGY_CHOICES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.paper.f_strategy, i, *d);
+                                for (i, (k, d)) in STRATEGY_CHOICES.iter().enumerate() {
+                                    if ui.selectable_value(&mut self.paper.f_strategy, i, *d).clicked()
+                                        && *k == "etf3"
+                                    {
+                                        self.paper.apply_etf3_template();
+                                    }
                                 }
                             });
                     });
@@ -1125,6 +1156,7 @@ impl crate::App {
             let mut edit_this = false;
             let mut reset_this = false;
             let mut delete_this = false;
+            let mut exec_fill = false;
 
             card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1171,6 +1203,9 @@ impl crate::App {
                         }
                         if ghost_button(ui, "删除") {
                             delete_this = true;
+                        }
+                        if c.is_etf3() && ghost_button(ui, "填入执行助手") {
+                            exec_fill = true;
                         }
                     });
                 });
@@ -1252,6 +1287,20 @@ impl crate::App {
                     );
                 });
             });
+            if exec_fill {
+                let mut held = [0i64; 3];
+                for pos in &d.positions {
+                    for (j, (sym, _, _)) in qpaper::etf3::ETF3_TARGET.iter().enumerate() {
+                        if pos.symbol == *sym {
+                            held[j] = pos.qty;
+                        }
+                    }
+                }
+                let start = c.start_date.clone();
+                let capital = c.initial_capital;
+                self.exec.fill_from_pool(&pid, capital, &start, held);
+                self.tab = 17;
+            }
             ui.add_space(10.0);
 
             // 净值曲线 vs 沪深300

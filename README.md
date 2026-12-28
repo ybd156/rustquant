@@ -25,6 +25,7 @@
 | 14 | 实时盘面 | 6 大指数卡片（价/涨跌幅/成交额）、全A涨跌家数与 11 档涨跌分布条、涨停/跌停池（含连板/首封时间/换手）、行业板块涨跌幅榜（可滚动）、领涨/领跌各 10 只、上证指数分时（价格线+均价线+昨收虚线）；交易时段 10s 自动刷新（涨跌分布/板块 60s 降频）、非交易时段手动刷新，各块错误隔离并提示 |
 | 15 | 多因子与可转债 | 两个子页：① **多因子 B_all5**（ep / bp / cfp / lowvol_250 / turn20_low / chip_dev / size 七因子横截面 z 等权，前 50、20 日调仓，2011 起）；② **可转债低价轮动**（2018 起，价格过滤后按价格升序等权前 20、20 日调仓）。后台线程计算，展示 KPI、净值 vs 沪深300、逐年度对比、期末持仓与复现命令 |
 | 16 | 个股 K 线 | 输入或点选股票代码（快捷标的）查看日 K 线：蜡烛图 + MA5/20/60 + 成交量，区间切换（近60日/近120日/近250日/全部）；区间涨跌幅、区间振幅、区间换手（累计）、最近 20 日涨跌幅、总市值；基础信息与估值（证券简称、申万一级行业、板块、上市日、PE(TTM)/PB，缺失显示「—」）。数据从 `stock/1d`、`reference/securities_master`、`reference/sw_member_2021`、`reference/share_capital_daily`、`ext_data/fin` 等 Parquet 直读，代码无日线时显示「未找到数据」降级提示 |
+| 17 | 实盘执行助手 | 1 万元 ETF 三资产 40/30/30（510300 / 513100 / 518880）再平衡清单：输入投入资金、再平衡锚点起始日与三只当前持有份额 → 目标份额（100 份整手，买入费用不超预算、现金不为负）、买入/卖出/不动清单与预估费用（万 3 佣金、单笔最低 5 元、ETF 免印花税/过户费、滑点 5bp）、年度再平衡提醒（每 250 个交易日，信号日收盘生成清单、下一交易日开盘执行）；可导出 CSV；虚拟资金池详情页对 `etf3` 池可一键「填入执行助手」 |
 
 要点：
 
@@ -41,7 +42,7 @@
 - **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 18:10，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
 - **扩展数据源新鲜度与每日自动采集（ext_data）**：数据管理页「扩展数据源新鲜度」卡片只读 `<数据目录>/ext_data/*.parquet`（`qdata::ext::scan_ext_freshness`，读 parquet footer 与日期列，不依赖分片库、不受 data sync 锁影响），固定顺序展示 6 源：可转债估值（`cb/cb_daily_panel.parquet`，`conv_value` 非空行）、可转债条款（`cb/cb_terms.parquet`，`asof_date` 快照日，附下修历史 `cb_adjust_logs.parquet` 条数；字段口径见 `docs/cb-terms-probe.md`）、龙虎榜（`lhb/lhb_detail_*.parquet`，附机构/席位行数）、资金流（`moneyflow/mf_daily_*.parquet`）、北向资金（`northbound/north_deal_*.parquet`，附季度持股快照日期）、关注度榜单（`attention/em_pop_*.parquet` + `ths_hot_*.parquet`）；状态以数据最新交易日（数据体检 `last_day`）为基准，判「最新 / 滞后 N 天 / 缺失」。采集脚本 `scripts/upstream_sync_ext.py`（`--what all|cb|cb_terms|lhb|moneyflow|north|attention --data-root <root>`，仅标准库 + `scripts/research/ddb.py` + `<workspace>/bin/duckdb.dll`，stderr `[ext] ...` 逐行进界面日志；`moneyflow` 全市场约 15 分钟、`cb` 日增量约 10 秒、`cb_terms` 约 10–30 秒（`adj_logs` 增量抓取）、`lhb` 约 30 秒、`north` 约 30 秒、`attention` <2 秒）。触发：① 夸克网盘当日同步成功后立即自动触发（`on_quark_sync_done`）；② 交易日 `auto_time`（默认 18:20，晚于夸克 18:10）定时兜底；自动方式当日最多一次（`last_auto_date`），周末与非交易日（读 `reference/trade_calendar.parquet`）跳过；手动「立即采集」不受限制，采集完成后自动重新扫描新鲜度并刷新数据体检。配置在 `.cache/settings.json` 的 `ext` 段（`auto_sync`/`auto_time`/`what`/`python_path`/`last_run_at`/`last_summary`/`last_auto_date`）；Python 解释器定位与夸克同步共用（`RUSTQUANT_PYTHON` → `ext.python_path` → `quark.python_path` → PATH → dsh 运行时 → uv）。命令行查看：`rustquant data ext [--data-root PATH]`。
 - **个股 K 线详情（kline.rs）**：页面在独立模块 `crates/qdesk/src/kline.rs`（tab 16，`main.rs` 仅做挂载与导航/渲染分支）。数据经 `qdata::ext` 新增的 `normalize_symbol` / `read_stock_profile` / `read_stock_daily` / `read_stock_cap` / `read_stock_fin` 投影直读 Parquet（不抢 DuckDB 分片库锁），后台线程加载、区间切换只切片不重读。口径：MA5/20/60 为简单移动平均（含区间前历史）；区间涨跌幅以区间前一日收盘为基准（「全部」取首日开盘）；区间振幅 =（区间最高 − 区间最低）/ 基准；区间换手为自由流通换手率日值累计；PE(TTM) = 最新价 / 最近四个季度 EPS 之和（累计 EPS 差分），PB = 最新价 / 最新报告期每股净资产；日线为不复权原始价，跨除权除息日的区间收益存在跳空偏差。代码无日线时显示「未找到数据」卡片与排查指引，财务/市值缺失时对应字段显示「—」。截屏辅助环境变量 `RUSTQUANT_KLINE_SYMBOL`（默认 600519）与 `RUSTQUANT_KLINE_RANGE`（0=近60日 / 1=近120日 / 2=近250日 / 3=全部），详见 `crates/qdesk/README.md`。
-- 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-16>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
+- 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-17>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
 
 ## 2. 数据目录约定
 
@@ -85,7 +86,13 @@
 - **命令行（可选）**：`rustquant paper [list | create | run | show | edit | start | stop | archive | restore | reset | delete | auto | daily]`，详见 `rustquant paper help`；`paper auto [--enable true|false | --status | --force true]` 控制自动开关/查看状态/执行每日自动任务。账本默认 `<workspace>/.cache/paper.duckdb`，可用 `--db` 指定。
 - **Regime 降仓叠加层（默认关闭，可选）**：池参数 `regime_overlay` 取值 `""`（关闭，默认）/ `hmm3_p50_zero`（调仓日 HMM3 高波概率 φ>0.5 时目标空仓）/ `hmm3_p50_half`（φ>0.5 时目标半仓）。φ_t 用内嵌参数 `crates/qpaper/data/hmm3_params.json` 对沪深300（000300.SH）日收益做因果 HMM3 滤波（自 2011-01-04 全量递推，无未来函数；数据不足自动回退为关闭，行为与关闭逐笔一致）。与指数择时叠加：择时已空仓则保持空仓，半仓再乘仓位系数。每次执行在 `paper_runs` 记录 `regime_state`（`off` / `risk_on` / `risk_off`）、`regime_p_high`、`regime_asof`、`target_exposure`（1 / 0.5 / 0）、`regime_note`；桌面端池表单可选，执行记录表新增「Regime（φ / 仓位）」列。
 
+### 5.1 ETF 三资产 40/30/30 资金池（`etf3`）与实盘执行助手
+
+- **策略**：510300 沪深300ETF 40% / 513100 纳指ETF 30% / 518880 黄金ETF 30%；起始日后第一个三只 ETF 都有行情的交易日为锚点（第 0 日），此后每 250 个交易日为再平衡信号日，信号日收盘按当日收盘价生成目标份额委托（100 份整数倍、买入费用不超预算），**次日开盘**撮合（开盘价 ± 滑点 5bp）；费用：佣金万 3、单笔最低 5 元、ETF 免印花税/过户费。数据只读本地 ETF 日线分片库 `<数据根>/.cache/db/etf_daily.duckdb`（`data` 表 `code/date/open/high/low/close/...`，目录可用 `RUSTQUANT_DB` 指定；不回退 Parquet）；份额拆分/折算（如 513100 于 2022-01-14 ×5）按持仓份额与成本价同步调整。回测口径见 `docs/small-capital-1w-etf.md`（P3：DSR 0.512，仅略高于多重检验门槛；年化 13.10%、最大回撤 29.2%、Sharpe 0.87）。
+- **建池**：桌面端「虚拟资金池」页新建池时策略选「ETF 三资产 40/30/30」会自动套用模板参数（万 3 / 最低 5 元 / 免印花税 / 免过户费 / 滑点 5bp / 250 日 / Top3 / 无择时），起始日期与初始资金保持用户输入（1 万～1 万亿）；CLI：`rustquant paper create --strategy etf3 --capital 10000 --start 2014-01-01`，随后 `rustquant paper run --pool pool-001`。实测（真实数据 2014-01-02 → 2026-12-25，3157 个交易日）：委托 35 / 成交 35 / 拒绝 0，净值 4.3914，总资产 43913.79 元，收益 +339.14%。
+- **执行助手清单**：`rustquant paper plan [--capital 10000] [--held 510300=0,513100=0,518880=0] [--start 2014-01-01] [--csv PATH] [--json true|false]` —— 只读 ETF 分片库、不写账本；按最新收盘价给出目标份额、买入/卖出/不动清单、预估费用、执行后现金与年度再平衡提醒。实测（2026-12-25 收盘）：1 万元首次建仓 → 买入 510300 1000 份（3979.99 元）/ 513100 1300 份（2925.16 元）/ 518880 400 份（2964.28 元），费用 15.00 元，执行后现金 115.57 元。
+
 ## 6. 已知限制
 
-- 仅日频回测；分钟线与 Level2 未接入；未做融券、分红税、ETF、北交所 30% 涨跌幅特殊规则。
+- 仅日频回测；分钟线与 Level2 未接入；未做融券、分红税、北交所 30% 涨跌幅特殊规则；ETF 仅支持 `etf3` 三资产年度再平衡（100 份整手、T+1、无涨跌停约束），个股策略仍不覆盖 ETF/可转债。
 - 桌面端「运行记录」仅保存在本次会话内存；实盘下单不接入虚拟资金池（虚拟资金池为模拟撮合，同花顺下单仍仅手动/只读）。

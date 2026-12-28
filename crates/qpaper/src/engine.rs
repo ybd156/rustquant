@@ -655,7 +655,11 @@ fn fill_regime(rep: &mut PoolRunReport, sig: &crate::regime::RegimeSignal) {
 
 
 /// 选中要执行的池：指定 pool_ids 时按 id 选（含已停止/归档，逐个给出提示）；否则选全部运行中的池。
-fn select_pools(store: &PaperStore, req: &RunRequest, report: &mut BatchReport) -> Result<Vec<Pool>> {
+pub(crate) fn select_pools(
+    store: &PaperStore,
+    req: &RunRequest,
+    report: &mut BatchReport,
+) -> Result<Vec<Pool>> {
     let all = store.list_pools()?;
     if all.is_empty() {
         report.data_source = "—".into();
@@ -700,6 +704,48 @@ pub fn run_pools_at(
     let selected = select_pools(store, req, &mut report)?;
     if selected.is_empty() {
         return Ok(report);
+    }
+    // ETF 三资产池（etf3）：走独立 ETF 分片库引擎（不做股票选股）；与股票池混选时分开执行再合并报告
+    let has_etf3 = selected.iter().any(|p| p.config.is_etf3());
+    let has_stock = selected.iter().any(|p| !p.config.is_etf3());
+    if has_etf3 && !has_stock {
+        return crate::etf3::run_pools(store, req);
+    }
+    if has_etf3 && has_stock {
+        let etf_ids: Vec<String> = selected
+            .iter()
+            .filter(|p| p.config.is_etf3())
+            .map(|p| p.pool_id.clone())
+            .collect();
+        let stock_ids: Vec<String> = selected
+            .iter()
+            .filter(|p| !p.config.is_etf3())
+            .map(|p| p.pool_id.clone())
+            .collect();
+        let mut a = crate::etf3::run_pools(
+            store,
+            &RunRequest {
+                pool_ids: Some(etf_ids),
+                end: req.end,
+            },
+        )?;
+        let mut b = run_pools_at(
+            store,
+            &RunRequest {
+                pool_ids: Some(stock_ids),
+                end: req.end,
+            },
+            data_root,
+        )?;
+        a.reports.append(&mut b.reports);
+        a.logs.append(&mut b.logs);
+        a.run_secs += b.run_secs;
+        a.load_secs += b.load_secs;
+        a.data_source = format!("{} + {}", a.data_source, b.data_source);
+        if a.skipped_reason.is_none() {
+            a.skipped_reason = b.skipped_reason;
+        }
+        return Ok(a);
     }
 
     // 数据窗口：最早起始日期 - 预热（覆盖最大 lookback 与择时窗口）
@@ -832,6 +878,13 @@ fn execute_selected(
         }
         if pool.status == STATUS_STOPPED {
             rep.message = "已停止，未执行（启动后再执行）".into();
+            rep.latest_date = pool.last_date.clone();
+            report.reports.push(rep);
+            continue;
+        }
+        if pool.config.is_etf3() {
+            rep.message =
+                "ETF 三资产池需通过 run_pools / etf3 引擎执行（本入口为股票行情注入）".into();
             rep.latest_date = pool.last_date.clone();
             report.reports.push(rep);
             continue;
@@ -988,6 +1041,9 @@ pub fn run_one(store: &PaperStore, pool_id: &str) -> Result<BatchReport> {
     }
     if pool.status == STATUS_STOPPED {
         return Err(anyhow!("该池已停止，请先点击「启动」再执行"));
+    }
+    if pool.config.is_etf3() {
+        return crate::etf3::run_one(store, pool_id);
     }
     run_pools(
         store,
