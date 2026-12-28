@@ -61,11 +61,11 @@ impl Default for QuarkCfg {
     }
 }
 
-fn workspace_dir() -> PathBuf {
+pub(super) fn workspace_dir() -> PathBuf {
     qcore::workspace_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-fn settings_path() -> PathBuf {
+pub(super) fn settings_path() -> PathBuf {
     workspace_dir().join(".cache").join("settings.json")
 }
 
@@ -158,25 +158,25 @@ fn local_secs() -> u64 {
     secs + 8 * 3600
 }
 
-fn local_day() -> i32 {
+pub(super) fn local_day() -> i32 {
     (local_secs() / 86_400) as i32
 }
 
-fn today_str() -> String {
+pub(super) fn today_str() -> String {
     qcore::format_date(local_day())
 }
 
-fn now_stamp() -> String {
+pub(super) fn now_stamp() -> String {
     let s = local_secs() % 86_400;
     format!("{} {:02}:{:02}:{:02}", today_str(), s / 3600, (s / 60) % 60, s % 60)
 }
 
-fn now_minutes() -> u32 {
+pub(super) fn now_minutes() -> u32 {
     ((local_secs() % 86_400) / 60) as u32
 }
 
 /// "HH:MM" → 当天分钟数。
-fn parse_hhmm(s: &str) -> Option<u32> {
+pub(super) fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
     let h: u32 = h.trim().parse().ok()?;
     let m: u32 = m.trim().parse().ok()?;
@@ -189,14 +189,14 @@ fn parse_hhmm(s: &str) -> Option<u32> {
 // ==================== 外部程序定位 ====================
 
 #[cfg(windows)]
-fn hide_console(cmd: &mut Command) {
+pub(super) fn hide_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn hide_console(_cmd: &mut Command) {}
+pub(super) fn hide_console(_cmd: &mut Command) {}
 
 fn version_ok(exe: &Path, expect_prefix: &str) -> bool {
     let mut cmd = Command::new(exe);
@@ -248,6 +248,16 @@ fn resolve_python(cfg: &QuarkCfg) -> Result<PathBuf, String> {
         }
     }
     Err("找不到可用的 Python 3 解释器（已尝试 PATH、dsh 运行时与 uv 目录）；可在 .cache/settings.json 的 quark.python_path 指定 python.exe".into())
+}
+
+/// 供其它页面（扩展数据采集）定位 Python：RUSTQUANT_PYTHON → 页面自填路径 → settings.quark.python_path
+/// → PATH → dsh 运行时 → uv（与夸克同步共用同一套探测逻辑）。
+pub(super) fn python_for_tasks(explicit: &str) -> Result<PathBuf, String> {
+    let cfg = QuarkCfg {
+        python_path: explicit.trim().to_string(),
+        ..load_cfg()
+    };
+    resolve_python(&cfg)
 }
 
 /// 定位 node：环境变量 RUSTQUANT_NODE → settings.quark.node_path → PATH → dsh 运行时 → dsh-desktop 内置 node。
@@ -604,6 +614,8 @@ impl QuarkState {
                             save_cfg(&self.cfg);
                             self.need_db_sync = true;
                             self.need_info_refresh = true;
+                            // 夸克同步成功 → 通知扩展数据采集模块（下一次调度 tick 自动触发 ext_data 增量采集）。
+                            crate::pages::ext::on_quark_sync_done();
                             let ok = sum.failed == 0;
                             let line = format!("同步完成：{desc}");
                             self.push_log(line.clone());
@@ -998,6 +1010,8 @@ pub fn ensure_started(ctx: &egui::Context) {
     let _ = rx.recv_timeout(Duration::from_millis(1200));
     let ctx2 = ctx.clone();
     std::thread::spawn(move || scheduler_loop(ctx2));
+    // 扩展数据采集（ext_data）状态与每日自动调度。
+    crate::pages::ext::ensure_started(ctx);
 }
 
 /// 同步成功后是否需要触发 qdata 分片库同步（数据页读取）。

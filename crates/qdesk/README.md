@@ -1,6 +1,6 @@
 # qdesk — 桌面端（egui）
 
-本文件只说明「数据管理 → 夸克网盘自动更新」模块（`src/pages/quark.rs`）。总览见仓库根 `README.md`。
+本文件说明「数据管理」页的两个后台模块：夸克网盘自动更新（`src/pages/quark.rs`）与扩展数据源（`src/pages/ext.rs`）。总览见仓库根 `README.md`。
 
 ## 夸克网盘自动更新（a-stock-quark）
 
@@ -33,3 +33,17 @@ python scripts/test_sync_datahub.py                                       # 离�
 ### 上游同步
 
 `.github/workflows/upstream-sync-quark.yml` 每周一运行 `scripts/upstream_sync_quark.py`，更新 `crates/qdesk/UPSTREAM_QUARK.json`（commit、文件 sha256、`data_status.json` 最新数据日期）并开 PR。若上游 `sync_datahub.py` 或 `data_status.json` 指纹变化，PR 标题标 ⚠：人工对照上游脚本与 `scripts/sync_datahub.py` 的差异（CLI 参数、前缀、输出格式），必要时同步修改后重跑 `scripts/test_sync_datahub.py`。不下载数据文件或二进制进 git。
+
+## 扩展数据源新鲜度与每日自动采集（ext_data）
+
+模块：`src/pages/ext.rs`（界面 + 调度 + 执行），数据扫描在 `qdata::ext`（`crates/qdata/src/ext.rs`），采集脚本 `scripts/upstream_sync_ext.py`（`--what all|cb|lhb|moneyflow|north|attention --data-root <root>`）。
+
+- **新鲜度卡片**：数据管理页底部（夸克卡片之下），只读 `<数据目录>/ext_data/*.parquet`，不依赖分片库、不抢 DB 锁。固定顺序 5 源：可转债估值 `cb/cb_daily_panel.parquet`（`conv_value` 非空行）、龙虎榜 `lhb/lhb_detail_*.parquet`（附机构/席位行数）、资金流 `moneyflow/mf_daily_*.parquet`、北向资金 `northbound/north_deal_*.parquet`（附季度持股快照日期）、关注度榜单 `attention/{em_pop,ths_hot}_*.parquet`。列：最新日期 / 最新日条数 / 累计条数 / 状态（以数据体检 `last_day` 为基准：最新、滞后 N 天、缺失）/ 说明；损坏文件只在该源显示「读取失败」，不中断其它源。
+- **自动触发**（当日最多一次，`last_auto_date`；周末跳过；非交易日读 `reference/trade_calendar.parquet` 后跳过，读不到时退化为「工作日即尝试」）：
+  1. 夸克网盘当日同步成功后立即触发（`quark.rs` 的 `QMsg::SyncDone` Ok 分支调用 `ext::on_quark_sync_done()`，调度线程每 30 秒 tick 一次，下一 tick 即启动）；
+  2. 交易日 `auto_time`（默认 `18:20`，晚于夸克 `18:10`）之后定时兜底触发。
+- **手动采集**：点「立即采集」不受限制（并把当日标记为已自动处理，避免随后再自动跑一次）；「重新扫描」只刷新新鲜度。采集完成后自动重新扫描并刷新数据体检（`App::start_info`）。
+- **执行**：后台线程 `python -u scripts/upstream_sync_ext.py --what <what> --data-root <root>`（cwd = workspace，`PYTHONIOENCODING=utf-8`/`PYTHONUTF8=1`，无窗口），stderr 逐行进界面日志（最新在上，最多 200 行），非 0 退出码显示「采集脚本退出码 N：最后一行 stderr」；界面始终不阻塞。依赖 `<workspace>/bin/duckdb.dll`（与 qdata 分片库相同的 DLL，不入库）。Python 定位复用夸克的探测逻辑（`RUSTQUANT_PYTHON` → `ext.python_path` → `quark.python_path` → PATH → dsh 运行时 → uv）。
+- **配置**：`.cache/settings.json` 的 `ext` 段：`auto_sync`（默认 true）、`auto_time`（默认 `18:20`）、`what`（默认 `all`）、`python_path`、`last_run_at`、`last_summary`、`last_auto_date`。只改写 `ext` 段，保留其它段。
+- **命令行**：`rustquant data ext [--data-root PATH]` 只读打印同一份新鲜度表（`qdata::ext::scan_ext_freshness`）。
+- **耗时参考**（真机实测）：`attention` <2 秒、`cb` 日增量约 10 秒、`lhb` 约 30 秒、`north` 约 30 秒、`moneyflow` 全市场约 15 分钟。

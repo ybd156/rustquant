@@ -56,6 +56,7 @@ fn usage() {
   rustquant data sync  [--data-root PATH] [--db DIR]    增量同步到本地分片 DuckDB 库（单分片 ≤100MB）
   rustquant data status[--data-root PATH] [--db DIR]    查看分片库状态
   rustquant data shards[--data-root PATH] [--db DIR]    列出分片文件与大小
+  rustquant data ext   [--data-root PATH]                查看扩展数据源新鲜度（ext_data：可转债估值/龙虎榜/资金流/北向/关注度）
   rustquant backtest   [--data-root PATH] --strategy lowvol|microcap|momentum|reversal
                        [--lookback 250] [--top 10] [--rebalance 10]
                        [--start 2021-01-01] [--end 2026-12-24]
@@ -744,8 +745,48 @@ fn cmd_data(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
+        "ext" => {
+            let list = qdata::ext::scan_ext_freshness(&store.root);
+            println!("扩展数据源新鲜度（只读 <data-root>/ext_data/*.parquet）");
+            println!("数据目录: {}", store.root.display());
+            println!(
+                "{:<10} {:<12} {:<12} {:>12} {:>12} {:>6}  {}",
+                "数据源", "最新日期", "起始日期", "最新日条数", "累计条数", "文件", "说明"
+            );
+            let mut any = false;
+            let mut errors = 0usize;
+            for f in &list {
+                if f.files > 0 {
+                    any = true;
+                }
+                if f.error.is_some() {
+                    errors += 1;
+                }
+                let mut note = f.note.clone();
+                if let Some(e) = &f.error {
+                    note.push_str(&format!(" · 读取失败: {e}"));
+                }
+                println!(
+                    "{:<10} {:<12} {:<12} {:>12} {:>12} {:>6}  {}",
+                    f.label,
+                    f.latest_date.as_deref().unwrap_or("-"),
+                    f.first_date.as_deref().unwrap_or("-"),
+                    qdata::ext::fmt_count(f.latest_rows),
+                    qdata::ext::fmt_count(f.total_rows),
+                    f.files,
+                    note
+                );
+            }
+            if !any {
+                println!("（尚未采集：数据目录下没有 ext_data 文件；桌面端数据管理页可一键采集，或运行 scripts/upstream_sync_ext.py --what all --data-root <DIR>）");
+            }
+            if errors > 0 {
+                return Err(anyhow!("{errors} 个扩展数据源读取失败"));
+            }
+            Ok(())
+        }
         _ => Err(anyhow!(
-            "用法: rustquant data sync|status|shards [--data-root PATH] [--db PATH]"
+            "用法: rustquant data sync|status|shards|ext [--data-root PATH] [--db PATH]"
         )),
     }
 }
