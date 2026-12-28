@@ -1,0 +1,69 @@
+name: Upstream Sync (quark)
+
+# 每周检查夸克网盘数据上游：insogao/a-stock-quark 最新 commit 与关键文件指纹，
+# 更新 crates/qdesk/UPSTREAM_QUARK.json 并开 PR。
+# 不下载数据文件、不下载仓库压缩包；sync_datahub.py 变化时在 PR 里标 ⚠ 由人工复核适配。
+
+on:
+  schedule:
+    - cron: "47 2 * * 1" # 每周一 02:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    name: Check a-stock-quark upstream
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync UPSTREAM_QUARK.json
+        id: sync
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/upstream_sync_quark.py \
+            --manifest crates/qdesk/UPSTREAM_QUARK.json \
+            --body-out "${{ runner.temp }}/pr-body.md"
+          echo "--- diff ---"
+          git --no-pager diff -- crates/qdesk/UPSTREAM_QUARK.json || true
+
+      - name: Validate UPSTREAM_QUARK.json is valid JSON
+        run: python -c "import json;json.load(open('crates/qdesk/UPSTREAM_QUARK.json',encoding='utf-8'));print('UPSTREAM_QUARK.json ok')"
+
+      - name: Open pull request
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="upstream-sync-quark/$(date -u +%Y%m%d-%H%M%S)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add crates/qdesk/UPSTREAM_QUARK.json
+          git commit -m "chore(qdesk): 同步夸克网盘数据上游版本与指纹"
+          git push -u origin "$BRANCH"
+          TITLE="chore(qdesk): 同步夸克网盘数据上游（a-stock-quark）"
+          if [ "${{ steps.sync.outputs.critical_changed }}" = "true" ]; then
+            TITLE="chore(qdesk): 同步夸克网盘数据上游（⚠ sync_datahub.py / data_status.json 有变化）"
+          fi
+          gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "${{ runner.temp }}/pr-body.md"
+
+      - name: Summary
+        run: |
+          {
+            echo "### 夸克网盘数据上游同步"
+            echo "- changed: \`${{ steps.sync.outputs.changed }}\`"
+            echo "- critical_changed: \`${{ steps.sync.outputs.critical_changed }}\`"
+            cat "${{ runner.temp }}/pr-body.md"
+          } >> "$GITHUB_STEP_SUMMARY"

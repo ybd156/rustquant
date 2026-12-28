@@ -1,0 +1,1227 @@
+//! 数据管理 → 夸克网盘自动更新（a-stock-quark 每日增量同步）。
+//!
+//! 设计要点：
+//! - 登录状态由 `node quark-drive.cjs get-user-info` 判定；登录时后台运行 `node quark-drive.cjs login`
+//!   （自动打开浏览器授权页，界面同时给出可点击的授权链接作为兜底）；
+//! - 同步由 `python scripts/sync_datahub.py` 完成（只下载新增/更新文件、逐个校验 SHA256），
+//!   stdout/stderr 逐行流入界面日志，界面永不阻塞；
+//! - 每个交易日（周一至周五）`auto_time`（默认 16:30）之后、已登录且当天未自动同步过时，由后台调度线程自动触发；
+//! - 同步成功后置位 `need_db_sync` / `need_info_refresh`，数据页随即刷新体检并触发 qdata 分片库同步；
+//! - 配置存放在 `<workspace>/.cache/settings.json` 的 `quark` 段（与 realtime / ths / wencai 等段并列）。
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use egui::{Color32, RichText, Vec2};
+
+use crate::theme::*;
+use super::{date_full, kv};
+
+/// a-stock-quark 主数据集公开分享链接（提取码已带在 URL 里）。
+const DEFAULT_SHARE_URL: &str = "https://pan.quark.cn/s/363de4ac7e04?pwd=D7f8";
+/// 默认自动同步时间（收盘后，本机东八区）。
+const DEFAULT_AUTO_TIME: &str = "16:30";
+/// 界面日志保留的最大行数。
+const LOG_MAX: usize = 200;
+
+// ==================== 配置（settings.json 的 quark 段） ====================
+
+#[derive(Clone)]
+struct QuarkCfg {
+    auto_sync: bool,
+    auto_time: String,
+    share_url: String,
+    python_path: String,
+    node_path: String,
+    cli_path: String,
+    last_sync_at: String,
+    last_sync_summary: String,
+    last_auto_date: String,
+}
+
+impl Default for QuarkCfg {
+    fn default() -> Self {
+        Self {
+            auto_sync: true,
+            auto_time: DEFAULT_AUTO_TIME.to_string(),
+            share_url: DEFAULT_SHARE_URL.to_string(),
+            python_path: String::new(),
+            node_path: String::new(),
+            cli_path: String::new(),
+            last_sync_at: String::new(),
+            last_sync_summary: String::new(),
+            last_auto_date: String::new(),
+        }
+    }
+}
+
+fn workspace_dir() -> PathBuf {
+    qcore::workspace_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn settings_path() -> PathBuf {
+    workspace_dir().join(".cache").join("settings.json")
+}
+
+fn load_cfg() -> QuarkCfg {
+    let mut cfg = QuarkCfg::default();
+    let Ok(text) = std::fs::read_to_string(settings_path()) else {
+        return cfg;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return cfg;
+    };
+    let Some(q) = v.get("quark") else {
+        return cfg;
+    };
+    let s = |k: &str| q.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string());
+    if let Some(b) = q.get("auto_sync").and_then(|x| x.as_bool()) {
+        cfg.auto_sync = b;
+    }
+    if let Some(t) = s("auto_time") {
+        if parse_hhmm(&t).is_some() {
+            cfg.auto_time = t;
+        }
+    }
+    if let Some(u) = s("share_url") {
+        if !u.is_empty() {
+            cfg.share_url = u;
+        }
+    }
+    if let Some(p) = s("python_path") {
+        cfg.python_path = p;
+    }
+    if let Some(p) = s("node_path") {
+        cfg.node_path = p;
+    }
+    if let Some(p) = s("cli_path") {
+        cfg.cli_path = p;
+    }
+    if let Some(x) = s("last_sync_at") {
+        cfg.last_sync_at = x;
+    }
+    if let Some(x) = s("last_sync_summary") {
+        cfg.last_sync_summary = x;
+    }
+    if let Some(x) = s("last_auto_date") {
+        cfg.last_auto_date = x;
+    }
+    cfg
+}
+
+fn save_cfg(cfg: &QuarkCfg) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "quark".to_string(),
+            serde_json::json!({
+                "auto_sync": cfg.auto_sync,
+                "auto_time": cfg.auto_time,
+                "share_url": cfg.share_url,
+                "python_path": cfg.python_path,
+                "node_path": cfg.node_path,
+                "cli_path": cfg.cli_path,
+                "last_sync_at": cfg.last_sync_at,
+                "last_sync_summary": cfg.last_sync_summary,
+                "last_auto_date": cfg.last_auto_date,
+            }),
+        );
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&root) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+// ==================== 时间（本机东八区，与 theme::clock 一致） ====================
+
+fn local_secs() -> u64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs + 8 * 3600
+}
+
+fn local_day() -> i32 {
+    (local_secs() / 86_400) as i32
+}
+
+fn today_str() -> String {
+    qcore::format_date(local_day())
+}
+
+fn now_stamp() -> String {
+    let s = local_secs() % 86_400;
+    format!("{} {:02}:{:02}:{:02}", today_str(), s / 3600, (s / 60) % 60, s % 60)
+}
+
+fn now_minutes() -> u32 {
+    ((local_secs() % 86_400) / 60) as u32
+}
+
+/// "HH:MM" → 当天分钟数。
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+// ==================== 外部程序定位 ====================
+
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
+fn version_ok(exe: &Path, expect_prefix: &str) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    hide_console(&mut cmd);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout);
+            s.trim().starts_with(expect_prefix)
+        }
+        _ => false,
+    }
+}
+
+/// 定位 Python 3：环境变量 RUSTQUANT_PYTHON → settings.quark.python_path → PATH 上的 python/python3
+/// → dsh 运行时自带 Python → uv 管理的 Python（新版本优先）。PATH 上的 WindowsApps 存根会被 `--version` 过滤掉。
+fn resolve_python(cfg: &QuarkCfg) -> Result<PathBuf, String> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("RUSTQUANT_PYTHON") {
+        if !p.trim().is_empty() {
+            cands.push(PathBuf::from(p.trim()));
+        }
+    }
+    if !cfg.python_path.trim().is_empty() {
+        cands.push(PathBuf::from(cfg.python_path.trim()));
+    }
+    cands.push(PathBuf::from("python"));
+    cands.push(PathBuf::from("python3"));
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        cands.push(
+            PathBuf::from(&home)
+                .join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"),
+        );
+        let uv = PathBuf::from(&home).join("AppData/Roaming/uv/python");
+        if let Ok(rd) = std::fs::read_dir(&uv) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("python.exe"))
+                .filter(|p| p.exists())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            cands.extend(dirs);
+        }
+    }
+    for c in &cands {
+        if version_ok(c, "Python 3") {
+            return Ok(c.clone());
+        }
+    }
+    Err("找不到可用的 Python 3 解释器（已尝试 PATH、dsh 运行时与 uv 目录）；可在 .cache/settings.json 的 quark.python_path 指定 python.exe".into())
+}
+
+/// 定位 node：环境变量 RUSTQUANT_NODE → settings.quark.node_path → PATH → dsh 运行时 → dsh-desktop 内置 node。
+fn resolve_node(cfg: &QuarkCfg) -> Result<PathBuf, String> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("RUSTQUANT_NODE") {
+        if !p.trim().is_empty() {
+            cands.push(PathBuf::from(p.trim()));
+        }
+    }
+    if !cfg.node_path.trim().is_empty() {
+        cands.push(PathBuf::from(cfg.node_path.trim()));
+    }
+    cands.push(PathBuf::from("node"));
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        cands.push(PathBuf::from(&home).join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        cands.push(PathBuf::from(&appdata).join("dsh-desktop/harness/.desktop-bin/node.cmd"));
+    }
+    for c in &cands {
+        if version_ok(c, "v") {
+            return Ok(c.clone());
+        }
+    }
+    Err("找不到可用的 Node.js（已尝试 PATH、dsh 运行时与 dsh-desktop 内置 node）；可在 .cache/settings.json 的 quark.node_path 指定 node.exe".into())
+}
+
+/// 夸克 CLI 路径：settings.quark.cli_path → 环境变量 RUSTQUANT_QUARK_CLI → `%USERPROFILE%\.dsh\skills\quarkclouddrive\scripts\quark-drive.cjs`。
+fn cli_path(cfg: &QuarkCfg) -> PathBuf {
+    if !cfg.cli_path.trim().is_empty() {
+        return PathBuf::from(cfg.cli_path.trim());
+    }
+    if let Ok(p) = std::env::var("RUSTQUANT_QUARK_CLI") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p.trim());
+        }
+    }
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    PathBuf::from(home).join(".dsh/skills/quarkclouddrive/scripts/quark-drive.cjs")
+}
+
+// ==================== 夸克 CLI 调用 ====================
+
+/// 运行一次 quark-drive CLI，返回 stdout 中最后一行 `type == "result"` 的 JSON。
+fn run_cli(node: &Path, cli: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
+    let mut cmd = Command::new(node);
+    cmd.arg(cli)
+        .args(args)
+        .args(["--session-id", "rustquant", "--session-input", "rustquant desktop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    hide_console(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("启动 node 失败（{}）：{e}", node.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut result = None;
+    for line in stdout.lines() {
+        let l = line.trim();
+        if l.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("result") {
+                    result = Some(v);
+                }
+            }
+        }
+    }
+    match result {
+        Some(v) => Ok(v),
+        None => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "夸克 CLI 没有返回结果 JSON（退出码 {:?}）：{} {}",
+                out.status.code(),
+                tail(&stdout, 160),
+                tail(&err, 160)
+            ))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LoginInfo {
+    nickname: String,
+}
+
+enum LoginProbe {
+    LoggedIn(LoginInfo),
+    LoggedOut(String),
+    Error(String),
+}
+
+/// 用 `get-user-info` 探测登录状态。
+fn probe_login(cfg: &QuarkCfg) -> LoginProbe {
+    let cli = cli_path(cfg);
+    if !cli.exists() {
+        return LoginProbe::Error(format!(
+            "找不到夸克 CLI：{}（请先安装 quarkclouddrive 技能，或在 .cache/settings.json 的 quark.cli_path 指定）",
+            cli.display()
+        ));
+    }
+    let node = match resolve_node(cfg) {
+        Ok(n) => n,
+        Err(e) => return LoginProbe::Error(e),
+    };
+    match run_cli(&node, &cli, &["get-user-info"]) {
+        Ok(v) => {
+            let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+            if code == 0 {
+                let nickname = v
+                    .get("data")
+                    .and_then(|d| d.get("nickname"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                LoginProbe::LoggedIn(LoginInfo { nickname })
+            } else {
+                let msg = v
+                    .get("msg")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("未登录")
+                    .to_string();
+                if code == -103 || msg.contains("未登录") || msg.contains("login") {
+                    LoginProbe::LoggedOut(msg)
+                } else {
+                    LoginProbe::Error(format!("夸克 CLI 返回 code={code}：{msg}"))
+                }
+            }
+        }
+        Err(e) => LoginProbe::Error(e),
+    }
+}
+
+fn tail(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    if n <= max_chars {
+        t.to_string()
+    } else {
+        let skip = n - max_chars;
+        format!("…{}", t.chars().skip(skip).collect::<String>())
+    }
+}
+
+/// 从一行输出里提取第一个 http(s) URL（用于登录授权链接兜底）。
+fn extract_url(s: &str) -> Option<String> {
+    let start = match (s.find("https://"), s.find("http://")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let rest = &s[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}'))
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(|c| matches!(c, ',' | '.' | ';'));
+    if url.len() > "https://".len() {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        hide_console(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+// ==================== 同步摘要 ====================
+
+#[derive(Clone, Default)]
+struct SyncSummary {
+    downloaded: usize,
+    up_to_date: usize,
+    over_50mb: usize,
+    missing_remote: usize,
+    failed: usize,
+    not_selected: usize,
+    manifest_version: String,
+}
+
+impl SyncSummary {
+    fn from_json(v: &serde_json::Value) -> Self {
+        let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+        Self {
+            downloaded: n("downloaded"),
+            up_to_date: n("skipped_up_to_date"),
+            over_50mb: n("skipped_over_50mb"),
+            missing_remote: n("skipped_missing_remote"),
+            failed: n("failed_checksum"),
+            not_selected: v.get("not_selected").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            manifest_version: v
+                .get("manifest_version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut s = format!(
+            "新增/更新 {} 个 · 未变化 {} 个",
+            self.downloaded, self.up_to_date
+        );
+        if self.over_50mb > 0 {
+            s.push_str(&format!(" · 超过 50MB 跳过 {} 个", self.over_50mb));
+        }
+        if self.missing_remote > 0 {
+            s.push_str(&format!(" · 远端缺失 {} 个", self.missing_remote));
+        }
+        if self.failed > 0 {
+            s.push_str(&format!(" · 校验失败 {} 个", self.failed));
+        }
+        if !self.manifest_version.is_empty() {
+            s.push_str(&format!(" · manifest {}", self.manifest_version));
+        }
+        s
+    }
+}
+
+// ==================== 后台任务与消息 ====================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    Login,
+    Sync,
+    CheckLogin,
+}
+
+enum QMsg {
+    Log(String),
+    LoginUrl(String),
+    LoginDone(Result<LoginInfo, String>),
+    UserInfo(LoginProbe),
+    SyncDone(Result<SyncSummary, String>),
+}
+
+#[derive(Clone)]
+enum LoginStatus {
+    Unknown,
+    Checking,
+    LoggedIn { nickname: String },
+    LoggedOut,
+    Error(String),
+}
+
+impl LoginStatus {
+    fn is_logged_in(&self) -> bool {
+        matches!(self, LoginStatus::LoggedIn { .. })
+    }
+}
+
+struct QuarkState {
+    ctx: egui::Context,
+    cfg: QuarkCfg,
+    login: LoginStatus,
+    busy: Option<Busy>,
+    rx: Option<Receiver<QMsg>>,
+    log: Vec<String>,
+    login_url: Option<String>,
+    message: Option<(bool, String)>,
+    /// 同步成功后置位：数据页据此触发 qdata 分片库同步 / 重新体检。
+    need_db_sync: bool,
+    need_info_refresh: bool,
+    /// 最近一次登录探测时间（自动调度用，避免每 30 秒都调 CLI）。
+    last_probe_at: Instant,
+    /// 数据页传入的实际数据目录（`--data-root` 可能覆盖默认值）。
+    root_hint: String,
+}
+
+impl QuarkState {
+    fn push_log(&mut self, text: String) {
+        self.log.push(format!("{} {}", clock(), text));
+        let len = self.log.len();
+        if len > LOG_MAX {
+            self.log.drain(0..len - LOG_MAX);
+        }
+    }
+
+    fn poll(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.rx {
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for m in msgs {
+            match m {
+                QMsg::Log(line) => self.push_log(line),
+                QMsg::LoginUrl(url) => {
+                    self.login_url = Some(url);
+                }
+                QMsg::UserInfo(probe) => {
+                    self.last_probe_at = Instant::now();
+                    match probe {
+                        LoginProbe::LoggedIn(info) => {
+                            self.login = LoginStatus::LoggedIn { nickname: info.nickname };
+                        }
+                        LoginProbe::LoggedOut(_) => self.login = LoginStatus::LoggedOut,
+                        LoginProbe::Error(e) => self.login = LoginStatus::Error(e),
+                    }
+                    if self.busy == Some(Busy::CheckLogin) {
+                        self.busy = None;
+                        self.rx = None;
+                    }
+                }
+                QMsg::LoginDone(res) => {
+                    self.busy = None;
+                    self.rx = None;
+                    self.last_probe_at = Instant::now();
+                    match res {
+                        Ok(info) => {
+                            let who = if info.nickname.is_empty() {
+                                "夸克网盘".to_string()
+                            } else {
+                                format!("夸克网盘（{}）", info.nickname)
+                            };
+                            let line = format!("{who} 登录成功");
+                            self.push_log(line.clone());
+                            self.message = Some((true, line));
+                            self.login = LoginStatus::LoggedIn { nickname: info.nickname };
+                            self.login_url = None;
+                        }
+                        Err(e) => {
+                            self.push_log(format!("登录未完成：{e}"));
+                            self.message = Some((false, format!("登录未完成：{e}")));
+                            self.login = LoginStatus::LoggedOut;
+                        }
+                    }
+                }
+                QMsg::SyncDone(res) => {
+                    self.busy = None;
+                    self.rx = None;
+                    match res {
+                        Ok(sum) => {
+                            let desc = sum.describe();
+                            self.cfg.last_sync_at = now_stamp();
+                            self.cfg.last_sync_summary = desc.clone();
+                            save_cfg(&self.cfg);
+                            self.need_db_sync = true;
+                            self.need_info_refresh = true;
+                            let ok = sum.failed == 0;
+                            let line = format!("同步完成：{desc}");
+                            self.push_log(line.clone());
+                            self.message = Some((ok, line));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("同步失败：{e}"));
+                            self.message = Some((false, format!("同步失败：{e}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_check_login(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = Some(Busy::CheckLogin);
+        self.message = None;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let probe = probe_login(&cfg);
+            let _ = tx.send(QMsg::UserInfo(probe));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_login(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = Some(Busy::Login);
+        self.message = None;
+        self.login_url = None;
+        self.push_log("启动夸克网盘登录（浏览器将打开授权页）…".into());
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = run_login(&cfg, &tx, &ctx);
+            let _ = tx.send(QMsg::LoginDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_sync(&mut self, root: PathBuf) {
+        if self.busy.is_some() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let workspace = workspace_dir();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = Some(Busy::Sync);
+        self.message = None;
+        self.log.clear();
+        self.push_log("开始增量同步（scripts/sync_datahub.py）…".into());
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = run_sync(&cfg, &root, &workspace, &tx, &ctx);
+            let _ = tx.send(QMsg::SyncDone(res));
+            ctx.request_repaint();
+        });
+    }
+}
+
+static QUARK: OnceLock<Mutex<QuarkState>> = OnceLock::new();
+
+fn state() -> &'static Mutex<QuarkState> {
+    QUARK.get().expect("quark state not started")
+}
+
+// ==================== 同步 / 登录 后台实现 ====================
+
+fn emit(tx: &Sender<QMsg>, ctx: &egui::Context, line: String) {
+    let _ = tx.send(QMsg::Log(line));
+    ctx.request_repaint();
+}
+
+fn run_sync(
+    cfg: &QuarkCfg,
+    root: &Path,
+    workspace: &Path,
+    tx: &Sender<QMsg>,
+    ctx: &egui::Context,
+) -> Result<SyncSummary, String> {
+    let python = resolve_python(cfg)?;
+    let node = resolve_node(cfg)?;
+    let cli = cli_path(cfg);
+    if !cli.exists() {
+        return Err(format!(
+            "找不到夸克 CLI：{}（请先安装 quarkclouddrive 技能，或在 .cache/settings.json 的 quark.cli_path 指定）",
+            cli.display()
+        ));
+    }
+    let script = workspace.join("scripts").join("sync_datahub.py");
+    if !script.exists() {
+        return Err(format!("找不到同步脚本：{}", script.display()));
+    }
+    emit(tx, ctx, format!("Python：{}", python.display()));
+    emit(tx, ctx, format!("目标数据目录：{}", root.display()));
+
+    let mut cmd = Command::new(&python);
+    cmd.arg("-u")
+        .arg(&script)
+        .arg("--cli")
+        .arg(&cli)
+        .arg("--node")
+        .arg(&node)
+        .arg("--share-url")
+        .arg(&cfg.share_url)
+        .arg("--local-dir")
+        .arg(root)
+        .current_dir(workspace)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Python 失败（{}）：{e}", python.display()))?;
+
+    // stderr（进度行）由独立线程读取，避免管道写满阻塞子进程。
+    let stderr_thread = child.stderr.take().map(|se| {
+        let tx2 = tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                let l = line.trim();
+                if !l.is_empty() {
+                    emit(&tx2, &ctx2, l.to_string());
+                }
+            }
+        })
+    });
+
+    let mut summary: Option<Result<SyncSummary, String>> = None;
+    if let Some(so) = child.stdout.take() {
+        for line in BufReader::new(so).lines().map_while(Result::ok) {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if l.starts_with('{') {
+                match serde_json::from_str::<serde_json::Value>(l) {
+                    Ok(v) => {
+                        if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+                            summary = Some(Err(err.to_string()));
+                        } else {
+                            summary = Some(Ok(SyncSummary::from_json(&v)));
+                        }
+                    }
+                    Err(e) => emit(tx, ctx, format!("摘要 JSON 解析失败：{e}")),
+                }
+            } else {
+                emit(tx, ctx, l.to_string());
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("等待同步进程失败：{e}"))?;
+    if let Some(th) = stderr_thread {
+        let _ = th.join();
+    }
+    match summary {
+        Some(r) => r,
+        None => Err(format!(
+            "同步脚本未输出结果（退出码 {:?}），请查看上方日志",
+            status.code()
+        )),
+    }
+}
+
+fn run_login(cfg: &QuarkCfg, tx: &Sender<QMsg>, ctx: &egui::Context) -> Result<LoginInfo, String> {
+    let node = resolve_node(cfg)?;
+    let cli = cli_path(cfg);
+    if !cli.exists() {
+        return Err(format!("找不到夸克 CLI：{}", cli.display()));
+    }
+    let mut cmd = Command::new(&node);
+    cmd.arg(&cli)
+        .arg("login")
+        .args(["--session-id", "rustquant", "--session-input", "rustquant desktop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 node 失败（{}）：{e}", node.display()))?;
+    let pid = child.id();
+
+    // 看门狗：5 分钟仍未退出则结束登录进程（CLI 自身通常 60 秒左右超时退出）。
+    let done = Arc::new(AtomicBool::new(false));
+    let done_w = done.clone();
+    std::thread::spawn(move || {
+        for _ in 0..300 {
+            if done_w.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if !done_w.load(Ordering::Relaxed) {
+            kill_pid(pid);
+        }
+    });
+
+    let stderr_thread = child.stderr.take().map(|se| {
+        let tx2 = tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with("[ERROR][TraceManager]") {
+                    continue;
+                }
+                if let Some(url) = extract_url(l) {
+                    let _ = tx2.send(QMsg::LoginUrl(url));
+                    ctx2.request_repaint();
+                }
+                emit(&tx2, &ctx2, tail(l, 200));
+            }
+        })
+    });
+
+    if let Some(so) = child.stdout.take() {
+        for line in BufReader::new(so).lines().map_while(Result::ok) {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with("[ERROR][TraceManager]") {
+                continue;
+            }
+            if let Some(url) = extract_url(l) {
+                let _ = tx.send(QMsg::LoginUrl(url));
+                ctx.request_repaint();
+            }
+            emit(tx, ctx, tail(l, 200));
+        }
+    }
+    let _ = child.wait();
+    done.store(true, Ordering::Relaxed);
+    if let Some(th) = stderr_thread {
+        let _ = th.join();
+    }
+
+    match probe_login(cfg) {
+        LoginProbe::LoggedIn(info) => Ok(info),
+        LoginProbe::LoggedOut(_) => Err("授权未完成或已超时：请在浏览器完成夸克网盘授权后重试".into()),
+        LoginProbe::Error(e) => Err(e),
+    }
+}
+
+// ==================== 每日自动同步调度 ====================
+
+fn scheduler_loop(ctx: egui::Context) {
+    // 启动几秒后先探测一次登录状态（后台线程，不阻塞界面）。
+    std::thread::sleep(Duration::from_secs(3));
+    {
+        let cfg = { state().lock().unwrap().cfg.clone() };
+        let probe = probe_login(&cfg);
+        if let Ok(mut st) = state().lock() {
+            if st.busy.is_none() && matches!(st.login, LoginStatus::Unknown | LoginStatus::Checking) {
+                st.login = match probe {
+                    LoginProbe::LoggedIn(i) => LoginStatus::LoggedIn { nickname: i.nickname },
+                    LoginProbe::LoggedOut(_) => LoginStatus::LoggedOut,
+                    LoginProbe::Error(e) => LoginStatus::Error(e),
+                };
+                st.last_probe_at = Instant::now();
+            }
+        }
+        ctx.request_repaint();
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+        auto_tick(&ctx);
+    }
+}
+
+fn auto_tick(ctx: &egui::Context) {
+    let (cfg, busy, root_hint) = {
+        let Ok(st) = state().lock() else {
+            return;
+        };
+        (st.cfg.clone(), st.busy, st.root_hint.clone())
+    };
+    if busy.is_some() || !cfg.auto_sync {
+        return;
+    }
+    let today = today_str();
+    if cfg.last_auto_date == today {
+        return;
+    }
+    // 仅周一至周五（qcore::weekday: 0=周一 ... 6=周日）。
+    if qcore::weekday(local_day()) >= 5 {
+        return;
+    }
+    let Some(at) = parse_hhmm(&cfg.auto_time) else {
+        return;
+    };
+    if now_minutes() < at {
+        return;
+    }
+
+    // 到点且今天还没自动同步过：若登录状态未知或已失效，先重新探测（最多每 10 分钟一次）。
+    let (login_state, last_probe) = {
+        let Ok(st) = state().lock() else {
+            return;
+        };
+        (st.login.clone(), st.last_probe_at)
+    };
+    if !login_state.is_logged_in() {
+        if last_probe.elapsed() < Duration::from_secs(600) {
+            return;
+        }
+        let probe = probe_login(&cfg);
+        let logged = matches!(&probe, LoginProbe::LoggedIn(_));
+        let Ok(mut st) = state().lock() else {
+            return;
+        };
+        st.login = match probe {
+            LoginProbe::LoggedIn(i) => LoginStatus::LoggedIn { nickname: i.nickname },
+            LoginProbe::LoggedOut(_) => LoginStatus::LoggedOut,
+            LoginProbe::Error(e) => LoginStatus::Error(e),
+        };
+        st.last_probe_at = Instant::now();
+        if !logged || st.busy.is_some() {
+            return;
+        }
+    }
+
+    let root = if root_hint.trim().is_empty() {
+        qcore::resolve_data_root(None).path
+    } else {
+        PathBuf::from(root_hint)
+    };
+    let Ok(mut st) = state().lock() else {
+        return;
+    };
+    if st.busy.is_some() || st.cfg.last_auto_date == today {
+        return;
+    }
+    st.cfg.last_auto_date = today.clone();
+    save_cfg(&st.cfg);
+    let auto_time = st.cfg.auto_time.clone();
+    st.push_log(format!(
+        "到达自动同步时间（{auto_time}，{today}），开始自动增量同步"
+    ));
+    st.start_sync(root);
+    ctx.request_repaint();
+}
+
+// ==================== 对外接口（供 main.rs / pages.rs 调用） ====================
+
+/// 启动夸克网盘自动更新状态与后台调度线程（幂等；由 `ThsState::new` 在应用启动时调用一次）。
+pub fn ensure_started(ctx: &egui::Context) {
+    if QUARK.get().is_some() {
+        return;
+    }
+    let st = QuarkState {
+        ctx: ctx.clone(),
+        cfg: load_cfg(),
+        login: LoginStatus::Unknown,
+        busy: None,
+        rx: None,
+        log: Vec::new(),
+        login_url: None,
+        message: None,
+        need_db_sync: false,
+        need_info_refresh: false,
+        last_probe_at: Instant::now() - Duration::from_secs(3600),
+        root_hint: String::new(),
+    };
+    if QUARK.set(Mutex::new(st)).is_err() {
+        return;
+    }
+    let ctx2 = ctx.clone();
+    std::thread::spawn(move || scheduler_loop(ctx2));
+}
+
+/// 同步成功后是否需要触发 qdata 分片库同步（数据页读取）。
+pub fn need_db_sync() -> bool {
+    QUARK
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|st| st.need_db_sync)
+        .unwrap_or(false)
+}
+
+/// 清除分片库同步标记（数据页已提交 `App::start_db_sync(false)` 后调用）。
+pub fn clear_need_db_sync() {
+    if let Some(m) = QUARK.get() {
+        if let Ok(mut st) = m.lock() {
+            st.need_db_sync = false;
+        }
+    }
+}
+
+/// 同步成功后是否需要重新体检数据（读取并清除标记）。
+pub fn take_need_info_refresh() -> bool {
+    match QUARK.get() {
+        Some(m) => match m.lock() {
+            Ok(mut st) => {
+                let v = st.need_info_refresh;
+                st.need_info_refresh = false;
+                v
+            }
+            Err(_) => false,
+        },
+        None => false,
+    }
+}
+
+// ==================== 界面 ====================
+
+/// 数据管理页的「夸克网盘自动更新」卡片。`root` 为当前数据目录，`last_day` 为数据体检得到的最新交易日。
+pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
+    let Some(m) = QUARK.get() else {
+        return;
+    };
+    let Ok(mut st) = m.lock() else {
+        return;
+    };
+    st.poll();
+    if st.root_hint != root {
+        st.root_hint = root.to_string();
+    }
+
+    let mut do_sync = false;
+    let mut do_check = false;
+    let mut do_login = false;
+
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        // ---- 标题行 ----
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            section_title(ui, "夸克网盘自动更新");
+            ui.label(
+                RichText::new("a-stock-quark 每日增量同步 · 只下载新增/更新文件并逐个校验 SHA256")
+                    .size(FS_SMALL)
+                    .color(MUTED),
+            );
+            let (ptext, pcolor): (&str, Color32) = match (&st.busy, &st.login) {
+                (Some(Busy::Sync), _) => ("同步中…", STATUS_BUSY),
+                (Some(Busy::Login), _) => ("等待授权…", STATUS_BUSY),
+                (Some(Busy::CheckLogin), _) => ("检测登录…", STATUS_BUSY),
+                (None, LoginStatus::LoggedIn { .. }) => ("已登录", ACCENT),
+                (None, LoginStatus::LoggedOut) => ("未登录", UP),
+                (None, LoginStatus::Error(_)) => ("检测异常", UP),
+                (None, LoginStatus::Checking) => ("检测登录…", STATUS_BUSY),
+                (None, LoginStatus::Unknown) => ("未检测", MUTED),
+            };
+            pill(ui, ptext, pcolor);
+        });
+        ui.add_space(6.0);
+
+        // ---- 状态表 ----
+        egui::Grid::new("quark_grid")
+            .num_columns(2)
+            .spacing([22.0, 7.0])
+            .show(ui, |ui| {
+                let acct = match &st.login {
+                    LoginStatus::LoggedIn { nickname } => {
+                        if nickname.is_empty() {
+                            "已登录".to_string()
+                        } else {
+                            format!("已登录（{nickname}）")
+                        }
+                    }
+                    LoginStatus::LoggedOut => "未登录（点击「登录夸克网盘」在浏览器完成授权）".to_string(),
+                    LoginStatus::Checking => "检测中…".to_string(),
+                    LoginStatus::Error(e) => format!("检测失败：{e}"),
+                    LoginStatus::Unknown => "尚未检测".to_string(),
+                };
+                kv(ui, "夸克网盘账号", &acct);
+                let last_sync = if st.cfg.last_sync_at.is_empty() {
+                    "尚未同步".to_string()
+                } else if st.cfg.last_sync_summary.is_empty() {
+                    st.cfg.last_sync_at.clone()
+                } else {
+                    format!("{} · {}", st.cfg.last_sync_at, st.cfg.last_sync_summary)
+                };
+                kv(ui, "上次同步", &last_sync);
+                let day = last_day.map(date_full).unwrap_or_else(|| "-".into());
+                kv(ui, "数据最新日期", &day);
+                ui.end_row();
+
+                // 自动同步开关（仅交易日、已登录时生效）
+                ui.label(RichText::new("自动同步").size(FS_SMALL).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    let mut on = st.cfg.auto_sync;
+                    if ui.checkbox(&mut on, RichText::new("每日收盘后自动同步").size(FS_SMALL).color(TEXT)).changed() {
+                        st.cfg.auto_sync = on;
+                        save_cfg(&st.cfg);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "（交易日 {} 之后、已登录且当天未同步时自动触发；增量下载，不重复下载）",
+                            st.cfg.auto_time
+                        ))
+                        .size(FS_MICRO)
+                        .color(FAINT),
+                    );
+                });
+                ui.end_row();
+
+                // 分享链接（可改）
+                ui.label(RichText::new("网盘分享链接").size(FS_SMALL).color(MUTED));
+                let mut url = st.cfg.share_url.clone();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut url)
+                        .desired_width(380.0)
+                        .hint_text(DEFAULT_SHARE_URL)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if resp.lost_focus() && resp.changed() {
+                    let u = url.trim().to_string();
+                    st.cfg.share_url = if u.is_empty() { DEFAULT_SHARE_URL.to_string() } else { u };
+                    save_cfg(&st.cfg);
+                }
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+
+        // ---- 操作按钮 ----
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let busy = st.busy.is_some();
+            let sync_label = if st.busy == Some(Busy::Sync) { "同步中…" } else { "立即同步" };
+            if primary_button_sized(ui, sync_label, !busy, 96.0, 30.0) {
+                do_sync = true;
+            }
+            let check_label = if st.busy == Some(Busy::CheckLogin) { "检测中…" } else { "检测登录" };
+            if ghost_button(ui, check_label) && !busy {
+                do_check = true;
+            }
+            let login_label = if st.busy == Some(Busy::Login) { "等待授权…" } else { "登录夸克网盘" };
+            if ghost_button(ui, login_label) && !busy {
+                do_login = true;
+            }
+            if let Some((ok, text)) = &st.message {
+                let color = if *ok { ACCENT } else { UP };
+                ui.label(RichText::new(text.as_str()).size(FS_SMALL).color(color));
+            }
+        });
+
+        // ---- 进行中提示 ----
+        if let Some(b) = st.busy {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let hint = match b {
+                    Busy::Sync => "正在后台同步（仅下载新增/更新文件并校验 SHA256），可继续其它操作…",
+                    Busy::Login => "已启动登录：请在浏览器打开的夸克网盘授权页完成登录（约 60 秒内有效）…",
+                    Busy::CheckLogin => "正在检测夸克网盘登录状态…",
+                };
+                ui.label(RichText::new(hint).size(FS_SMALL).color(ACCENT));
+            });
+        }
+        if let Some(url) = st.login_url.clone() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("授权链接（浏览器未自动打开时可手动点击）：").size(FS_SMALL).color(MUTED));
+                ui.hyperlink_to(
+                    RichText::new("打开夸克网盘授权页").size(FS_SMALL).color(ACCENT),
+                    url,
+                );
+            });
+        }
+
+        // ---- 日志（最新在上） ----
+        if !st.log.is_empty() {
+            ui.add_space(6.0);
+            hairline_soft(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("同步日志").size(FS_SMALL).color(MUTED));
+                ui.label(
+                    RichText::new(format!("最新在上 · 共 {} 行", st.log.len()))
+                        .size(FS_MICRO)
+                        .color(FAINT),
+                );
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("quark_log")
+                .max_height(150.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for line in st.log.iter().rev() {
+                        ui.add(egui::Label::new(mono(line.as_str(), 11.0, TEXT)).wrap());
+                    }
+                });
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("说明：同步脚本 scripts/sync_datahub.py（源自 a-stock-quark）只下载 qdata 核心数据集用到的文件（日线/复权/指数/涨跌停/股本/ST/主表/交易日历），单个文件超过 50MB 的会跳过；同步完成后自动刷新体检并触发分片库同步。配置保存在 .cache/settings.json 的 quark 段。")
+                .size(FS_MICRO)
+                .color(FAINT),
+        );
+    });
+
+    if do_sync {
+        st.start_sync(PathBuf::from(root));
+    }
+    if do_check {
+        st.start_check_login();
+    }
+    if do_login {
+        st.start_login();
+    }
+    // 让重绘在后台任务运行时保持活跃（轮询通道用）。
+    if st.busy.is_some() {
+        st.ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
