@@ -1,0 +1,34 @@
+[ext] data_root=D:\Documents\量化学习\行情\quant_data_v2
+[ext] == lhb：区间 2025-12-01 .. 2026-12-28
+[ext]   lhb_detail/2025: page 4/4 rows=1781
+[ext]   lhb_detail 2025: 抓取 1781 行 → lhb_detail_2025.parquet 共 1781 行
+[ext]   lhb_org/2025: page 3/3 rows=1039
+[ext]   lhb_org 2025: 抓取 1039 行 → lhb_org_2025.parquet 共 1039 行
+[ext]   lhb_seat_buy/2025: page 18/18 rows=8892
+[ext]   lhb_seat_sell/2025: page 18/18 rows=8904
+[ext]   lhb_seat 2025: → lhb_seat_2025.parquet 共 17796 行
+[ext]   lhb_detail/2026: page 25/41 rows=12500
+[ext]   lhb_detail/2026: page 41/41 rows=20200
+[ext]   lhb_detail 2026: 抓取 20200 行 → lhb_detail_2026.parquet 共 20200 行
+[ext]   lhb_org/2026: page 24/24 rows=11995
+[ext]   lhb_org 2026: 抓取 11995 行 → lhb_org_2026.parquet 共 11995 行
+[ext]   lhb_seat_buy/2026: page 25/202 rows=12500
+[ext]   lhb_seat_buy/2026: page 50/202 rows=25000
+[ext]   lhb_seat_buy/2026: page 75/202 rows=37500
+[ext]   lhb_seat_buy/2026: page 100/202 rows=50000
+[ext]   lhb_seat_buy/2026: page 125/202 rows=62500
+[ext]   lhb_seat_buy/2026: page 150/202 rows=75000
+[ext]   lhb_seat_buy/2026: page 175/202 rows=87500
+[ext]   lhb_seat_buy/2026: page 200/202 rows=100000
+[ext]   lhb_seat_buy/2026: page 202/202 rows=100919
+[ext]   lhb_seat_sell/2026: page 25/202 rows=12500
+[ext]   lhb_seat_sell/2026: page 50/202 rows=25000
+[ext]   lhb_seat_sell/2026: page 75/202 rows=37500
+[ext]   lhb_seat_sell/2026: page 100/202 rows=50000
+[ext]   lhb_seat_sell/2026: page 125/202 rows=62500
+[ext]   lhb_seat_sell/2026: page 150/202 rows=75000
+[ext]   lhb_seat_sell/2026: page 175/202 rows=87500
+[ext]   lhb_seat_sell/2026: page 200/202 rows=100000
+[ext]   lhb_seat_sell/2026: page 202/202 rows=100867
+[ext]   lhb_seat 2026: → lhb_seat_2026.parquet 共 201786 行
+[ext] lhb 完成：耗时 841.2s
