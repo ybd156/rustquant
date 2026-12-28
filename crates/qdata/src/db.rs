@@ -43,9 +43,17 @@ const META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(k VARCHAR PRIMARY KEY, v VARCHAR);
 CREATE TABLE IF NOT EXISTS source_files(rel VARCHAR PRIMARY KEY, size BIGINT, mtime BIGINT, dataset VARCHAR, part_key VARCHAR, shard VARCHAR);
 CREATE TABLE IF NOT EXISTS shards(logical VARCHAR, part_name VARCHAR, dataset VARCHAR, part_key VARCHAR, row_count BIGINT, bytes BIGINT);
+CREATE TABLE IF NOT EXISTS shard_sql_fp(logical VARCHAR PRIMARY KEY, fp VARCHAR);
 CREATE TABLE IF NOT EXISTS symbols(sym INTEGER PRIMARY KEY, symbol VARCHAR);
 CREATE TABLE IF NOT EXISTS master(symbol VARCHAR PRIMARY KEY, list_date INTEGER, delist_date INTEGER);
 "#;
+
+/// 引入分片 SQL 指纹时的首次重建白名单：这些数据集的 `shard_sql` 在指纹机制之前已有实质修正，
+/// 但旧库仅登记了源文件 (size, mtime) 指纹，不会自动重建它们的旧分片：
+/// - `etf_daily`：`union_by_name` 兜底 + 从文件名注入 `code` 列；
+/// - `cb_daily`：从文件名注入 `code` 列。
+/// 其余数据集首次看到「无指纹」时只登记基线，不重建，避免整库重导（1699 个分片）。
+const SQL_FP_BOOTSTRAP_REBUILD: &[&str] = &["cb_daily", "etf_daily"];
 
 // ---------------------------------------------------------------------------
 // 公共类型
@@ -801,6 +809,19 @@ fn core_source_sig(store: &Store) -> String {
     format!("{:016x}:{}", h, files.len())
 }
 
+/// `shard_sql` 指纹是否要求重建该分片：
+/// - 已登记指纹且不同 → 重建（协议/SQL 模板变更）；
+/// - 旧库无指纹（`known = None`）→ 仅白名单数据集 `SQL_FP_BOOTSTRAP_REBUILD` 一次性重建，
+///   其余只登记基线，不触发整库重导；
+/// - `cur = None`（`Master` 等不生成分片 SQL）→ 不参与判定。
+fn sql_fp_needs_rebuild(cur: Option<&str>, known: Option<&str>, ds_name: &str) -> bool {
+    match (cur, known) {
+        (Some(c), Some(k)) => c != k,
+        (Some(_), None) => SQL_FP_BOOTSTRAP_REBUILD.contains(&ds_name),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SQL 小工具
 // ---------------------------------------------------------------------------
@@ -1041,7 +1062,44 @@ impl Db {
         }
         // 核心源文件指纹：只列核心目录，避免每次全量遍历；源文件变化但 manifest 未变也能发现
         let sig = core_source_sig(store);
-        self.get_meta("core_sig").ok().flatten().as_deref() != Some(sig.as_str())
+        if self.get_meta("core_sig").ok().flatten().as_deref() != Some(sig.as_str()) {
+            return true;
+        }
+        // 核心数据集的 shard_sql 模板指纹变化（分片 SQL 修正）也要触发一次同步重建
+        self.core_sql_fp_changed(store)
+    }
+
+    /// 核心数据集的 `shard_sql` 模板指纹是否与已登记的不同。
+    /// 旧库尚未建 `shard_sql_fp` 表时返回 true：触发一次同步登记基线（同步时对非白名单数据集不重建分片）。
+    fn core_sql_fp_changed(&self, store: &Store) -> bool {
+        let mut known_fp: HashMap<String, String> = HashMap::new();
+        let Ok(mut stmt) = self.meta.prepare("SELECT logical, fp FROM shard_sql_fp") else {
+            return true;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return true;
+        };
+        for r in rows.flatten() {
+            known_fp.insert(r.0, r.1);
+        }
+        let mut groups: BTreeMap<String, Vec<SrcFile>> = BTreeMap::new();
+        for f in collect_core_source_files(store) {
+            groups.entry(f.shard.clone()).or_default().push(f);
+        }
+        for (shard, fs) in &groups {
+            let ds = fs[0].ds;
+            if ds == Ds::Master {
+                continue;
+            }
+            let refs: Vec<&SrcFile> = fs.iter().collect();
+            if let Some(cur) = self.shard_sql_fp(ds, &refs).ok().flatten() {
+                if known_fp.get(shard).map(|s| s.as_str()) != Some(cur.as_str()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// 取得只读连接：必要时短暂持有写锁同步核心数据集，同步完成后立即释放写锁，
@@ -1177,6 +1235,19 @@ impl Db {
                 }
             }
         }
+        // 分片 SQL 指纹（旧库补建表；schema 版本不变，避免整库重建）
+        self.meta.execute_batch(
+            "CREATE TABLE IF NOT EXISTS shard_sql_fp(logical VARCHAR PRIMARY KEY, fp VARCHAR);",
+        )?;
+        let mut known_fp: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = self.meta.prepare("SELECT logical, fp FROM shard_sql_fp")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (logical, fp) = r?;
+                known_fp.insert(logical, fp);
+            }
+        }
         // 已有分片
         let mut existing: Vec<String> = Vec::new();
         {
@@ -1192,7 +1263,19 @@ impl Db {
 
         // 判定需要重建的分片
         let mut changed: Vec<String> = Vec::new();
+        let mut cur_fps: HashMap<String, String> = HashMap::new();
         for (shard, fs) in &groups {
+            let ds = fs[0].ds;
+            let refs: Vec<&SrcFile> = fs.iter().collect();
+            let cur_fp = self.shard_sql_fp(ds, &refs).ok().flatten();
+            let sql_changed = sql_fp_needs_rebuild(
+                cur_fp.as_deref(),
+                known_fp.get(shard).map(|s| s.as_str()),
+                ds.name(),
+            );
+            if let Some(fp) = cur_fp {
+                cur_fps.insert(shard.clone(), fp);
+            }
             let any_changed = fs.iter().any(|f| match known.get(&f.rel) {
                 Some((s, m, sh)) => *s != f.size || *m != f.mtime || sh != &f.shard,
                 None => true,
@@ -1200,7 +1283,7 @@ impl Db {
             let any_removed = known
                 .iter()
                 .any(|(rel, (_, _, sh))| sh == shard && !fs.iter().any(|f| &f.rel == rel));
-            if any_changed || any_removed {
+            if any_changed || any_removed || sql_changed {
                 changed.push(shard.clone());
             }
         }
@@ -1276,6 +1359,19 @@ impl Db {
 
         if let Ok(v) = store.manifest_version() {
             self.set_meta("raw_version", &v)?;
+        }
+        // 4) 登记各分片当前 SQL 指纹（未重建的旧分片登记基线，供后续 shard_sql 变更自动重建），清理已消失分片
+        for (shard, fp) in &cur_fps {
+            if known_fp.get(shard) != Some(fp) {
+                self.meta.execute(
+                    "INSERT OR REPLACE INTO shard_sql_fp(logical, fp) VALUES (?, ?)",
+                    duckdb::params![shard.as_str(), fp.as_str()],
+                )?;
+            }
+        }
+        for shard in &vanished {
+            self.meta
+                .execute("DELETE FROM shard_sql_fp WHERE logical = ?", [shard.as_str()])?;
         }
         let core_sig = core_source_sig(store);
         self.set_meta("core_sig", &core_sig)?;
@@ -1530,7 +1626,6 @@ impl Db {
             | Ds::SwMember2021
             | Ds::BseCodeMap
             | Ds::Gaps
-            | Ds::CbDaily
             | Ds::CbValuation
             | Ds::FinQuarterly
             | Ds::Moneyflow
@@ -1555,9 +1650,34 @@ impl Db {
                  FROM {} ORDER BY code, date",
                 parquet_list_union_named(&paths)
             ),
+            // 可转债日线：源文件按标的拆分（`ext_data/cb/1d/<6位代码>.parquet`，文件内只有行情列无 code）→
+            // 与 etf_daily 同法从文件名注入 code，按列名合并兜底。
+            Ds::CbDaily => format!(
+                "CREATE TABLE data AS SELECT regexp_extract(filename, '([0-9]{{6}})\\.parquet$', 1) AS code, * EXCLUDE (filename) \
+                 FROM {} ORDER BY code, date",
+                parquet_list_union_named(&paths)
+            ),
             Ds::Master => return Err(anyhow!("master 不生成分片文件")),
         };
         Ok(sql)
+    }
+
+    /// 分片 SQL 模板指纹：把源文件路径替换为占位符后做 FNV-1a 哈希，与数据目录位置无关；
+    /// `shard_sql` 模板（列/过滤/合并方式）变化时指纹变化。`Master` 不生成分片 SQL，返回 `Ok(None)`。
+    fn shard_sql_fp(&self, ds: Ds, sources: &[&SrcFile]) -> Result<Option<String>> {
+        if ds == Ds::Master {
+            return Ok(None);
+        }
+        let mut norm = self.shard_sql(ds, sources)?;
+        for f in sources {
+            norm = norm.replace(&sql_path(&f.path), "{F}");
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in norm.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Ok(Some(format!("{h:016x}")))
     }
 
     /// 构建一个逻辑分片（可能拆成多个 ≤100MiB 的文件）。
@@ -2098,6 +2218,110 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cb_daily_shard_sql_injects_code_from_filename() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("rq_cb_daily_{}_{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = Connection::open_in_memory().unwrap();
+        for (name, close) in [("113052", 111.06f64), ("127045", 118.5f64)] {
+            writer
+                .execute_batch(&format!(
+                    "COPY (SELECT DATE '2026-12-25' AS date, 111.0::DOUBLE AS open, 112.0::DOUBLE AS high, 110.0::DOUBLE AS low, {close}::DOUBLE AS close, 1000::BIGINT AS volume) TO '{}' (FORMAT PARQUET)",
+                    sql_path(&dir.join(format!("{name}.parquet")))
+                ))
+                .unwrap();
+        }
+        let mk = |name: &str| SrcFile {
+            rel: format!("quant/ext_data/cb/1d/{name}.parquet"),
+            ds: Ds::CbDaily,
+            part_key: String::new(),
+            shard: "cb_daily".to_string(),
+            path: dir.join(format!("{name}.parquet")),
+            size: 0,
+            mtime: 0,
+        };
+        let s1 = mk("113052");
+        let s2 = mk("127045");
+        let db = Db {
+            dir: dir.clone(),
+            meta: Connection::open_in_memory().unwrap(),
+        };
+        let sql = db.shard_sql(Ds::CbDaily, &[&s1, &s2]).unwrap();
+        assert!(
+            sql.contains("union_by_name=true")
+                && sql.contains("EXCLUDE (filename)")
+                && sql.contains("AS code"),
+            "cb_daily shard_sql 必须从文件名注入 code 并剔除 filename 列: {sql}"
+        );
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch(&sql).unwrap();
+        let cols: Vec<String> = mem
+            .prepare("SELECT name FROM pragma_table_info('data')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(cols, vec!["code", "date", "open", "high", "low", "close", "volume"]);
+        let mut stmt = mem.prepare("SELECT code, close FROM data ORDER BY code").unwrap();
+        let rows: Vec<(String, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows, vec![("113052".to_string(), 111.06), ("127045".to_string(), 118.5)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shard_sql_fp_ignores_data_root_and_tracks_template() {
+        let mk = |root: &str, name: &str, ds: Ds| SrcFile {
+            rel: format!("quant/ext_data/{name}.parquet"),
+            ds,
+            part_key: String::new(),
+            shard: ds.name().to_string(),
+            path: PathBuf::from(format!("{root}/{name}.parquet")),
+            size: 0,
+            mtime: 0,
+        };
+        let db = Db {
+            dir: std::env::temp_dir(),
+            meta: Connection::open_in_memory().unwrap(),
+        };
+        let a = mk("D:/data_a/ext_data/etf/1d", "510300", Ds::EtfDaily);
+        let b = mk("E:/other_root/ext_data/etf/1d", "510300", Ds::EtfDaily);
+        let fp_a = db.shard_sql_fp(Ds::EtfDaily, &[&a]).unwrap();
+        let fp_b = db.shard_sql_fp(Ds::EtfDaily, &[&b]).unwrap();
+        assert!(fp_a.is_some());
+        assert_eq!(fp_a, fp_b, "指纹不应随数据根目录变化");
+        // 不同 SQL 模板指纹不同（cb_valuation 为 SELECT * 直通，etf_daily 带 code 注入）
+        let cb = mk("D:/data_a/ext_data/cb", "cb_daily_panel", Ds::CbValuation);
+        let fp_cb = db.shard_sql_fp(Ds::CbValuation, &[&cb]).unwrap();
+        assert_ne!(fp_a, fp_cb);
+        // Master 不生成分片 SQL
+        let m = mk("D:/data_a/stock", "master", Ds::Master);
+        assert_eq!(db.shard_sql_fp(Ds::Master, &[&m]).unwrap(), None);
+    }
+
+    #[test]
+    fn sql_fp_rebuild_rules_cover_change_and_bootstrap() {
+        // 已登记：不同才重建
+        assert!(!sql_fp_needs_rebuild(Some("a"), Some("a"), "daily"));
+        assert!(sql_fp_needs_rebuild(Some("a"), Some("b"), "daily"));
+        // 旧库无指纹：仅白名单数据集一次性重建，其余登记基线
+        assert!(sql_fp_needs_rebuild(Some("a"), None, "cb_daily"));
+        assert!(sql_fp_needs_rebuild(Some("a"), None, "etf_daily"));
+        assert!(!sql_fp_needs_rebuild(Some("a"), None, "daily"));
+        assert!(!sql_fp_needs_rebuild(Some("a"), None, "cb_valuation"));
+        // 不生成 SQL 的分片不参与
+        assert!(!sql_fp_needs_rebuild(None, Some("a"), "daily"));
+        assert!(!sql_fp_needs_rebuild(None, None, "master"));
     }
 
     #[test]
