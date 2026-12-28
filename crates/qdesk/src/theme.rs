@@ -567,6 +567,7 @@ pub enum NavIcon {
     Realtime,
     Wallet,
     Calendar,
+    Factor,
     Daily,
 }
 
@@ -706,6 +707,21 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
                 }
             }
         }
+        NavIcon::Factor => {
+            // 散点 + 趋势线：多因子 / 可转债
+            let pts = [
+                Pos2::new(c.x - 4.6, c.y + 3.4),
+                Pos2::new(c.x - 2.2, c.y + 0.4),
+                Pos2::new(c.x + 0.6, c.y + 1.6),
+                Pos2::new(c.x + 4.6, c.y - 3.8),
+            ];
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], s);
+            }
+            p.circle_filled(Pos2::new(c.x - 4.6, c.y + 3.4), 1.6, color);
+            p.circle_filled(Pos2::new(c.x + 4.6, c.y - 3.8), 1.6, color);
+            p.circle_stroke(Pos2::new(c.x + 0.6, c.y + 1.6), 1.9, Stroke::new(1.2, color));
+        }
         NavIcon::Daily => {
             // 日报：文档轮廓 + 折角 + 两行文字
             let r = egui::Rect::from_min_size(Pos2::new(c.x - 4.8, c.y - 6.4), Vec2::new(9.6, 12.8));
@@ -752,7 +768,7 @@ pub fn nav_item(
     badge: Option<&str>,
 ) -> bool {
     let w = ui.available_width().max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
     let painter = ui.painter();

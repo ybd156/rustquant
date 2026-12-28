@@ -460,7 +460,8 @@ impl WqState {
                                 for r in t.rows.iter().take(shown_rows) {
                                     for c in 0..ncols {
                                         let v = r.get(c).map(|s| s.as_str()).unwrap_or("");
-                                        ui.label(mono(clip(v, 22), FS_SMALL, TEXT));
+                                        let txt = fmt_cell(&t.columns[c], v);
+                                        ui.label(mono(clip(&txt, 22), FS_SMALL, TEXT));
                                     }
                                     ui.end_row();
                                 }
@@ -655,5 +656,207 @@ fn clip(s: &str, max_chars: usize) -> String {
         one
     } else {
         format!("{}…", one.chars().take(max_chars).collect::<String>())
+    }
+}
+
+// ---------- 结果表数值格式化（仅展示层；落库仍保留服务端原值） ----------
+
+/// 去掉列名的参数/日期后缀：`涨跌幅:前复权[20261228]` → `涨跌幅`，`成交额[20261228]` → `成交额`。
+fn column_base(col: &str) -> &str {
+    let c = col.split(':').next().unwrap_or(col);
+    let c = c.split('[').next().unwrap_or(c);
+    c.trim()
+}
+
+/// 列语义（问财返回的单元格统一是字符串，服务端单位信息未落库，这里按列名推断）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellKind {
+    /// 百分点：问财的涨跌幅已是百分数（-0.0829 即 -0.08%），只补正负号与 %
+    PctRatio,
+    /// 价格 / 每股指标：两位小数
+    Price,
+    /// 金额（元）：亿 / 万
+    Money,
+    /// 数量（股）：手 / 万手 / 亿手
+    Volume,
+    /// 比率 / 倍数：两位小数
+    Ratio,
+    /// 其它数值：整数原样，浮点两位小数，极大 / 极小值转亿 / 万或科学计数
+    Plain,
+}
+
+fn classify_column(col: &str) -> CellKind {
+    let b = column_base(col);
+    if b.contains("涨跌幅") || b.contains("涨速") || b.contains("涨幅") || b.contains("跌幅") {
+        return CellKind::PctRatio;
+    }
+    if b.contains("率")
+        || b.contains("量比")
+        || b.contains("委比")
+        || b.contains("贝塔")
+        || b.contains("系数")
+        || b.contains("倍数")
+    {
+        return CellKind::Ratio;
+    }
+    if b.contains("成交量")
+        || b.contains("成交股数")
+        || b.contains("总股本")
+        || b.contains("流通股本")
+        || b.contains("股本")
+        || b.contains("持股")
+        || b.contains("持仓量")
+    {
+        return CellKind::Volume;
+    }
+    if b.contains("成交额")
+        || b.contains("成交金额")
+        || b.contains("市值")
+        || b.contains("金额")
+        || b.contains("余额")
+        || b.contains("净额")
+        || b.contains("净流入")
+        || b.contains("净流出")
+        || b.contains("买入额")
+        || b.contains("卖出额")
+        || b.contains("营业收入")
+        || b.contains("营收")
+        || b.contains("净利润")
+        || b.contains("利润")
+        || b.contains("总资产")
+        || b.contains("总负债")
+        || b.contains("净资产")
+    {
+        return CellKind::Money;
+    }
+    if b.contains("价") || b.contains("涨跌额") || b.contains("每股") {
+        return CellKind::Price;
+    }
+    CellKind::Plain
+}
+
+fn fmt_volume(shares: f64) -> String {
+    let hands = shares / 100.0;
+    let a = hands.abs();
+    if a >= 1e8 {
+        format!("{:.2}亿手", hands / 1e8)
+    } else if a >= 1e4 {
+        format!("{:.2}万手", hands / 1e4)
+    } else if a >= 1.0 {
+        format!("{:.0}手", hands)
+    } else if shares != 0.0 {
+        format!("{:.0}股", shares)
+    } else {
+        "0手".to_string()
+    }
+}
+
+/// 结果表单元格展示格式化：非数值原样；数值按列名转成紧凑可读形式。
+fn fmt_cell(col: &str, raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    // 已自带单位 / 百分号的文本原样展示
+    if s.ends_with('%') || s.ends_with('亿') || s.ends_with('万') || s.ends_with('手') {
+        return s.to_string();
+    }
+    let int_like = {
+        let t = s.strip_prefix('+').or_else(|| s.strip_prefix('-')).unwrap_or(s);
+        !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+    };
+    let Ok(v) = s.parse::<f64>() else {
+        return s.to_string();
+    };
+    if !v.is_finite() {
+        return s.to_string();
+    }
+    match classify_column(col) {
+        CellKind::PctRatio => {
+            if v.abs() < 0.005 {
+                "0.00%".to_string()
+            } else {
+                format!("{:+.2}%", v)
+            }
+        }
+        CellKind::Price => fmt_num(v, 2),
+        CellKind::Money => fmt_money(v),
+        CellKind::Volume => fmt_volume(v),
+        CellKind::Ratio => fmt_num(v, 2),
+        CellKind::Plain => {
+            if int_like {
+                return s.to_string();
+            }
+            let a = v.abs();
+            if a >= 1e8 {
+                format!("{:.2}亿", v / 1e8)
+            } else if a >= 1e4 {
+                format!("{:.2}万", v / 1e4)
+            } else if a > 0.0 && a < 1e-4 {
+                format!("{:.2e}", v)
+            } else {
+                format!("{:.2}", v)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pct_ratio_columns_become_signed_percent() {
+        assert_eq!(
+            fmt_cell("涨跌幅:前复权[20261228]", "-0.0829187396351578"),
+            "-0.08%"
+        );
+        assert_eq!(fmt_cell("最新涨跌幅", "0.6329113924050498"), "+0.63%");
+        assert_eq!(fmt_cell("涨跌幅:前复权[20261228]", "0.0"), "0.00%");
+        assert_eq!(
+            fmt_cell("涨跌幅:前复权[20261228]", "-0.004844726515183811"),
+            "0.00%"
+        );
+        assert_eq!(
+            fmt_cell("涨跌幅:前复权[20261228]", "1.12660944206009"),
+            "+1.13%"
+        );
+    }
+
+    #[test]
+    fn money_volume_price_columns_are_compact() {
+        assert_eq!(fmt_cell("成交额[20261228]", "6.0399458614E8"), "6.04亿");
+        assert_eq!(fmt_cell("成交额[20261228]", "603994586.14"), "6.04亿");
+        assert_eq!(fmt_cell("成交额[20261228]", "12345"), "1.2万");
+        assert_eq!(fmt_cell("成交额[20261228]", "800"), "800");
+        assert_eq!(fmt_cell("总市值[20261228]", "-6.0399458614E8"), "-6.04亿");
+        assert_eq!(fmt_cell("收盘价:不复权[20261228]", "12.05"), "12.05");
+        assert_eq!(fmt_cell("最新价", "4.77"), "4.77");
+        assert_eq!(fmt_cell("涨跌额[20261228]", "0.25"), "0.25");
+        assert_eq!(fmt_cell("成交量[20261228]", "5012300"), "5.01万手");
+        assert_eq!(fmt_cell("成交量[20261228]", "50123"), "501手");
+        assert_eq!(fmt_cell("成交量[20261228]", "50"), "50股");
+    }
+
+    #[test]
+    fn ratio_and_plain_values_are_tamed() {
+        assert_eq!(fmt_cell("市盈率(TTM)", "12.3456789"), "12.35");
+        assert_eq!(fmt_cell("换手率[20261228]", "1.2345"), "1.23");
+        assert_eq!(fmt_cell("量比", "0.87654"), "0.88");
+        assert_eq!(fmt_cell("排名", "12"), "12");
+        assert_eq!(fmt_cell("连板数", "2"), "2");
+        assert_eq!(fmt_cell("振幅", "3.4567"), "3.46");
+        assert_eq!(fmt_cell("未知指标", "6.0399458614E8"), "6.04亿");
+        assert_eq!(fmt_cell("未知指标", "0.000012345"), "1.23e-5");
+    }
+
+    #[test]
+    fn non_numeric_and_unit_values_pass_through() {
+        assert_eq!(fmt_cell("股票简称", "平安银行"), "平安银行");
+        assert_eq!(fmt_cell("股票代码", "000001.SZ"), "000001.SZ");
+        assert_eq!(fmt_cell("涨跌幅", ""), "");
+        assert_eq!(fmt_cell("涨跌幅", "-"), "-");
+        assert_eq!(fmt_cell("涨跌幅", "8.29%"), "8.29%");
+        assert_eq!(fmt_cell("成交额", "6.04亿"), "6.04亿");
     }
 }

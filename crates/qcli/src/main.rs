@@ -14,7 +14,9 @@ use anyhow::{anyhow, Result};
 use qcore::{civil_from_days, format_date, parse_date, Date, FeeConfig, Side, TradeRecord};
 use qdata::Store;
 use qengine::{
-    run, BacktestConfig, BacktestResult, BoardFilter, MarketData, SelectParams, StrategyKind,
+    align_index, compare_bench, load_ext, parse_factors, run, run_cb, run_with_selector,
+    BacktestConfig, BacktestResult, BAll5Selector, BoardFilter, CbConfig, MarketData, SelectParams,
+    StrategyKind, DEFAULT_FACTORS,
 };
 
 const DEFAULT_INDEX: &str = "000300.SH";
@@ -31,6 +33,8 @@ fn main() {
         "backtest" => cmd_backtest(&args),
         "screen" => cmd_screen(&args),
         "walkforward" => cmd_walkforward(&args),
+        "multifactor" => cmd_multifactor(&args),
+        "cb" => cmd_cb(&args),
         "paper" => paper::cmd_paper(&args),
         "serve" => cmd_serve(&args),
         "help" | "--help" | "-h" => {
@@ -38,7 +42,7 @@ fn main() {
             Ok(())
         }
         other => Err(anyhow!(
-            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | walkforward | paper | serve）"
+            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | walkforward | multifactor | cb | paper | serve）"
         )),
     };
     if let Err(e) = res {
@@ -68,6 +72,19 @@ fn usage() {
   rustquant screen     [--data-root PATH] [--strategy lowvol] [--lookback 250]
                        [--top 10] [--date YYYY-MM-DD] [--board main|all]
                        [--min-amount 50000000]
+  rustquant multifactor [--data-root PATH] [--top 50] [--rebalance 20]
+                       [--start 2011-01-04] [--end YYYY-MM-DD] [--cash 1000000]
+                       [--min-amount 50000000] [--min-list-days 120] [--board main|all]
+                       [--exclude-st true|false] [--factors ep,cfp,bp,lowvol_250,turn20_low,chip_dev,size]
+                       [--commission 0.0003] [--commission-min 5] [--stamp 0.0005] [--slippage-bps 5]
+                       [--out report.json]
+                       B_all5 多因子（docs/all-data-strategies.md §5.3）：7 因子横截面百分位秩等权合成，
+                       财务 PIT（notice_date 次一交易日生效）+ TTM 递推，T+1 开盘成交规则同 backtest。
+  rustquant cb         [--data-root PATH] [--top 20] [--rebalance 20]
+                       [--start 2018-01-04] [--end YYYY-MM-DD] [--min-price 0] [--max-price 130]
+                       [--fee 0.0002] [--slippage-bps 5] [--out report.json]
+                       可转债低价轮动（§5.5，已按准出门槛否决，仅研究复现）：收盘价升序取 top N，
+                       每 rebalance 个交易日调仓、次日开盘先卖后买，基准 000300.SH。
   rustquant walkforward [--data-root PATH] [--train-years 3] [--test-years 1]
                        [--step-years 1] [--start-year 2014] [--top 10]
                        [--compact true|false] [--board main|all] [--min-amount 50000000]
@@ -362,14 +379,15 @@ pub fn analyze_benchmark(md: &MarketData, res: &BacktestResult) -> BenchStats {
         }
         let eq = res.equity[j];
         let bn = nav[j];
+        // 首年以初始净值（首日权益、基准 1.0）为基准，与参考实现一致包含首年。
         let sr = match last_eq {
             Some(pe) if pe > 0.0 && eq > 0.0 => Some(eq / pe - 1.0),
-            None => None,
+            None if eq > 0.0 && res.equity[0] > 0.0 => Some(eq / res.equity[0] - 1.0),
             _ => None,
         };
         let br = match last_b {
             Some(pb) if pb > 0.0 && bn.is_finite() => Some(bn / pb - 1.0),
-            None => None,
+            None if bn.is_finite() => Some(bn - 1.0),
             _ => None,
         };
         if let (Some(sr), Some(br)) = (sr, br) {
@@ -993,6 +1011,383 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let root = data_root(args)?;
     let port = opt_usize(args, "--port", 8787)? as u16;
     server::serve(root.to_string_lossy().into_owned(), port)
+}
+
+// ==================== 扩展策略：B_all5 多因子 / 可转债低价轮动 ====================
+
+fn metrics_json(m: &qcore::Metrics) -> String {
+    format!(
+        "{{\"final_equity\":{},\"total_return\":{},\"cagr\":{},\"ann_vol\":{},\"sharpe\":{},\"max_drawdown\":{},\"calmar\":{},\"total_fees\":{},\"turnover\":{},\"n_trades\":{},\"n_days\":{}}}",
+        num(m.final_equity),
+        num(m.total_return),
+        num(m.cagr),
+        num(m.ann_vol),
+        num(m.sharpe),
+        num(m.max_drawdown),
+        num(m.calmar),
+        num(m.total_fees),
+        num(m.turnover),
+        m.n_trades,
+        m.n_days
+    )
+}
+
+fn yearly_json(yearly: &[(i32, f64, f64)]) -> String {
+    let mut s = String::from("[");
+    for (i, (y, sr, br)) in yearly.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"year\":{},\"strategy\":{},\"benchmark\":{}}}",
+            y,
+            num(*sr),
+            num(*br)
+        ));
+    }
+    s.push(']');
+    s
+}
+
+fn curve_json(dates: &[Date], equity: &[f64], bench: &[f64]) -> String {
+    let mut s = String::from("\"dates\":[");
+    for (i, d) in dates.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("\"{}\"", format_date(*d)));
+    }
+    s.push_str("],\"equity\":[");
+    for (i, e) in equity.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&num(*e));
+    }
+    s.push_str("],\"benchmark_nav\":[");
+    for (i, e) in bench.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&num(*e));
+    }
+    s.push(']');
+    s
+}
+
+fn cmd_multifactor(args: &[String]) -> Result<()> {
+    let root = data_root(args)?;
+    let store = Store::new(root);
+    let end_default = latest_date(&store).unwrap_or_else(|| parse_date("2026-12-24").unwrap());
+    let start = parse_date(&opt_or(args, "--start", "2011-01-04"))
+        .ok_or_else(|| anyhow!("--start 需为 YYYY-MM-DD"))?;
+    let end = parse_date(&opt_or(args, "--end", &format_date(end_default)))
+        .ok_or_else(|| anyhow!("--end 需为 YYYY-MM-DD"))?;
+    if end < start {
+        return Err(anyhow!("--end 早于 --start"));
+    }
+    let top_k = opt_usize(args, "--top", 50)?;
+    let rebalance_days = opt_usize(args, "--rebalance", 20)?.max(1);
+    let min_amount = opt_f64(args, "--min-amount", 50_000_000.0)?;
+    let min_list_days = opt_usize(args, "--min-list-days", 120)? as i32;
+    let board = BoardFilter::parse(&opt_or(args, "--board", "main"));
+    let exclude_st = opt_or(args, "--exclude-st", "true") != "false";
+    let factors = parse_factors(&opt_or(args, "--factors", DEFAULT_FACTORS))?;
+    let cash = opt_f64(args, "--cash", 1_000_000.0)?;
+    let d = FeeConfig::default();
+    let fee = FeeConfig {
+        commission_rate: opt_f64(args, "--commission", d.commission_rate)?,
+        commission_min: opt_f64(args, "--commission-min", d.commission_min)?,
+        stamp_duty_rate: opt_f64(args, "--stamp", d.stamp_duty_rate)?,
+        slippage_bps: opt_f64(args, "--slippage-bps", d.slippage_bps)?,
+        ..d
+    };
+    let index_codes = vec![DEFAULT_INDEX.to_string()];
+    let load_start = start - 500;
+    let (md, info) = MarketData::load_with_info(&store, load_start, end, &index_codes)?;
+    println!(
+        "载入 {} 只标的、{} 个交易日，来源：{}（{}），用时 {:.2}s",
+        md.symbols.len(),
+        md.day_symbols.len(),
+        info.source,
+        info.detail,
+        info.secs
+    );
+    let t0 = Instant::now();
+    let ext = load_ext(&md, &store, start, end, rebalance_days)?;
+    println!(
+        "扩展数据：调仓日截面 {} 个、PIT 财务 {} 条，用时 {:.2}s",
+        ext.cap.len(),
+        ext.fin.iter().map(|v| v.len()).sum::<usize>(),
+        t0.elapsed().as_secs_f64()
+    );
+    let mut sel = BAll5Selector::new(ext, factors.clone());
+    let cfg = BacktestConfig {
+        start,
+        end,
+        initial_cash: cash,
+        rebalance_days,
+        select: SelectParams {
+            top_k,
+            board,
+            min_amount,
+            min_list_days,
+            exclude_st,
+        },
+        fee,
+        market_filter: None,
+        exposure: None,
+    };
+    let t1 = Instant::now();
+    let res = run_with_selector(&md, &mut sel, &cfg, None);
+    println!("回测用时 {:.2}s", t1.elapsed().as_secs_f64());
+    let bench = analyze_benchmark(&md, &res);
+    let m = &res.metrics;
+    let factor_names: Vec<&str> = factors.iter().map(|f| f.name()).collect();
+    println!("========== B_all5 多因子回测 ==========");
+    println!(
+        "策略: multifactor 因子=[{}] top={} 调仓间隔={}日 区间: {} ~ {}",
+        factor_names.join(","),
+        top_k,
+        rebalance_days,
+        format_date(start),
+        format_date(end)
+    );
+    println!("初始资金: {:.2}  期末权益: {:.2}", cash, m.final_equity);
+    println!(
+        "总收益: {:.2}%  年化(CAGR): {:.2}%  年化波动: {:.2}%",
+        m.total_return * 100.0,
+        m.cagr * 100.0,
+        m.ann_vol * 100.0
+    );
+    println!(
+        "Sharpe: {:.2}  最大回撤: {:.2}%  Calmar: {:.2}",
+        m.sharpe,
+        m.max_drawdown * 100.0,
+        m.calmar
+    );
+    println!(
+        "成交笔数: {}  总费用: {:.2}  换手(总成交/平均权益): {:.2}x",
+        m.n_trades, m.total_fees, m.turnover
+    );
+    println!(
+        "基准({}): 总收益 {:.2}%  年化 {:.2}%  最大回撤 {:.2}%  Sharpe {:.2}",
+        bench.code,
+        bench.total * 100.0,
+        bench.cagr * 100.0,
+        bench.max_dd * 100.0,
+        bench.sharpe
+    );
+    println!(
+        "超额: 总 {:.2}%  年化 {:.2}%  跟踪误差 {:.2}%  IR {:.2}  月度胜率 {:.2}%",
+        bench.excess_total * 100.0,
+        bench.excess_cagr * 100.0,
+        bench.tracking_error * 100.0,
+        bench.ir,
+        bench.monthly_win_rate * 100.0
+    );
+    if !bench.yearly.is_empty() {
+        let rows: Vec<String> = bench
+            .yearly
+            .iter()
+            .map(|(y, sr, br)| format!("{y}: 策略 {:.1}% / 基准 {:.1}%", sr * 100.0, br * 100.0))
+            .collect();
+        println!("分年度: {}", rows.join(" | "));
+    }
+
+    if let Some(out) = opt(args, "--out") {
+        let base = res
+            .equity
+            .first()
+            .copied()
+            .filter(|v| *v > 0.0)
+            .unwrap_or(1.0);
+        let nav: Vec<f64> = res.equity.iter().map(|e| e / base).collect();
+        let bnav = align_index(&md, DEFAULT_INDEX, &res.dates);
+        let mut s = String::new();
+        s.push('{');
+        s.push_str("\"ok\":true,\"strategy\":\"multifactor\",\"name\":\"B_all5 多因子\",");
+        s.push_str(&format!(
+            "\"start\":\"{}\",\"end\":\"{}\",",
+            format_date(start),
+            format_date(end)
+        ));
+        s.push_str(&format!(
+            "\"params\":{{\"top\":{},\"rebalance\":{},\"min_amount\":{},\"min_list_days\":{},\"board\":\"{}\",\"exclude_st\":{},\"factors\":[",
+            top_k,
+            rebalance_days,
+            num(min_amount),
+            min_list_days,
+            board.as_str(),
+            exclude_st
+        ));
+        for (i, f) in factor_names.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("\"{}\"", f));
+        }
+        s.push_str("]},");
+        s.push_str(&format!("\"metrics\":{},", metrics_json(m)));
+        s.push_str(&format!(
+            "\"benchmark\":{{\"code\":\"{}\",\"total_return\":{},\"cagr\":{},\"max_drawdown\":{},\"sharpe\":{}}},",
+            json_escape(&bench.code),
+            num(bench.total),
+            num(bench.cagr),
+            num(bench.max_dd),
+            num(bench.sharpe)
+        ));
+        s.push_str(&format!(
+            "\"excess_total\":{},\"excess_cagr\":{},\"tracking_error\":{},\"information_ratio\":{},\"monthly_win_rate\":{},\"trade_win_rate\":{},",
+            num(bench.excess_total),
+            num(bench.excess_cagr),
+            num(bench.tracking_error),
+            num(bench.ir),
+            num(bench.monthly_win_rate),
+            num(bench.trade_win_rate)
+        ));
+        s.push_str(&format!("\"yearly_returns\":{},", yearly_json(&bench.yearly)));
+        s.push_str(&curve_json(&res.dates, &nav, &bnav));
+        s.push(',');
+        s.push_str(&format!("\"n_days\":{},", res.dates.len()));
+        s.push_str("\"final_positions\":[");
+        for (i, (sym, q, px)) in res.final_positions.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"symbol\":\"{}\",\"qty\":{},\"last\":{}}}",
+                json_escape(sym),
+                q,
+                num(*px)
+            ));
+        }
+        s.push_str("]}");
+        fs::write(&out, s)?;
+        println!("已写出 {out}");
+    }
+    Ok(())
+}
+
+fn cmd_cb(args: &[String]) -> Result<()> {
+    let root = data_root(args)?;
+    let store = Store::new(root);
+    let end_default = latest_date(&store).unwrap_or_else(|| parse_date("2026-12-24").unwrap());
+    let start = parse_date(&opt_or(args, "--start", "2018-01-04"))
+        .ok_or_else(|| anyhow!("--start 需为 YYYY-MM-DD"))?;
+    let end = parse_date(&opt_or(args, "--end", &format_date(end_default)))
+        .ok_or_else(|| anyhow!("--end 需为 YYYY-MM-DD"))?;
+    if end < start {
+        return Err(anyhow!("--end 早于 --start"));
+    }
+    let cfg = CbConfig {
+        start,
+        end,
+        top_n: opt_usize(args, "--top", 20)?,
+        rebalance: opt_usize(args, "--rebalance", 20)?.max(1),
+        min_price: opt_f64(args, "--min-price", 0.0)?,
+        max_price: opt_f64(args, "--max-price", 130.0)?,
+        fee: opt_f64(args, "--fee", 0.0002)?,
+        slip: opt_f64(args, "--slippage-bps", 5.0)? / 10_000.0,
+    };
+    let t0 = Instant::now();
+    let r = run_cb(&store, &cfg)?;
+    println!("可转债低价轮动回测用时 {:.2}s", t0.elapsed().as_secs_f64());
+    let m = &r.metrics;
+    let cmp = compare_bench(&r.dates, &r.equity, &r.bench);
+    println!("========== 可转债低价轮动 ==========");
+    println!(
+        "策略: cb top={} 调仓间隔={}日 价格区间=[{:.0}, {:.0}] 区间: {} ~ {}",
+        cfg.top_n,
+        cfg.rebalance,
+        cfg.min_price,
+        cfg.max_price,
+        format_date(start),
+        format_date(end)
+    );
+    println!(
+        "总收益: {:.2}%  年化(CAGR): {:.2}%  年化波动: {:.2}%",
+        m.total_return * 100.0,
+        m.cagr * 100.0,
+        m.ann_vol * 100.0
+    );
+    println!(
+        "Sharpe: {:.2}  最大回撤: {:.2}%  Calmar: {:.2}",
+        m.sharpe,
+        m.max_drawdown * 100.0,
+        m.calmar
+    );
+    println!("成交笔数: {}  总费用: {:.4}", r.trades, r.fee_paid);
+    println!(
+        "基准(000300.SH): 总收益 {:.2}%  年化 {:.2}%",
+        cmp.bench_total * 100.0,
+        cmp.bench_cagr * 100.0
+    );
+    println!(
+        "超额: 总 {:.2}%  年化 {:.2}%  Beta {:.2}  Alpha(年化) {:.2}%",
+        cmp.excess_total * 100.0,
+        cmp.excess_cagr * 100.0,
+        cmp.beta,
+        cmp.alpha * 100.0
+    );
+    if !r.yearly.is_empty() {
+        let rows: Vec<String> = r
+            .yearly
+            .iter()
+            .map(|(y, sr, br)| format!("{y}: 策略 {:.1}% / 基准 {:.1}%", sr * 100.0, br * 100.0))
+            .collect();
+        println!("分年度: {}", rows.join(" | "));
+    }
+    println!("期末持仓 {} 只:", r.final_positions.len());
+    if let Some(out) = opt(args, "--out") {
+        let mut s = String::new();
+        s.push('{');
+        s.push_str("\"ok\":true,\"strategy\":\"cb\",\"name\":\"可转债低价轮动\",");
+        s.push_str(&format!(
+            "\"start\":\"{}\",\"end\":\"{}\",",
+            format_date(start),
+            format_date(end)
+        ));
+        s.push_str(&format!(
+            "\"params\":{{\"top\":{},\"rebalance\":{},\"min_price\":{},\"max_price\":{},\"fee\":{},\"slip\":{}}},",
+            cfg.top_n,
+            cfg.rebalance,
+            num(cfg.min_price),
+            num(cfg.max_price),
+            num(cfg.fee),
+            num(cfg.slip)
+        ));
+        s.push_str(&format!("\"metrics\":{},", metrics_json(m)));
+        s.push_str(&format!(
+            "\"benchmark\":{{\"code\":\"{}\",\"total_return\":{},\"cagr\":{}}},\"excess_total\":{},\"excess_cagr\":{},\"beta\":{},\"alpha\":{},",
+            DEFAULT_INDEX,
+            num(cmp.bench_total),
+            num(cmp.bench_cagr),
+            num(cmp.excess_total),
+            num(cmp.excess_cagr),
+            num(cmp.beta),
+            num(cmp.alpha)
+        ));
+        s.push_str(&format!("\"yearly_returns\":{},", yearly_json(&r.yearly)));
+        s.push_str(&curve_json(&r.dates, &r.equity, &r.bench));
+        s.push(',');
+        s.push_str("\"final_positions\":[");
+        for (i, (code, q, px)) in r.final_positions.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"code\":\"{}\",\"qty\":{},\"last\":{}}}",
+                json_escape(code),
+                num(*q),
+                num(*px)
+            ));
+        }
+        s.push_str("]}");
+        fs::write(&out, s)?;
+        println!("已写出 {out}");
+    }
+    Ok(())
 }
 
 fn cmd_walkforward(args: &[String]) -> Result<()> {
