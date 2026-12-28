@@ -338,3 +338,91 @@ fn stopped_and_archived_pools_do_not_run_and_archive_keeps_history() {
     assert_eq!(p.day_index, 0);
     let _ = std::fs::remove_file(&db);
 }
+
+/// 带复权事件的合成行情：tday(7) 起因子 1.0 → 1.25（除权日原始价按 1/1.25 下调，前复权价连续）。
+/// 事件表恒为全量（与修复后的 `load_from_db` / `load_parquet` 口径一致），窗口只到 tday(upto)。
+fn build_md_adj(upto: usize) -> MarketData {
+    let mut md = build_md(upto + 1);
+    for i in 0..SYMS.len() {
+        let s = md.series[i].as_mut().unwrap();
+        let n = s.dates.len();
+        for k in 0..n {
+            if s.dates[k] >= tday(7) {
+                s.open[k] *= 0.8;
+                s.high[k] *= 0.8;
+                s.low[k] *= 0.8;
+                s.close[k] *= 0.8;
+                s.adj_open[k] *= 0.8;
+                s.adj_close[k] *= 0.8;
+            }
+        }
+    }
+    for id in 0..SYMS.len() as u32 {
+        md.adj.insert(id, vec![(base(), 1.0), (tday(7), 1.25)]);
+    }
+    md.fill_adj_prices();
+    md
+}
+
+/// t42 回归：含复权事件时「一次跑完」与「分段续跑（第一段窗口末日在除权日之前）」必须逐日一致。
+/// 旧实现以「窗口末日因子」为锚点：第一段窗口末日 tday(6) 因子 1.0、第二段窗口末日因子 1.25
+/// → 同一根 bar 的复权价整体缩放 0.8 → 断点次日假跳、净值与一次跑完不一致。
+#[test]
+fn oneshot_equals_resumed_run_with_adj_events() {
+    let c = cfg(tday(3));
+    let nav = |s: &PaperStore, id: &str| -> Vec<(String, f64, f64, f64)> {
+        s.nav_rows(id)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.trade_date, n.nav, n.equity, n.cash))
+            .collect()
+    };
+    let tr = |s: &PaperStore, id: &str| -> Vec<(String, String, String, i64, f64)> {
+        s.trades(id, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.trade_date, t.symbol, t.side, t.qty, t.price))
+            .collect()
+    };
+
+    // 一次跑完：D3..D11
+    let db1 = tmp_db("adj_oneshot");
+    let s1 = PaperStore::open(&db1).unwrap();
+    let p1 = create_pool(&s1, &c).unwrap();
+    let r1 = run_with_md(&s1, &req(&p1.pool_id), &build_md_adj(11), "合成行情", 0.0).unwrap();
+    assert_eq!(r1.reports[0].days_processed, 9, "{}", r1.reports[0].message);
+
+    // 分段续跑：先到 D6（窗口末日因子仍是 1.0，除权事件在 D7），再到 D11
+    let db2 = tmp_db("adj_resume");
+    let s2 = PaperStore::open(&db2).unwrap();
+    let p2 = create_pool(&s2, &c).unwrap();
+    let ra = run_with_md(&s2, &req(&p2.pool_id), &build_md_adj(6), "合成行情", 0.0).unwrap();
+    assert_eq!(ra.reports[0].days_processed, 4, "{}", ra.reports[0].message);
+    let rb = run_with_md(&s2, &req(&p2.pool_id), &build_md_adj(11), "合成行情", 0.0).unwrap();
+    assert_eq!(rb.reports[0].days_processed, 5, "{}", rb.reports[0].message);
+
+    let n1 = nav(&s1, &p1.pool_id);
+    let n2 = nav(&s2, &p2.pool_id);
+    assert_eq!(n1.len(), 9);
+    assert_eq!(n2.len(), 9);
+    for (a, b) in n1.iter().zip(&n2) {
+        assert_eq!(a.0, b.0);
+        assert!((a.1 - b.1).abs() < 1e-12, "{} nav {} vs {}", a.0, a.1, b.1);
+        assert!((a.2 - b.2).abs() < 1e-12, "{} equity {} vs {}", a.0, a.2, b.2);
+        assert!((a.3 - b.3).abs() < 1e-9, "{} cash {} vs {}", a.0, a.3, b.3);
+    }
+    let t1 = tr(&s1, &p1.pool_id);
+    let t2 = tr(&s2, &p2.pool_id);
+    assert_eq!(t1.len(), t2.len());
+    assert_eq!(t1, t2);
+    // 断点前后都有成交，确保测试真的跨过了除权日
+    let d8 = format_date(tday(8));
+    assert!(t1.iter().any(|t| t.0.as_str() < d8.as_str()), "断点前应有成交: {t1:?}");
+    assert!(t1.iter().any(|t| t.0.as_str() >= d8.as_str()), "断点后应有成交: {t1:?}");
+    // 除权日 D6→D7 的前复权价连续：断点次日净值变化在单日涨跌停内（合成行情最大 |涨跌| < 10%）
+    let i7 = n1.iter().position(|r| r.0 == format_date(tday(7))).unwrap();
+    let r = n1[i7].1 / n1[i7 - 1].1 - 1.0;
+    assert!(r.abs() < 0.10, "断点次日净值跳变 {:.2}%", r * 100.0);
+    let _ = std::fs::remove_file(&db1);
+    let _ = std::fs::remove_file(&db2);
+}

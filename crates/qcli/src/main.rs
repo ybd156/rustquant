@@ -498,6 +498,14 @@ pub(crate) fn opt(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+/// 同一选项重复出现时按出现顺序收集全部取值（如 `--pool a --pool b`）。
+pub(crate) fn opt_all(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
 fn opt_or(args: &[String], name: &str, default: &str) -> String {
     opt(args, name).unwrap_or_else(|| default.to_string())
 }

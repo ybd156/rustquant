@@ -15,6 +15,11 @@ use crate::opt;
 
 pub fn cmd_paper(args: &[String]) -> Result<()> {
     let sub = args.get(2).map(String::as_str).unwrap_or("list");
+    // `--help` / `-h` 出现在任意位置都只打印帮助：不能落到 create/run 等子命令去做真实操作。
+    if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        print_paper_help();
+        return Ok(());
+    }
     match sub {
         "list" | "ls" => cmd_list(args),
         "create" | "new" => cmd_create(args),
@@ -262,12 +267,21 @@ fn cmd_create(args: &[String]) -> Result<()> {
 fn cmd_run(args: &[String]) -> Result<()> {
     let store = open_store(args)?;
     let req = RunRequest {
-        pool_ids: opt(args, "--pool").map(|p| {
-            p.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        }),
+        pool_ids: {
+            // `--pool` 可重复给出（`--pool pool-001 --pool pool-002`），每个值也可逗号分隔
+            let vals = crate::opt_all(args, "--pool");
+            if vals.is_empty() {
+                None
+            } else {
+                Some(
+                    vals.iter()
+                        .flat_map(|p| p.split(','))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                )
+            }
+        },
         end: match opt(args, "--end").or_else(|| opt(args, "--as-of")) {
             Some(v) => Some(
                 qcore::parse_date(&v).ok_or_else(|| anyhow!("--end 需为 YYYY-MM-DD: {v}"))?,

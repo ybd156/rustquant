@@ -1824,6 +1824,16 @@ impl Db {
         Ok(out)
     }
 
+    /// 全部复权因子事件（不按回测 `end` 截断）：`(sym, date, factor)` 按日期升序。
+    ///
+    /// 前复权锚点取「数据最新因子」，因此必须载入完整事件表；若按 `end` 截断，
+    /// 窗口末日一变锚点就跟着变，同一根 bar 的复权价尺度会随回测区间漂移
+    /// （分段续跑与一次跑完结果不一致、断点处假跳）。
+    pub fn adj_all(&self) -> Result<DbAdj> {
+        // 2200-01-01 之后的日期不会出现在数据里；走同一套查询，避免再写一份 SQL。
+        self.adj_upto(qcore::days_from_civil(2200, 1, 1))
+    }
+
     pub fn index_range(&self, code: &str, start: Date, end: Date) -> Result<Vec<(Date, f64)>> {
         let mut out = Vec::new();
         for (_logical, part, _key) in self.shard_parts("index_daily")? {

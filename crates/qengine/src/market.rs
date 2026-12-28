@@ -490,8 +490,8 @@ impl MarketData {
             }
         }
 
-        // 6) 复权因子（事件表，截至 end）
-        let adj = db.adj_upto(end)?;
+        // 6) 复权因子（事件表，全量；前复权锚点取数据最新因子，不随 end 截断）
+        let adj = db.adj_all()?;
         for i in 0..adj.sym.len() {
             if let Some(id) = local_of(adj.sym[i]) {
                 md.adj
@@ -519,8 +519,13 @@ impl MarketData {
         Ok(md)
     }
 
-    fn fill_adj_prices(&mut self) {
-        // 前复权价：k = factor(date) / factor(最后一根 bar)
+    /// 前复权价：`k = factor(date) / factor_ref`，`factor_ref` 取该标的**全部已载入复权事件
+    /// 的最新因子**（= 数据最新交易日的因子），与回测区间 `[start, end]` 无关。
+    ///
+    /// 因此同一根 bar 在任意窗口、任意分段下的复权价一致（一次跑完 == 分段续跑）。
+    /// 调用方须载入全量复权事件（`load_from_db` / `load_parquet` 已保证）；若只载到 `end`，
+    /// 锚点会随窗口滚动，续跑时已成交持仓被换尺度估值 → 断点假跳。
+    pub fn fill_adj_prices(&mut self) {
         let mut adj_px: Vec<Option<(Vec<f64>, Vec<f64>)>> = Vec::with_capacity(self.series.len());
         for (id, ser) in self.series.iter().enumerate() {
             let Some(s) = ser else {
@@ -532,12 +537,18 @@ impl MarketData {
                 adj_px.push(None);
                 continue;
             }
-            let last_f = self.factor_at(id as u32, s.dates[n - 1]);
+            let anchor = self
+                .adj
+                .get(&(id as u32))
+                .and_then(|v| v.last())
+                .map(|x| x.1)
+                .filter(|f| *f > 0.0)
+                .unwrap_or(1.0);
             let mut ao = Vec::with_capacity(n);
             let mut ac = Vec::with_capacity(n);
             for i in 0..n {
                 let f = self.factor_at(id as u32, s.dates[i]);
-                let k = if last_f > 0.0 { f / last_f } else { 1.0 };
+                let k = f / anchor;
                 ao.push(s.open[i] * k);
                 ac.push(s.close[i] * k);
             }
@@ -679,8 +690,9 @@ impl MarketData {
             }
         }
 
-        // 6) 复权因子（2011 起全量，事件表，按 asof 取最近一次）
-        for year in 2011..=end_year {
+        // 6) 复权因子（全量事件：锚点取数据最新因子，不能只载到 end；按 asof 取最近一次）
+        let last_year = store.daily_years().into_iter().max().unwrap_or(end_year);
+        for year in 2011..=last_year.max(end_year) {
             let file = format!("stock/adj_factor/{year}.parquet");
             if !store.has(&file) {
                 continue;
