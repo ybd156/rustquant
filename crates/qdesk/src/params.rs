@@ -222,6 +222,8 @@ pub enum Job {
     DbRefresh,
     DbSync { all: bool },
     DbAutoCore,
+    /// 虚拟资金池：刷新 / 执行 / 自动检查 / 池管理操作。
+    Paper(crate::paper::PaperJob),
 }
 
 pub enum Msg {
@@ -231,6 +233,7 @@ pub enum Msg {
     WalkForward(Result<WfOutcome, String>),
     DbProgress(String),
     Db(Result<DbOutcome, String>),
+    Paper(Result<crate::paper::PaperOutcome, String>),
 }
 
 /// 滚动验证（预测 → 验证 → 改进）结果：账本 + 本次推进日志。
@@ -263,6 +266,7 @@ pub fn spawn_worker(root: String, ctx: egui::Context) -> (Sender<Job>, Receiver<
                 Job::DbRefresh => Msg::Db(do_db_refresh(&store)),
                 Job::DbSync { all } => Msg::Db(do_db_sync(&store, all, &msg_tx, &ctx)),
                 Job::DbAutoCore => Msg::Db(do_db_auto_core(&store, &msg_tx, &ctx)),
+                Job::Paper(pj) => Msg::Paper(do_paper(pj, &root)),
             };
             if msg_tx.send(msg).is_err() {
                 break;
@@ -938,4 +942,187 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
         cached,
         load_secs,
     })
+}
+
+// ==================== 虚拟资金池后台任务 ====================
+
+/// 虚拟资金池后台任务：全部走 `qpaper` 的 DuckDB 账本（`.cache/paper.duckdb`），
+/// 行情用本地快照 / DuckDB 分片库缓存（`open_data_store_at` → `load_snapshot_or_db`，不回退 Parquet）。
+fn do_paper(job: crate::paper::PaperJob, root: &str) -> Result<crate::paper::PaperOutcome, String> {
+    use crate::paper::{PaperJob, PaperOp, PaperOutcome};
+    use qpaper::{
+        create_pool, latest_data_date_at, pools_needing_run, restore_pool, run_pools_at,
+        update_pool_config, PaperStore, RunRequest,
+    };
+    use std::path::Path;
+
+    let t0 = Instant::now();
+    let store = PaperStore::open_default().map_err(|e| format!("打开虚拟资金池账本失败: {e:#}"))?;
+    let data_root = if root.trim().is_empty() {
+        None
+    } else {
+        Some(Path::new(root))
+    };
+    let mut out = PaperOutcome {
+        db_path: store.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut want_pool = String::new();
+
+    match job {
+        PaperJob::Refresh { pool_id } => {
+            want_pool = pool_id;
+            out.message = "已刷新（账本只追加，不重写历史）".into();
+        }
+        PaperJob::Run { pool_ids, pool_id } => {
+            let req = RunRequest {
+                pool_ids,
+                end: None,
+            };
+            let rep = run_pools_at(&store, &req, data_root)
+                .map_err(|e| format!("执行虚拟调仓失败: {e:#}"))?;
+            paper_absorb(&rep, &mut out);
+            out.message = if let Some(reason) = &rep.skipped_reason {
+                format!("未执行：{reason}")
+            } else if out.ran {
+                format!(
+                    "已执行 {} 个池 · 推进到 {} · 数据源 {} · 行情载入 {:.2}s · 执行 {:.2}s",
+                    rep.reports.len(),
+                    rep.latest_data_date,
+                    rep.data_source,
+                    rep.load_secs,
+                    rep.run_secs
+                )
+            } else {
+                format!(
+                    "已是最新（{}），无新交易日可推进（幂等，不重复下单）",
+                    rep.latest_data_date
+                )
+            };
+            want_pool = pool_id;
+        }
+        PaperJob::Auto { pool_id } => {
+            let latest = latest_data_date_at(data_root)
+                .map_err(|e| format!("读取最新交易日失败: {e:#}"))?;
+            let need = pools_needing_run(&store, latest)
+                .map_err(|e| format!("检查待推进资金池失败: {e:#}"))?;
+            let latest_s = qcore::format_date(latest);
+            out.latest_data_date = latest_s.clone();
+            if need.is_empty() {
+                out.message = format!("自动检查：运行中的池均已推进到 {latest_s}");
+            } else {
+                let ids: Vec<String> = need.iter().map(|p| p.pool_id.clone()).collect();
+                let req = RunRequest {
+                    pool_ids: Some(ids.clone()),
+                    end: None,
+                };
+                let rep = run_pools_at(&store, &req, data_root)
+                    .map_err(|e| format!("自动执行虚拟调仓失败: {e:#}"))?;
+                paper_absorb(&rep, &mut out);
+                out.message = format!(
+                    "自动执行 {} 个池（{}）· 最新交易日 {} · 数据源 {} · 行情载入 {:.2}s · 执行 {:.2}s",
+                    ids.len(),
+                    ids.join("、"),
+                    rep.latest_data_date,
+                    rep.data_source,
+                    rep.load_secs,
+                    rep.run_secs
+                );
+            }
+            want_pool = pool_id;
+        }
+        PaperJob::Op { op, pool_id } => {
+            let res: Result<String, String> = match op {
+                PaperOp::Create(cfg) => create_pool(&store, &cfg)
+                    .map(|p| {
+                        want_pool = p.pool_id.clone();
+                        format!(
+                            "已创建资金池 {}（{}）· 初始资金 {} 元",
+                            p.pool_id,
+                            p.config.name,
+                            crate::theme::fmt_yuan(p.config.initial_capital)
+                        )
+                    })
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Edit { pool_id, cfg } => update_pool_config(&store, &pool_id, &cfg)
+                    .map(|p| format!("已更新资金池 {}（{}）", p.pool_id, p.config.name))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Start => qpaper::start_pool(&store, &pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已启动（数据更新后自动调仓）"))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Stop => qpaper::stop_pool(&store, &pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已停止"))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Archive => qpaper::archive_pool(&store, &pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已归档（历史账本保留）"))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Restore => restore_pool(&store, &pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已恢复为已停止"))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Reset => qpaper::reset_pool(&store, &pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已重置（账本清空，现金恢复初始资金）"))
+                    .map_err(|e| format!("{e:#}")),
+                PaperOp::Delete => store
+                    .delete_pool(&pool_id)
+                    .map(|_| format!("资金池 {pool_id} 已删除"))
+                    .map_err(|e| format!("{e:#}")),
+            };
+            out.message = res?;
+            if want_pool.is_empty() {
+                want_pool = pool_id;
+            }
+        }
+    }
+
+    out.summaries = store
+        .list_summaries()
+        .map_err(|e| format!("读取资金池列表失败: {e:#}"))?;
+    if want_pool.is_empty() || !out.summaries.iter().any(|s| s.pool.pool_id == want_pool) {
+        want_pool = out
+            .summaries
+            .first()
+            .map(|s| s.pool.pool_id.clone())
+            .unwrap_or_default();
+    }
+    out.selected = want_pool.clone();
+    if !want_pool.is_empty() {
+        out.detail = store
+            .detail(&want_pool)
+            .map_err(|e| format!("读取资金池详情失败: {e:#}"))?;
+    }
+    out.secs = t0.elapsed().as_secs_f64();
+    Ok(out)
+}
+
+/// 把批量执行结果写入回传结构：数据源 / 耗时 / 逐池明细行 + 日志。
+fn paper_absorb(rep: &qpaper::BatchReport, out: &mut crate::paper::PaperOutcome) {
+    out.data_source = rep.data_source.clone();
+    out.load_secs = rep.load_secs;
+    out.latest_data_date = rep.latest_data_date.clone();
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "数据源 {} · 最新交易日 {} · 行情载入 {:.2}s · 执行 {:.2}s",
+        rep.data_source, rep.latest_data_date, rep.load_secs, rep.run_secs
+    ));
+    for r in &rep.reports {
+        lines.push(format!(
+            "[{}] {} · 推进 {} 日（{} → {}）· 委托 {} / 成交 {} / 未成交 {} · 净值 {:.4} · 收益 {:+.2}% · {}",
+            r.pool_id,
+            r.name,
+            r.days_processed,
+            if r.from_date.is_empty() { "-" } else { &r.from_date },
+            if r.to_date.is_empty() { "-" } else { &r.to_date },
+            r.n_orders,
+            r.n_filled,
+            r.n_rejected,
+            r.nav,
+            r.total_return * 100.0,
+            r.message
+        ));
+        out.ran = out.ran || r.days_processed > 0;
+    }
+    for l in &rep.logs {
+        lines.push(l.clone());
+    }
+    out.logs = lines;
 }

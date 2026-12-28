@@ -1,0 +1,484 @@
+//! `rustquant paper` —— 虚拟资金池 CLI（桌面端「虚拟资金池」页为主，这里保留同能力的命令行入口）。
+//!
+//! 子命令：list / create / run / show / start / stop / archive / restore / reset / edit / delete
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use qpaper::{
+    archive_pool, create_pool, reset_pool, restore_pool, run_pools_at, start_pool, stop_pool,
+    update_pool_config, PaperStore, PoolConfig, PoolSummary, RunRequest,
+};
+
+use crate::opt;
+
+pub fn cmd_paper(args: &[String]) -> Result<()> {
+    let sub = args.get(2).map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" | "ls" => cmd_list(args),
+        "create" | "new" => cmd_create(args),
+        "run" | "exec" => cmd_run(args),
+        "show" | "detail" => cmd_show(args),
+        "start" => cmd_set_status(args, "start"),
+        "stop" => cmd_set_status(args, "stop"),
+        "archive" => cmd_set_status(args, "archive"),
+        "restore" => cmd_set_status(args, "restore"),
+        "reset" => cmd_reset(args),
+        "edit" => cmd_edit(args),
+        "delete" | "rm" => cmd_delete(args),
+        "help" | "--help" | "-h" => {
+            print_paper_help();
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "未知 paper 子命令: {other}（可用: list | create | run | show | start | stop | archive | restore | reset | edit | delete）"
+        )),
+    }
+}
+
+pub fn print_paper_help() {
+    println!(
+        r#"虚拟资金池（每个策略实例一个独立资金池 + 自动虚拟交易，只追加账本）
+
+用法:
+  rustquant paper [list]   [--db PATH]                                 列出全部资金池（状态/初始资金/总资产/收益率/今日盈亏）
+  rustquant paper create   [--db PATH] --name NAME --strategy lowvol|microcap|momentum|reversal
+                           [--lookback 250] [--top 10] [--rebalance 10]
+                           [--capital 1000000] [--start YYYY-MM-DD]
+                           [--market-filter 000300.SH:20] [--board main|all]
+                           [--min-amount 50000000] [--min-list-days 120] [--exclude-st true|false]
+                           [--universe 600000.SH,600036.SH]   自选股票池（逗号分隔，留空=全市场按 board）
+                           [--commission 0.0003] [--commission-min 5] [--stamp 0.0005]
+                           [--transfer 0.00001] [--slippage-bps 5]
+  rustquant paper run      [--db PATH] [--pool pool-001[,pool-002]] [--end YYYY-MM-DD] [--data-root PATH] [--json true|false]
+                           把池推进到最新交易日（调仓日收盘选股→次日开盘撮合；同一交易日只执行一次）
+  rustquant paper show     [--db PATH] --pool POOL [--nav 10] [--orders 15] [--trades 15] [--json true|false]
+  rustquant paper edit     [--db PATH] --pool POOL [同 create 的参数，只改给出的项]
+  rustquant paper start|stop|archive|restore|reset|delete [--db PATH] --pool POOL
+
+说明:
+  - 账本存 DuckDB 文件（默认 <数据根>/.cache/paper.duckdb，可用 --db 指定）；表：
+    paper_pools / paper_signals / paper_orders / paper_trades / paper_positions / paper_nav / paper_runs。
+  - 调仓日（起始日起第 di % rebalance == 0 个交易日）收盘用截至当日的数据选股 → 生成委托 → 次日开盘成交；
+    涨停不买、跌停不卖、停牌不成交；T+1；买入 100 股整数倍；佣金/最低佣金/印花税/过户费/滑点按池参数。
+  - 同一交易日只执行一次（paper_runs 主键 pool_id+trade_date，整日单事务）；已发生记录不可改写。
+  - 行情只从本地缓存（快照 / DuckDB 分片库）载入，不回退 Parquet 直读；执行日志记录数据源与耗时。
+  - edit：已有交易记录后起始日期与初始资金锁定（需 reset 或新建）；reset 清空该池账本并恢复初始资金；
+    archive 保留历史并停止执行；delete 只允许删除没有账本记录的池。"#
+    );
+}
+
+fn open_store(args: &[String]) -> Result<PaperStore> {
+    match opt(args, "--db") {
+        Some(p) => PaperStore::open(Path::new(&p)),
+        None => PaperStore::open_default(),
+    }
+}
+
+fn root_opt(args: &[String]) -> Option<PathBuf> {
+    opt(args, "--data-root").map(PathBuf::from)
+}
+
+fn need_pool(args: &[String]) -> Result<String> {
+    opt(args, "--pool").ok_or_else(|| anyhow!("缺少 --pool <pool-001>（可先 `rustquant paper list` 查看）"))
+}
+
+fn opt_bool(args: &[String], name: &str, default: bool) -> Result<bool> {
+    match opt(args, name) {
+        None => Ok(default),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "y" | "on" => Ok(true),
+            "false" | "0" | "no" | "n" | "off" => Ok(false),
+            other => Err(anyhow!("参数 {name} 需为 true|false: {other}")),
+        },
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(args: &[String], name: &str, cur: T) -> Result<T> {
+    match opt(args, name) {
+        None => Ok(cur),
+        Some(v) => v
+            .replace(',', "")
+            .parse::<T>()
+            .map_err(|_| anyhow!("参数 {name} 不是有效数字: {v}")),
+    }
+}
+
+/// 把命令行里给出的参数覆盖到 `base` 配置上（未给出的保持原值）。
+fn apply_args(mut c: PoolConfig, args: &[String]) -> Result<PoolConfig> {
+    if let Some(v) = opt(args, "--name") {
+        c.name = v;
+    }
+    if let Some(v) = opt(args, "--strategy") {
+        c.strategy = v;
+    }
+    c.lookback = parse_num(args, "--lookback", c.lookback)?;
+    c.top = parse_num(args, "--top", c.top)?;
+    c.rebalance = parse_num(args, "--rebalance", c.rebalance)?;
+    if let Some(v) = opt(args, "--market-filter") {
+        c.market_filter = v;
+    }
+    if let Some(v) = opt(args, "--board") {
+        c.board = v;
+    }
+    c.min_amount = parse_num(args, "--min-amount", c.min_amount)?;
+    c.min_list_days = parse_num(args, "--min-list-days", c.min_list_days)?;
+    c.exclude_st = opt_bool(args, "--exclude-st", c.exclude_st)?;
+    if let Some(v) = opt(args, "--universe") {
+        c.universe_codes = v
+            .split(|ch: char| ch == ',' || ch == ';' || ch == ' ' || ch == '，')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    c.commission_rate = parse_num(args, "--commission", c.commission_rate)?;
+    c.commission_min = parse_num(args, "--commission-min", c.commission_min)?;
+    c.stamp_duty_rate = parse_num(args, "--stamp", c.stamp_duty_rate)?;
+    c.transfer_fee_rate = parse_num(args, "--transfer", c.transfer_fee_rate)?;
+    c.slippage_bps = parse_num(args, "--slippage-bps", c.slippage_bps)?;
+    c.initial_capital = parse_num(args, "--capital", c.initial_capital)?;
+    if let Some(v) = opt(args, "--start") {
+        if qcore::parse_date(&v).is_none() {
+            return Err(anyhow!("--start 需为 YYYY-MM-DD: {v}"));
+        }
+        c.start_date = v;
+    }
+    Ok(c)
+}
+
+fn status_cn(s: &str) -> &str {
+    match s {
+        "running" => "运行中",
+        "stopped" => "已停止",
+        "archived" => "已归档",
+        _ => s,
+    }
+}
+
+fn strategy_desc(c: &PoolConfig) -> String {
+    let mut s = format!(
+        "{}(lookback={}, top={}, rebalance={}",
+        c.strategy, c.lookback, c.top, c.rebalance
+    );
+    if !c.market_filter.is_empty() {
+        s.push_str(&format!(", 择时={}", c.market_filter));
+    }
+    if c.universe_codes.is_empty() {
+        s.push_str(&format!(", 股票池=全市场({})", c.board));
+    } else {
+        s.push_str(&format!(", 股票池=自选{}只", c.universe_codes.len()));
+    }
+    s.push_str(&format!(", 最小日均成交额={:.0}万", c.min_amount / 1e4));
+    if !c.exclude_st {
+        s.push_str(", 含ST");
+    }
+    s.push_str(&format!(
+        ", 佣金{}/最低{:.0}元/印花税{}/过户费{}/滑点{}bp)",
+        c.commission_rate, c.commission_min, c.stamp_duty_rate, c.transfer_fee_rate, c.slippage_bps
+    ));
+    s
+}
+
+fn print_summary(s: &PoolSummary) {
+    let p = &s.pool;
+    println!(
+        "[{}] {} · {}",
+        p.pool_id,
+        p.config.name,
+        status_cn(&p.status)
+    );
+    println!("  策略 {}", strategy_desc(&p.config));
+    println!(
+        "  初始资金 {:.2} | 现金 {:.2} | 总资产 {:.2} | 净值 {:.4} | 收益率 {:+.2}% | 今日盈亏 {:+.2} | 较沪深300 {:+.2}%",
+        p.config.initial_capital,
+        p.cash,
+        s.total_equity,
+        s.nav,
+        s.total_return * 100.0,
+        s.today_pnl,
+        s.excess_return * 100.0
+    );
+    println!(
+        "  起始 {} | 最新净值日 {} | 持仓 {} 只 | 账本 委托 {} / 成交 {} / 净值 {} 天",
+        p.config.start_date,
+        if s.latest_nav_date.is_empty() { "-" } else { &s.latest_nav_date },
+        s.n_positions,
+        s.n_orders,
+        s.n_trades,
+        s.n_nav
+    );
+}
+
+fn cmd_list(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let sums = store.list_summaries()?;
+    println!("账本数据库: {}", store.path().display());
+    if sums.is_empty() {
+        println!(
+            "暂无资金池。新建示例: rustquant paper create --name 低波核心 --strategy lowvol --lookback 250 --top 10 --rebalance 10 --capital 1000000 --start 2024-01-02"
+        );
+        return Ok(());
+    }
+    println!("共 {} 个资金池", sums.len());
+    for s in &sums {
+        print_summary(s);
+    }
+    Ok(())
+}
+
+fn cmd_create(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let mut base = PoolConfig::default();
+    if opt(args, "--start").is_none() {
+        base.start_date = qpaper::default_start_date();
+    }
+    if opt(args, "--name").is_none() {
+        base.name = "虚拟资金池".to_string();
+    }
+    let cfg = apply_args(base, args)?;
+    let pool = create_pool(&store, &cfg)?;
+    println!("已创建资金池 {}（{}）", pool.pool_id, pool.config.name);
+    println!("  策略 {}", strategy_desc(&pool.config));
+    println!(
+        "  初始资金 {:.2} | 起始 {} | 状态 {}",
+        pool.config.initial_capital,
+        pool.config.start_date,
+        status_cn(&pool.status)
+    );
+    println!("  账本数据库: {}", store.path().display());
+    println!("下一步: rustquant paper run --pool {}", pool.pool_id);
+    Ok(())
+}
+
+fn cmd_run(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let req = RunRequest {
+        pool_ids: opt(args, "--pool").map(|p| {
+            p.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }),
+        end: match opt(args, "--end").or_else(|| opt(args, "--as-of")) {
+            Some(v) => Some(
+                qcore::parse_date(&v).ok_or_else(|| anyhow!("--end 需为 YYYY-MM-DD: {v}"))?,
+            ),
+            None => None,
+        },
+    };
+    let root = root_opt(args);
+    let rep = run_pools_at(&store, &req, root.as_deref())?;
+    if opt_bool(args, "--json", false)? {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
+    println!("数据源: {}", rep.data_source);
+    if !rep.latest_data_date.is_empty() {
+        println!(
+            "最新交易日: {} | 行情载入 {:.2}s | 执行 {:.2}s",
+            rep.latest_data_date, rep.load_secs, rep.run_secs
+        );
+    }
+    if let Some(reason) = &rep.skipped_reason {
+        println!("未执行: {reason}");
+    }
+    if rep.reports.is_empty() {
+        if let Some(reason) = &rep.skipped_reason {
+            println!("（{reason}）");
+        } else {
+            println!("没有需要执行的资金池（运行中的池均已推进到最新交易日）。");
+        }
+    }
+    for r in &rep.reports {
+        println!("[{}] {} · {}", r.pool_id, r.name, r.strategy);
+        if r.days_processed > 0 {
+            println!(
+                "  推进 {} 个交易日（{} → {}）| 委托 {} | 成交 {} | 未成交 {}",
+                r.days_processed, r.from_date, r.to_date, r.n_orders, r.n_filled, r.n_rejected
+            );
+        } else {
+            println!("  未推进新交易日");
+        }
+        println!(
+            "  净值 {:.4} | 总资产 {:.2} | 现金 {:.2} | 收益率 {:+.2}% | 今日盈亏 {:+.2} | 最新 {}",
+            r.nav,
+            r.equity,
+            r.cash,
+            r.total_return * 100.0,
+            r.today_pnl,
+            if r.latest_date.is_empty() { "-" } else { &r.latest_date }
+        );
+        if !r.message.is_empty() {
+            println!("  说明: {}", r.message);
+        }
+        for l in &r.logs {
+            println!("  · {l}");
+        }
+    }
+    for l in &rep.logs {
+        println!("· {l}");
+    }
+    Ok(())
+}
+
+fn cmd_show(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let id = need_pool(args)?;
+    let Some(d) = store.detail(&id)? else {
+        return Err(anyhow!("资金池不存在: {id}"));
+    };
+    if opt_bool(args, "--json", false)? {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+        return Ok(());
+    }
+    let nav_n = parse_num::<usize>(args, "--nav", 10)?;
+    let orders_n = parse_num::<usize>(args, "--orders", 15)?;
+    let trades_n = parse_num::<usize>(args, "--trades", 15)?;
+
+    print_summary(&d.summary);
+    let c = &d.summary.pool.config;
+    println!(
+        "  参数 起始 {} | 初始资金 {:.2} | 最小上市天数 {} | 基准 000300.SH",
+        c.start_date, c.initial_capital, c.min_list_days
+    );
+
+    if nav_n > 0 && !d.nav.is_empty() {
+        println!("\n净值（最近 {} 天，共 {} 天）:", nav_n.min(d.nav.len()), d.nav.len());
+        println!("  日期          净值     基准净值   总资产        现金        持仓市值      日盈亏");
+        let start = d.nav.len().saturating_sub(nav_n);
+        for n in &d.nav[start..] {
+            println!(
+                "  {}  {:.4}  {:.4}  {:>12.2}  {:>12.2}  {:>12.2}  {:>+10.2}",
+                n.trade_date, n.nav, n.bench_nav, n.equity, n.cash, n.market_value, n.daily_pnl
+            );
+        }
+    }
+
+    println!("\n当前持仓（{} 只）:", d.positions.len());
+    if d.positions.is_empty() {
+        println!("  （空仓）");
+    } else {
+        println!("  代码          数量    可卖    成本      现价      市值          浮盈");
+        for p in &d.positions {
+            println!(
+                "  {:<12} {:>6}  {:>6}  {:>7.3}  {:>7.3}  {:>11.2}  {:>+10.2}",
+                p.symbol, p.qty, p.available, p.avg_cost, p.last_price, p.market_value, p.unrealized_pnl
+            );
+        }
+    }
+
+    if !d.signals.is_empty() {
+        println!("\n最新信号（{}）:", d.signals[0].signal_date);
+        for s in &d.signals {
+            println!(
+                "  #{} {} 得分 {:.4} 权重 {:.4} 收盘 {:.2}",
+                s.rank_no, s.symbol, s.score, s.weight, s.close_price
+            );
+        }
+    }
+
+    if orders_n > 0 && !d.orders.is_empty() {
+        println!("\n委托流水（最新 {} / 共 {}）:", orders_n.min(d.orders.len()), d.summary.n_orders);
+        for o in d.orders.iter().take(orders_n) {
+            println!(
+                "  {} {} {} {} 股 @参考 {:.2} · {}",
+                o.signal_date, o.order_id, o.side, o.qty, o.ref_price, o.reason
+            );
+        }
+    }
+
+    if trades_n > 0 && !d.trades.is_empty() {
+        println!("\n成交流水（最新 {} / 共 {}）:", trades_n.min(d.trades.len()), d.summary.n_trades);
+        for t in d.trades.iter().take(trades_n) {
+            println!(
+                "  {} {} {} {} {} 股 @ {:.3} 金额 {:.2} 费用 {:.2} · {} {}",
+                t.trade_date, t.trade_id, t.side, t.symbol, t.qty, t.price, t.amount, t.fee, t.status, t.note
+            );
+        }
+    }
+
+    if !d.runs.is_empty() {
+        println!("\n执行记录（最新 {} 条）:", d.runs.len().min(8));
+        for r in d.runs.iter().take(8) {
+            println!(
+                "  {} 信号 {}→{} 委托{} 成交{} 未成交{} 净值{:.4} 权益{:.2} {:.3}s",
+                r.trade_date,
+                if r.executed_signal_date.is_empty() { "-" } else { &r.executed_signal_date },
+                if r.new_signal_date.is_empty() { "-" } else { &r.new_signal_date },
+                r.n_orders,
+                r.n_filled,
+                r.n_rejected,
+                r.nav,
+                r.equity,
+                r.secs
+            );
+        }
+    }
+    println!("\n账本数据库: {}", store.path().display());
+    Ok(())
+}
+
+fn cmd_set_status(args: &[String], action: &str) -> Result<()> {
+    let store = open_store(args)?;
+    let id = need_pool(args)?;
+    match action {
+        "start" => start_pool(&store, &id)?,
+        "stop" => stop_pool(&store, &id)?,
+        "archive" => archive_pool(&store, &id)?,
+        "restore" => restore_pool(&store, &id)?,
+        _ => unreachable!(),
+    }
+    let p = store.get_pool(&id)?.ok_or_else(|| anyhow!("资金池不存在: {id}"))?;
+    println!(
+        "资金池 {} 状态: {}（{}）",
+        p.pool_id,
+        status_cn(&p.status),
+        p.status
+    );
+    Ok(())
+}
+
+fn cmd_reset(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let id = need_pool(args)?;
+    reset_pool(&store, &id)?;
+    let p = store.get_pool(&id)?.ok_or_else(|| anyhow!("资金池不存在: {id}"))?;
+    println!(
+        "已重置资金池 {}：账本清空，现金恢复为初始资金 {:.2}，状态 {}，下次执行从起始日 {} 开始。",
+        p.pool_id,
+        p.cash,
+        status_cn(&p.status),
+        p.config.start_date
+    );
+    Ok(())
+}
+
+fn cmd_edit(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let id = need_pool(args)?;
+    let Some(p) = store.get_pool(&id)? else {
+        return Err(anyhow!("资金池不存在: {id}"));
+    };
+    let cfg = apply_args(p.config.clone(), args)?;
+    let p2 = update_pool_config(&store, &id, &cfg)?;
+    println!(
+        "已更新资金池 {}（{}，{}）",
+        p2.pool_id,
+        p2.config.name,
+        status_cn(&p2.status)
+    );
+    println!("  策略 {}", strategy_desc(&p2.config));
+    println!(
+        "  初始资金 {:.2} | 起始 {} | 现金 {:.2}",
+        p2.config.initial_capital, p2.config.start_date, p2.cash
+    );
+    Ok(())
+}
+
+fn cmd_delete(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let id = need_pool(args)?;
+    store.delete_pool(&id)?;
+    println!("已删除资金池 {}（其账本记录一并删除）", id);
+    Ok(())
+}

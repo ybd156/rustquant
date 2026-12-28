@@ -15,6 +15,7 @@ qengine = { path = "../qengine" }
 qths = { path = "../qths" }
 qwencai = { path = "../qwencai" }
 qrealtime = { path = "../qrealtime" }
+qpaper = { path = "../qpaper" }
 serde_json = "1"
 eframe = "0.38"
 image = { version = "0.25", default-features = false, features = ["png"] }

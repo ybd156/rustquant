@@ -3,6 +3,7 @@
 //! 子命令：data-check / backtest / screen / serve
 
 mod server;
+mod paper;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -30,13 +31,14 @@ fn main() {
         "backtest" => cmd_backtest(&args),
         "screen" => cmd_screen(&args),
         "walkforward" => cmd_walkforward(&args),
+        "paper" => paper::cmd_paper(&args),
         "serve" => cmd_serve(&args),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
         }
         other => Err(anyhow!(
-            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | walkforward | serve）"
+            "未知子命令: {other}（可用: data-check | data sync|status|shards | backtest | screen | walkforward | paper | serve）"
         )),
     };
     if let Err(e) = res {
@@ -77,6 +79,11 @@ fn usage() {
                        区分资金池（pool + pool_nav/orders/fills 只追加）；行情只从 DuckDB 库载入，
                        不回落 Parquet 直读。
   rustquant serve      [--data-root PATH] [--port 8787]
+  rustquant paper      [list | create | run | show | start | stop | archive | restore | reset | edit | delete]
+                       虚拟资金池：每个策略实例一个独立资金池（策略/参数/初始资金/起始日期/状态），
+                       自动虚拟交易（调仓日收盘选股 → 次日开盘撮合、涨停不买跌停不卖、T+1、100 股整数倍、
+                       费用按池参数），预测/委托/成交/持仓/每日净值写入 DuckDB 只追加账本，同一交易日只执行一次。
+                       详见: rustquant paper help
 
 默认数据根目录: 自动定位（--data-root → RUSTQUANT_DATA_ROOT → 工作目录向上 → 程序目录向上）
 策略:
@@ -487,7 +494,7 @@ pub fn result_json(
     s
 }
 
-fn opt(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn opt(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 

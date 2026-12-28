@@ -565,6 +565,7 @@ pub enum NavIcon {
     Settings,
     Link,
     Realtime,
+    Wallet,
 }
 
 fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
@@ -662,6 +663,21 @@ fn paint_nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
                 Pos2::new(c.x + 6.0, c.y + 1.5),
             ];
             p.add(egui::Shape::line(pts.to_vec(), s));
+        }
+        NavIcon::Wallet => {
+            // 钱包：虚拟资金池（圆角矩形 + 右侧搭扣）
+            p.rect_stroke(
+                egui::Rect::from_min_size(Pos2::new(c.x - 6.2, c.y - 4.6), Vec2::new(12.4, 9.2)),
+                CornerRadius::same(2),
+                Stroke::new(1.5, color),
+                egui::StrokeKind::Inside,
+            );
+            p.rect_filled(
+                egui::Rect::from_min_size(Pos2::new(c.x + 1.6, c.y - 1.6), Vec2::new(4.6, 3.2)),
+                CornerRadius::same(1),
+                color,
+            );
+            p.circle_filled(Pos2::new(c.x + 3.6, c.y), 0.9, color);
         }
     }
 }

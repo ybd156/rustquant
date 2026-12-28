@@ -2643,7 +2643,7 @@ fn metrics_grid(ui: &mut egui::Ui, out: &BtOutcome) {
 
 // ==================== 空状态与加载态 ====================
 
-fn busy_view(ui: &mut egui::Ui, title: &str, hint: &str) {
+pub(crate) fn busy_view(ui: &mut egui::Ui, title: &str, hint: &str) {
     ui.add_space(120.0);
     ui.vertical_centered(|ui| {
         let (r, p) = ui.allocate_painter(Vec2::new(46.0, 46.0), Sense::hover());

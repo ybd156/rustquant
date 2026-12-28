@@ -14,6 +14,8 @@ mod analysis;
 mod charts;
 mod pages;
 mod params;
+mod paper;
+mod intraday;
 mod ths;
 mod wq;
 mod rt;
@@ -98,6 +100,10 @@ pub struct App {
     pub wq: crate::wq::WqState,
     /// 实时行情与资讯页状态（tab = 8）。
     pub rt: crate::rt::RtState,
+    /// 虚拟资金池页状态（tab = 10）。
+    pub paper: crate::paper::PaperState,
+    /// 盘中预测页状态（tab = 11）。
+    pub idt: crate::intraday::IntradayUiState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -201,6 +207,8 @@ impl App {
             ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
             wq: crate::wq::WqState::new(cc.egui_ctx.clone()),
             rt: crate::rt::RtState::new(cc.egui_ctx.clone()),
+            paper: crate::paper::PaperState::new(),
+            idt: crate::intraday::IntradayUiState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -221,6 +229,11 @@ impl App {
             // 启动时后台只读检查分片数据库缓存状态（不抢写锁，不影响并行回测）；同步可在数据页一键触发。
             app.start_db_auto_core();
         }
+        // 虚拟资金池：自动模式开启时，启动后后台检查是否有新交易日待执行（不阻塞界面）。
+        app.paper.auto = crate::paper::load_auto_flag();
+        if root_found && app.paper.auto {
+            app.start_paper_auto();
+        }
         if autorun {
             match tab {
                 1 => app.start_screen(),
@@ -238,6 +251,7 @@ impl App {
                     app.wq.start_query();
                 }
                 8 => {}
+                10 => {}
                 2 | 3 | 9 => {}
                 _ => app.start_bt(),
             }
@@ -250,7 +264,7 @@ impl App {
         let Some(path) = self.shot.clone() else {
             return;
         };
-        if self.busy || self.db_busy || self.ths.is_busy() || self.wq.is_busy() {
+        if self.busy || self.db_busy || self.ths.is_busy() || self.wq.is_busy() || self.paper.busy {
             return;
         }
         if let Some(err) = &self.error {
@@ -265,6 +279,8 @@ impl App {
             6 => self.ths.ready_for_shot(),
             7 => self.wq.ready_for_shot(),
             8 => self.rt.ready_for_shot(),
+            10 => self.paper.loaded && !self.paper.busy,
+            11 => self.idt.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -658,6 +674,10 @@ impl App {
                             self.db_message = o.message.clone();
                             self.db_error = None;
                             self.log(0, format!("数据库缓存 · {}", o.message));
+                            // 数据同步完成后：自动模式下标记待检查虚拟资金池。
+                            if self.paper.auto {
+                                self.paper.auto_pending = true;
+                            }
                         }
                         Err(e) => {
                             self.log(2, format!("数据库缓存失败: {e}"));
@@ -666,11 +686,19 @@ impl App {
                         }
                     }
                 }
+                Msg::Paper(res) => {
+                    self.apply_paper_outcome(res);
+                }
             }
+        }
+        if self.paper.auto_pending && !self.paper.busy && self.paper.auto {
+            self.paper.auto_pending = false;
+            self.start_paper_auto();
         }
         self.ths.poll();
         self.wq.poll();
         self.rt.poll();
+        self.idt.poll();
     }
 
     /// 实时页「策略信号」：最近一次回测的净持仓 + 最近一次选股的候选行。
@@ -956,7 +984,18 @@ impl App {
             (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
             (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
             (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
+            (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
+            (
+                10,
+                NavIcon::Wallet,
+                "虚拟资金池",
+                if self.paper.summaries.is_empty() {
+                    None
+                } else {
+                    Some(self.paper.summaries.len().to_string())
+                },
+            ),
         ];
         for (idx, icon, name, badge) in nav {
             if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
@@ -1011,6 +1050,20 @@ impl App {
             6 => ("同花顺连接", self.ths.topbar_summary()),
             7 => ("问财选股", self.wq.topbar_summary()),
             8 => ("实时行情", self.rt.topbar_summary()),
+            10 => (
+                "虚拟资金池",
+                match self.paper.detail.as_ref() {
+                    Some(d) => format!(
+                        "{} · {} · 总资产 {} · 收益 {}",
+                        d.summary.pool.pool_id,
+                        d.summary.pool.config.name,
+                        fmt_money(d.summary.total_equity),
+                        fmt_pct(d.summary.total_return)
+                    ),
+                    None => "每个策略独立资金 · 自动虚拟交易 · 只追加账本".to_string(),
+                },
+            ),
+            11 => ("盘中预测", self.idt.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1063,6 +1116,22 @@ impl App {
                                 } else {
                                     self.rt.start();
                                 }
+                            }
+                        }
+                        10 => {
+                            if primary_button_sized(ui, "立即执行调仓", !self.paper.busy, 104.0, 30.0) {
+                                self.start_paper_run(None);
+                            }
+                        }
+                        11 => {
+                            let busy = self.idt.busy.is_some();
+                            let label = if self.idt.unavailable {
+                                "重新检测"
+                            } else {
+                                "刷新预测"
+                            };
+                            if primary_button_sized(ui, label, !busy, 96.0, 30.0) {
+                                self.idt.refresh(&self.root);
                             }
                         }
                         _ => {}
@@ -1563,7 +1632,12 @@ impl eframe::App for App {
                                 }),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let extra = if let Some(o) = &self.out {
+                            let extra = if self.tab == 10 && !self.paper.data_source.is_empty() {
+                                format!(
+                                    "数据源 {} · 行情载入 {:.2}s · 后台任务 {:.2}s",
+                                    self.paper.data_source, self.paper.load_secs, self.paper.secs
+                                )
+                            } else if let Some(o) = &self.out {
                                 format!(
                                     "{} 只标的 · {} 个交易日 · 载入 {:.2}s · 回测 {:.2}s{}",
                                     o.n_symbols,
@@ -1662,6 +1736,8 @@ impl eframe::App for App {
                                 6 => self.ths.ui(ui),
                                 7 => self.wq.ui(ui),
                                 8 => self.rt.ui(ui, &rt_signals),
+                                10 => self.paper_view(ui),
+                                11 => self.idt.ui(ui, &self.root),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1771,7 +1847,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(9);
+            tab = args[i + 1].parse().unwrap_or(0).min(11);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
