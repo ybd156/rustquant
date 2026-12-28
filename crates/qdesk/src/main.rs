@@ -1096,7 +1096,7 @@ impl App {
                 },
             ),
         ];
-        // 功能项超出可视高度时可滚动（避免新增页面把底部「虚拟资金池」挤出视野）
+        // 导航项放进可滚动区域：窗口较矮（或页面增多）时不会溢出覆盖底部固定的数据目录信息。
         egui::ScrollArea::vertical()
             .id_salt("nav_scroll")
             .auto_shrink([false, false])

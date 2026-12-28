@@ -16,7 +16,8 @@ use qcore::{Date, Limit};
 use crate::market::{FastMap, MarketData, Series};
 
 const MAGIC: &[u8; 6] = b"RQMD3\0";
-const FORMAT: u32 = 1;
+/// 快照格式版本。2：前复权锚点改为「数据最新因子」（载入全量复权事件），旧格式快照作废。
+const FORMAT: u32 = 2;
 const CHUNK: usize = 2048;
 
 /// FNV-1a 64 位哈希（仅用于快照文件名/校验，不用于安全场景）。
