@@ -218,7 +218,8 @@ mod tests {
         assert_eq!(rows[0][8].as_deref(), Some("网络安全,信创"));
         assert_eq!(rows[0][9].as_deref(), Some("热度上升"));
         assert_eq!(rows[1][8].as_deref(), Some("银行"));
-        assert_eq!(rows[1][10], None);
+        // 空 analyse_title 统一落空串（与实现 or_empty 一致）
+        assert_eq!(rows[1][10].as_deref(), Some(""));
         // POST 请求体与头
         let calls = http.calls();
         assert_eq!(calls.len(), 2);
