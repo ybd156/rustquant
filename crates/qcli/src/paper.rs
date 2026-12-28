@@ -1,12 +1,13 @@
 //! `rustquant paper` —— 虚拟资金池 CLI（桌面端「虚拟资金池」页为主，这里保留同能力的命令行入口）。
 //!
-//! 子命令：list / create / run / show / start / stop / archive / restore / reset / edit / delete
+//! 子命令：list / create / run / show / auto / start / stop / archive / restore / reset / edit / delete
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use qpaper::{
-    archive_pool, create_pool, reset_pool, restore_pool, run_pools_at, start_pool, stop_pool,
+    archive_pool, create_pool, daily_auto_check, daily_status, daily_tick,
+    reset_pool, restore_pool, run_pools_at, set_auto_enabled, start_pool, stop_pool,
     update_pool_config, PaperStore, PoolConfig, PoolSummary, RunRequest,
 };
 
@@ -18,6 +19,7 @@ pub fn cmd_paper(args: &[String]) -> Result<()> {
         "list" | "ls" => cmd_list(args),
         "create" | "new" => cmd_create(args),
         "run" | "exec" => cmd_run(args),
+        "auto" | "daily" => cmd_auto(args),
         "show" | "detail" => cmd_show(args),
         "start" => cmd_set_status(args, "start"),
         "stop" => cmd_set_status(args, "stop"),
@@ -31,7 +33,7 @@ pub fn cmd_paper(args: &[String]) -> Result<()> {
             Ok(())
         }
         other => Err(anyhow!(
-            "未知 paper 子命令: {other}（可用: list | create | run | show | start | stop | archive | restore | reset | edit | delete）"
+            "未知 paper 子命令: {other}（可用: list | create | run | show | auto | start | stop | archive | restore | reset | edit | delete）"
         )),
     }
 }
@@ -54,11 +56,18 @@ pub fn print_paper_help() {
                            把池推进到最新交易日（调仓日收盘选股→次日开盘撮合；同一交易日只执行一次）
   rustquant paper show     [--db PATH] --pool POOL [--nav 10] [--orders 15] [--trades 15] [--json true|false]
   rustquant paper edit     [--db PATH] --pool POOL [同 create 的参数，只改给出的项]
+  rustquant paper auto     [--db PATH] [--data-root PATH] [--force true|false] [--enable true|false]
+                           [--status true|false] [--json true|false]
+                           每日自动任务：检查数据是否推进到新交易日 → 推进待执行池 → 生成三策略每日候选名单
+                           （walkforward 当前参数 / B_all5 多因子 / 可转债低价）→ 写运行记录；同一交易日幂等。
+                           --force 忽略自动开关强制执行；--enable 修改自动模式开关；--status 只看状态不执行。
   rustquant paper start|stop|archive|restore|reset|delete [--db PATH] --pool POOL
 
 说明:
   - 账本存 DuckDB 文件（默认 <数据根>/.cache/paper.duckdb，可用 --db 指定）；表：
-    paper_pools / paper_signals / paper_orders / paper_trades / paper_positions / paper_nav / paper_runs。
+    paper_pools / paper_signals / paper_orders / paper_trades / paper_positions / paper_nav / paper_runs，
+    以及每日自动任务表 paper_auto_state（自动开关/上次运行）、paper_auto_runs（运行记录，只追加）、
+    paper_candidates（每日候选名单，主键 trade_date+strategy+symbol+pool_id，INSERT OR IGNORE 不改写）。
   - 调仓日（起始日起第 di % rebalance == 0 个交易日）收盘用截至当日的数据选股 → 生成委托 → 次日开盘成交；
     涨停不买、跌停不卖、停牌不成交；T+1；买入 100 股整数倍；佣金/最低佣金/印花税/过户费/滑点按池参数。
   - 同一交易日只执行一次（paper_runs 主键 pool_id+trade_date，整日单事务）；已发生记录不可改写。
@@ -313,6 +322,94 @@ fn cmd_run(args: &[String]) -> Result<()> {
         }
         for l in &r.logs {
             println!("  · {l}");
+        }
+    }
+    for l in &rep.logs {
+        println!("· {l}");
+    }
+    Ok(())
+}
+
+/// `rustquant paper auto`：每日自动任务（检查数据更新 → 推进待执行池 → 三策略每日候选名单 → 运行记录）。
+fn cmd_auto(args: &[String]) -> Result<()> {
+    let store = open_store(args)?;
+    let root = root_opt(args);
+    if let Some(v) = opt(args, "--enable") {
+        let on = opt_bool(args, "--enable", true)?;
+        set_auto_enabled(&store, on)?;
+        if !opt_bool(args, "--json", false)? {
+            println!("自动模式已{}（{}）", if on { "开启" } else { "关闭" }, v);
+        }
+        if opt_bool(args, "--status-only", false)? {
+            return Ok(());
+        }
+    }
+    if opt_bool(args, "--status", false)? {
+        let st = daily_status(&store, root.as_deref())?;
+        if opt_bool(args, "--json", false)? {
+            println!("{}", serde_json::to_string_pretty(&st)?);
+            return Ok(());
+        }
+        println!(
+            "自动模式: {} | 最新数据日: {} | 待执行池: {} | 最新候选日: {}（{} 只）",
+            if st.state.enabled { "开启" } else { "关闭" },
+            if st.latest_data_date.is_empty() { "-" } else { &st.latest_data_date },
+            st.pending_pools.len(),
+            if st.candidate_date.is_empty() { "-" } else { &st.candidate_date },
+            st.candidates.len()
+        );
+        for p in &st.pending_pools {
+            println!("  待执行: [{}] {} · {}（上次处理到 {}）", p.pool_id, p.name, p.strategy, if p.last_date.is_empty() { "-" } else { &p.last_date });
+        }
+        if let Some(r) = &st.last_run {
+            println!(
+                "上次运行: {} · {} · {}（{} → {}，{:.2}s）{}",
+                r.run_id, r.status, r.trigger, r.started_at, r.finished_at, r.secs,
+                if r.message.is_empty() { String::new() } else { format!(" · {}", r.message) }
+            );
+        } else {
+            println!("上次运行: 无");
+        }
+        for r in st.runs.iter().take(5) {
+            println!("  记录: {} | {} | {} | 池 {}/{} | 候选 {} | {}", r.run_id, r.data_date, r.status, r.pools_run, r.pools_total, r.n_candidates, r.message);
+        }
+        return Ok(());
+    }
+
+    let force = opt_bool(args, "--force", false)?;
+    let rep = if force {
+        daily_tick(&store, root.as_deref(), qpaper::daily::TRIGGER_CLI)?
+    } else {
+        daily_auto_check(&store, root.as_deref(), qpaper::daily::TRIGGER_CLI)?
+    };
+    if opt_bool(args, "--json", false)? {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
+    println!("每日自动任务: {} | 状态: {}", rep.trigger, rep.status);
+    println!(
+        "数据日: {} | 耗时 {:.2}s | 池 {}/{} 执行（{} 个已是最新）| 候选 {} 只",
+        if rep.data_date.is_empty() { "-" } else { &rep.data_date },
+        rep.secs,
+        rep.pools_run,
+        rep.pools_total,
+        rep.pools_skipped,
+        rep.n_candidates
+    );
+    println!("说明: {}", rep.message);
+    if !rep.data_source.is_empty() {
+        println!("数据源: {}", rep.data_source);
+    }
+    if let Some(b) = &rep.batch {
+        println!(
+            "行情: 最新交易日 {} | 载入 {:.2}s | 执行 {:.2}s | {}",
+            b.latest_data_date, b.load_secs, b.run_secs, b.data_source
+        );
+        for r in &b.reports {
+            println!(
+                "  [{}] {} · {} | 推进 {} 日 | 委托 {} 成交 {} 拒绝 {} | 净值 {:.4} 总资产 {:.2} | {}",
+                r.pool_id, r.name, r.strategy, r.days_processed, r.n_orders, r.n_filled, r.n_rejected, r.nav, r.equity, r.message
+            );
         }
     }
     for l in &rep.logs {

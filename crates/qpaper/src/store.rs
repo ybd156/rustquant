@@ -130,6 +130,40 @@ CREATE TABLE IF NOT EXISTS paper_runs (
     created_at VARCHAR,
     PRIMARY KEY (pool_id, trade_date)
 );
+CREATE TABLE IF NOT EXISTS paper_auto_state (
+    id INTEGER PRIMARY KEY,
+    enabled BOOLEAN,
+    last_check_at VARCHAR,
+    last_data_date VARCHAR,
+    last_status VARCHAR,
+    last_message VARCHAR,
+    updated_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS paper_auto_runs (
+    run_id VARCHAR,
+    trigger VARCHAR,
+    data_date VARCHAR,
+    started_at VARCHAR,
+    finished_at VARCHAR,
+    secs DOUBLE,
+    pools_total INTEGER,
+    pools_run INTEGER,
+    pools_skipped INTEGER,
+    n_candidates INTEGER,
+    status VARCHAR,
+    message VARCHAR,
+    created_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS paper_candidates (
+    trade_date VARCHAR,
+    strategy VARCHAR,
+    symbol VARCHAR,
+    rank INTEGER,
+    score DOUBLE,
+    pool_id VARCHAR,
+    created_at VARCHAR,
+    PRIMARY KEY (trade_date, strategy, symbol, pool_id)
+);
 "#;
 
 /// 默认数据库路径：`RUSTQUANT_PAPER_DB` 环境变量，否则 `<workspace>/.cache/paper.duckdb`。
@@ -376,6 +410,55 @@ impl PaperStore {
         self.with_conn(|conn| {
             let mut v = runs_conn(conn, pool_id, 1)?;
             Ok(v.pop())
+        })
+    }
+
+    // ---------- 每日自动任务 ----------
+
+    /// 自动模式状态（不存在时返回默认：开启、无历史）。
+    pub fn auto_state(&self) -> Result<AutoState> {
+        self.with_conn(|conn| auto_state_conn(conn))
+    }
+
+    /// 保存自动模式状态（单行 upsert）。
+    pub fn save_auto_state(&self, s: &AutoState) -> Result<()> {
+        self.with_conn(|conn| save_auto_state_conn(conn, s))
+    }
+
+    /// 追加一条自动任务运行记录。
+    pub fn insert_auto_run(&self, r: &AutoRunRow) -> Result<()> {
+        self.with_conn(|conn| insert_auto_run_conn(conn, r))
+    }
+
+    /// 最近的自动任务运行记录（最新在前）。
+    pub fn auto_runs(&self, limit: usize) -> Result<Vec<AutoRunRow>> {
+        self.with_conn(|conn| auto_runs_conn(conn, limit))
+    }
+
+    /// 写入每日候选名单（已存在的行忽略 → 幂等、不改写历史）。
+    pub fn insert_candidates(&self, rows: &[CandidateRow]) -> Result<usize> {
+        self.with_conn(|conn| insert_candidates_conn(conn, rows))
+    }
+
+    /// 某交易日候选名单（可按策略过滤；按策略、rank 排序）。
+    pub fn candidates(&self, trade_date: &str, strategy: Option<&str>) -> Result<Vec<CandidateRow>> {
+        self.with_conn(|conn| candidates_conn(conn, trade_date, strategy))
+    }
+
+    /// 最新交易日的候选名单（返回交易日 + 行）。
+    pub fn latest_candidates(&self) -> Result<(String, Vec<CandidateRow>)> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT MAX(trade_date) FROM paper_candidates")?;
+            let mut rows = stmt.query([])?;
+            let d: Option<String> = match rows.next()? {
+                Some(r) => r.get(0)?,
+                None => None,
+            };
+            let Some(d) = d else {
+                return Ok((String::new(), Vec::new()));
+            };
+            let list = candidates_conn(conn, &d, None)?;
+            Ok((d, list))
         })
     }
 }
@@ -920,4 +1003,154 @@ fn summary_conn(conn: &Connection, p: Pool) -> Result<PoolSummary> {
         n_nav: nav.len(),
         latest_nav_date: last.map(|n| n.trade_date.clone()).unwrap_or_default(),
     })
+}
+
+// ---------- 每日自动任务（连接级） ----------
+
+pub fn auto_state_conn(conn: &Connection) -> Result<AutoState> {
+    let mut stmt = conn.prepare(
+        "SELECT enabled, last_check_at, last_data_date, last_status, last_message, updated_at FROM paper_auto_state WHERE id = 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(r) => Ok(AutoState {
+            enabled: r.get(0)?,
+            last_check_at: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            last_data_date: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            last_status: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            last_message: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            updated_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        }),
+        None => Ok(AutoState::default()),
+    }
+}
+
+pub fn save_auto_state_conn(conn: &Connection, s: &AutoState) -> Result<()> {
+    conn.execute(
+        "INSERT INTO paper_auto_state (id, enabled, last_check_at, last_data_date, last_status, last_message, updated_at) VALUES (1,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled, last_check_at = excluded.last_check_at, last_data_date = excluded.last_data_date, last_status = excluded.last_status, last_message = excluded.last_message, updated_at = excluded.updated_at",
+        params![
+            s.enabled,
+            s.last_check_at,
+            s.last_data_date,
+            s.last_status,
+            s.last_message,
+            s.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn insert_auto_run_conn(conn: &Connection, r: &AutoRunRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO paper_auto_runs (run_id, trigger, data_date, started_at, finished_at, secs, pools_total, pools_run, pools_skipped, n_candidates, status, message, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            r.run_id,
+            r.trigger,
+            r.data_date,
+            r.started_at,
+            r.finished_at,
+            r.secs,
+            r.pools_total,
+            r.pools_run,
+            r.pools_skipped,
+            r.n_candidates,
+            r.status,
+            r.message,
+            r.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn auto_runs_conn(conn: &Connection, limit: usize) -> Result<Vec<AutoRunRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id, trigger, data_date, started_at, finished_at, secs, pools_total, pools_run, pools_skipped, n_candidates, status, message, created_at FROM paper_auto_runs ORDER BY created_at DESC, run_id DESC LIMIT ?",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(AutoRunRow {
+            run_id: r.get(0)?,
+            trigger: r.get(1)?,
+            data_date: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            started_at: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            finished_at: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            secs: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+            pools_total: r.get::<_, Option<i32>>(6)?.unwrap_or(0),
+            pools_run: r.get::<_, Option<i32>>(7)?.unwrap_or(0),
+            pools_skipped: r.get::<_, Option<i32>>(8)?.unwrap_or(0),
+            n_candidates: r.get::<_, Option<i32>>(9)?.unwrap_or(0),
+            status: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            message: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            created_at: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// 只追加：同一 (trade_date, strategy, symbol, pool_id) 已存在时忽略（不改写历史）。
+pub fn insert_candidates_conn(conn: &Connection, rows: &[CandidateRow]) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    in_tx(conn, |conn| {
+        let mut n = 0usize;
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO paper_candidates (trade_date, strategy, symbol, rank, score, pool_id, created_at) VALUES (?,?,?,?,?,?,?)",
+        )?;
+        for r in rows {
+            n += stmt.execute(params![
+                r.trade_date,
+                r.strategy,
+                r.symbol,
+                r.rank,
+                r.score,
+                r.pool_id,
+                r.created_at
+            ])?;
+        }
+        Ok(n)
+    })
+}
+
+pub fn candidates_conn(
+    conn: &Connection,
+    trade_date: &str,
+    strategy: Option<&str>,
+) -> Result<Vec<CandidateRow>> {
+    let mut out = Vec::new();
+    let map_row = |r: &duckdb::Row| -> duckdb::Result<CandidateRow> {
+        Ok(CandidateRow {
+            trade_date: r.get(0)?,
+            strategy: r.get(1)?,
+            symbol: r.get(2)?,
+            rank: r.get(3)?,
+            score: r.get(4)?,
+            pool_id: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            created_at: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        })
+    };
+    match strategy {
+        Some(s) => {
+            let mut stmt = conn.prepare(
+                "SELECT trade_date, strategy, symbol, rank, score, pool_id, created_at FROM paper_candidates WHERE trade_date = ? AND strategy = ? ORDER BY strategy, pool_id, rank, symbol",
+            )?;
+            let rows = stmt.query_map(params![trade_date, s], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT trade_date, strategy, symbol, rank, score, pool_id, created_at FROM paper_candidates WHERE trade_date = ? ORDER BY strategy, pool_id, rank, symbol",
+            )?;
+            let rows = stmt.query_map(params![trade_date], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+    }
+    Ok(out)
 }

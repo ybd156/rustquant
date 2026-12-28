@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use eframe::egui;
 use egui::{Align, Color32, Layout, RichText, Vec2};
 use qcore::{parse_date, Date};
+use qpaper::daily::AutoStatus;
 use qpaper::{
     status_display, strategy_display, PoolConfig, PoolDetail, PoolSummary, STATUS_ARCHIVED,
     STATUS_RUNNING, STRATEGY_CHOICES,
@@ -42,8 +43,12 @@ pub enum PaperJob {
         pool_ids: Option<Vec<String>>,
         pool_id: String,
     },
-    /// 自动模式：仅当运行中的池落后于最新交易日时执行。
-    Auto { pool_id: String },
+    /// 自动模式：仅当运行中的池落后于最新交易日时执行（`trigger` 记录启动/数据同步）。
+    Auto { pool_id: String, trigger: &'static str },
+    /// 每日自动任务（手动触发，忽略自动开关）：数据更新检查 → 推进待执行池 → 三策略每日候选 → 运行记录。
+    Daily { pool_id: String },
+    /// 设置自动模式开关（写入账本库 paper_auto_state，并同步 `.cache/paper.auto`）。
+    SetAuto { on: bool, pool_id: String },
     /// 管理操作：create / edit / start / stop / archive / restore / reset / delete。
     Op { op: PaperOp, pool_id: String },
 }
@@ -63,6 +68,10 @@ pub struct PaperOutcome {
     pub latest_data_date: String,
     /// 本次是否推进了交易日（有池 `days_processed > 0`）。
     pub ran: bool,
+    /// 账本库中的自动模式开关（`paper_auto_state.enabled`）。
+    pub auto: Option<bool>,
+    /// 每日自动任务状态（上次运行、运行记录、最新候选名单）。
+    pub daily: Option<AutoStatus>,
 }
 
 // ==================== 页面状态 ====================
@@ -82,6 +91,8 @@ pub struct PaperState {
     pub latest_data_date: String,
     /// 自动模式开关（持久化在 `.cache/paper.auto`）。
     pub auto: bool,
+    /// 每日自动任务状态（最近一次刷新时从账本库读取）。
+    pub daily: Option<AutoStatus>,
     /// 数据同步完成后待触发的自动检查。
     pub auto_pending: bool,
     pub show_form: bool,
@@ -127,6 +138,7 @@ impl Default for PaperState {
             load_secs: 0.0,
             latest_data_date: String::new(),
             auto: false,
+            daily: None,
             auto_pending: false,
             show_form: false,
             editing: false,
@@ -259,8 +271,13 @@ fn auto_flag_path() -> std::path::PathBuf {
     qpaper::default_db_path().with_extension("auto")
 }
 
-/// 读取自动模式开关（缺省关）。
+/// 读取自动模式开关：以账本库 `paper_auto_state.enabled` 为准（默认开），读不到库时回退 `.cache/paper.auto` 文件。
 pub fn load_auto_flag() -> bool {
+    if let Ok(store) = qpaper::PaperStore::open_default() {
+        if let Ok(st) = store.auto_state() {
+            return st.enabled;
+        }
+    }
     std::fs::read_to_string(auto_flag_path())
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
@@ -422,22 +439,67 @@ impl crate::App {
         }
     }
 
-    pub fn start_paper_auto(&mut self) {
+    pub fn start_paper_auto(&mut self, trigger: &'static str) {
         if self.paper.busy {
             return;
         }
         self.paper.busy = true;
         self.error = None;
-        self.status = "自动模式 · 检查数据更新并执行虚拟调仓…".into();
+        self.status = "自动模式 · 检查数据更新、筛选每日候选并执行虚拟调仓…".into();
         self.log(0, "虚拟资金池 · 自动模式检查");
         if self
             .job_tx
             .send(Job::Paper(PaperJob::Auto {
                 pool_id: self.paper.selected.clone(),
+                trigger,
             }))
             .is_err()
         {
             self.paper.busy = false;
+            self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    /// 手动触发每日自动任务（忽略自动开关）：数据检查 → 推进待执行池 → 三策略候选名单 → 运行记录。
+    pub fn start_paper_daily(&mut self) {
+        if self.paper.busy {
+            return;
+        }
+        self.paper.busy = true;
+        self.error = None;
+        self.status = "每日自动任务 · 检查数据更新、筛选候选并执行虚拟调仓…".into();
+        self.log(0, "虚拟资金池 · 立即执行每日自动任务");
+        if self
+            .job_tx
+            .send(Job::Paper(PaperJob::Daily {
+                pool_id: self.paper.selected.clone(),
+            }))
+            .is_err()
+        {
+            self.paper.busy = false;
+            self.error = Some("后台线程已退出".into());
+        }
+    }
+
+    /// 切换自动模式开关（后台写入账本库 `paper_auto_state`，同时同步 `.cache/paper.auto`）。
+    pub fn start_paper_set_auto(&mut self, on: bool) {
+        self.error = None;
+        self.log(
+            0,
+            if on {
+                "虚拟资金池 · 开启自动模式（应用启动/数据同步后自动检查并执行每日任务）"
+            } else {
+                "虚拟资金池 · 关闭自动模式"
+            },
+        );
+        if self
+            .job_tx
+            .send(Job::Paper(PaperJob::SetAuto {
+                on,
+                pool_id: self.paper.selected.clone(),
+            }))
+            .is_err()
+        {
             self.error = Some("后台线程已退出".into());
         }
     }
@@ -475,6 +537,12 @@ impl crate::App {
                 self.paper.secs = o.secs;
                 self.paper.load_secs = o.load_secs;
                 self.paper.latest_data_date = o.latest_data_date.clone();
+                if let Some(on) = o.auto {
+                    self.paper.auto = on;
+                }
+                if let Some(d) = o.daily {
+                    self.paper.daily = Some(d);
+                }
                 for l in &o.logs {
                     self.log(0, format!("虚拟资金池 · {l}"));
                 }
@@ -522,6 +590,7 @@ impl crate::App {
         let mut select: Option<String> = None;
         let mut new_form = false;
         let mut auto_new: Option<bool> = None;
+        let mut daily_run = false;
         let mut do_save = false;
         let mut cancel_form = false;
 
@@ -555,7 +624,7 @@ impl crate::App {
             ui.horizontal_wrapped(|ui| {
                 let on = self.paper.auto;
                 let label = if on {
-                    "自动模式：开（数据同步后自动调仓）"
+                    "自动模式：开（应用启动/数据同步后自动筛选并调仓）"
                 } else {
                     "自动模式：关（点击开启）"
                 };
@@ -595,6 +664,159 @@ impl crate::App {
             });
         });
         ui.add_space(10.0);
+
+        // ---------- 每日自动任务（t27）：上次运行 / 结果 / 错误 / 最新候选名单 ----------
+        {
+            let d = self.paper.daily.clone();
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, "每日自动任务");
+                    ui.label(
+                        RichText::new("数据版本推进到新交易日时自动检查：筛选每日候选 → 推进待执行池 → 写运行记录（同一交易日幂等）")
+                            .size(FS_MICRO)
+                            .color(FAINT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button_sized(ui, "立即执行每日自动任务", true, 150.0, 28.0) {
+                            daily_run = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let Some(d) = d else {
+                    ui.label(RichText::new("正在读取每日自动任务状态…").size(FS_SMALL).color(MUTED));
+                    return;
+                };
+                ui.horizontal_wrapped(|ui| {
+                    pill_info(ui, "自动模式", if d.state.enabled { "开" } else { "关" });
+                    pill_info(
+                        ui,
+                        "最新数据日",
+                        if d.latest_data_date.is_empty() { "-" } else { d.latest_data_date.as_str() },
+                    );
+                    pill_info(ui, "待执行池", &d.pending_pools.len().to_string());
+                    pill_info(
+                        ui,
+                        "最新候选日",
+                        if d.candidate_date.is_empty() { "-" } else { d.candidate_date.as_str() },
+                    );
+                    pill_info(ui, "候选", &format!("{} 只", d.candidates.len()));
+                });
+                ui.add_space(4.0);
+                match &d.last_run {
+                    Some(r) => {
+                        let color = match r.status.as_str() {
+                            "ok" => DOWN,
+                            "error" => UP,
+                            "partial" => UP,
+                            _ => MUTED,
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("上次运行：").size(FS_SMALL).color(MUTED));
+                            ui.label(mono(&r.finished_at, FS_SMALL, TEXT));
+                            ui.label(
+                                RichText::new(format!(
+                                    "触发 {} · 状态 {} · 池 {}/{} 执行 · 候选 {} 只 · 耗时 {:.2}s",
+                                    trigger_cn(&r.trigger),
+                                    r.status,
+                                    r.pools_run,
+                                    r.pools_total,
+                                    r.n_candidates,
+                                    r.secs
+                                ))
+                                .size(FS_SMALL)
+                                .color(color),
+                            );
+                        });
+                        if !r.message.is_empty() {
+                            ui.label(RichText::new(&r.message).size(FS_SMALL).color(if r.status == "error" { UP } else { TEXT }));
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("尚未运行过每日自动任务：点击右上角「立即执行每日自动任务」，或开启自动模式后重启应用/同步数据。")
+                                .size(FS_SMALL)
+                                .color(MUTED),
+                        );
+                    }
+                }
+                if !d.pending_pools.is_empty() {
+                    let text = d
+                        .pending_pools
+                        .iter()
+                        .take(8)
+                        .map(|p| format!("[{}] {}（{}，上次 {}）", p.pool_id, p.name, p.strategy, if p.last_date.is_empty() { "-" } else { p.last_date.as_str() }))
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    ui.label(RichText::new(format!("待执行池：{text}")).size(FS_MICRO).color(MUTED));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("最新每日候选名单（策略级，按综合分/低价排序）").size(FS_SMALL).color(TEXT).strong());
+                for (key, label) in [
+                    ("wf_current", "滚动验证·当前参数"),
+                    ("b_all5", "B_all5 多因子"),
+                    ("cb_low", "可转债低价"),
+                ] {
+                    let rows: Vec<&qpaper::CandidateRow> =
+                        d.candidates.iter().filter(|c| c.strategy == key && c.pool_id.is_empty()).collect();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{label}（{} 只）：", rows.len())).size(FS_MICRO).color(MUTED));
+                        if rows.is_empty() {
+                            ui.label(RichText::new("暂无（数据不足或该策略未产生候选）").size(FS_MICRO).color(FAINT));
+                        } else {
+                            let text = rows
+                                .iter()
+                                .take(12)
+                                .map(|c| format!("{} {:.4}", c.symbol, c.score))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.label(mono(&text, FS_MICRO, TEXT));
+                            if rows.len() > 12 {
+                                ui.label(RichText::new(format!("… 共 {} 只", rows.len())).size(FS_MICRO).color(FAINT));
+                            }
+                        }
+                    });
+                }
+                let pool_cands = d.candidates.iter().filter(|c| !c.pool_id.is_empty()).count();
+                if pool_cands > 0 {
+                    ui.label(
+                        RichText::new(format!("池级候选：{pool_cands} 条（来自各运行池本次预测名单，已写入 paper_candidates）"))
+                            .size(FS_MICRO)
+                            .color(MUTED),
+                    );
+                }
+                if !d.runs.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("paper_auto_runs_grid")
+                        .num_columns(7)
+                        .spacing([10.0, 5.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in ["完成时间", "触发", "状态", "数据日", "池(执行/总)", "候选", "说明"] {
+                                th(ui, h);
+                            }
+                            ui.end_row();
+                            for r in d.runs.iter().take(6) {
+                                ui.label(mono(&r.finished_at, FS_MICRO, MUTED));
+                                ui.label(RichText::new(trigger_cn(&r.trigger)).size(FS_MICRO).color(MUTED));
+                                let color = match r.status.as_str() {
+                                    "ok" => DOWN,
+                                    "error" | "partial" => UP,
+                                    _ => MUTED,
+                                };
+                                ui.label(RichText::new(&r.status).size(FS_MICRO).color(color));
+                                ui.label(mono(if r.data_date.is_empty() { "-" } else { r.data_date.as_str() }, FS_MICRO, MUTED));
+                                ui.label(mono(format!("{}/{}", r.pools_run, r.pools_total), FS_MICRO, MUTED));
+                                ui.label(mono(format!("{}", r.n_candidates), FS_MICRO, MUTED));
+                                ui.label(RichText::new(&r.message).size(FS_MICRO).color(MUTED));
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+            ui.add_space(10.0);
+        }
 
         // ---------- 确认条（重置 / 删除） ----------
         if let Some(cid) = self.paper.confirm_reset.clone() {
@@ -1459,19 +1681,10 @@ impl crate::App {
             }
         }
         if let Some(v) = auto_new {
-            save_auto_flag(v);
-            self.paper.auto = v;
-            self.log(
-                0,
-                if v {
-                    "虚拟资金池 · 开启自动模式（数据同步后自动检查并调仓）"
-                } else {
-                    "虚拟资金池 · 关闭自动模式"
-                },
-            );
-            if v {
-                self.start_paper_auto();
-            }
+            self.start_paper_set_auto(v);
+        }
+        if daily_run {
+            self.start_paper_daily();
         }
         if let Some(ids) = run_req {
             self.start_paper_run(ids);
@@ -1489,5 +1702,15 @@ fn side_cn(side: &str) -> &'static str {
         "买入"
     } else {
         "卖出"
+    }
+}
+
+fn trigger_cn(t: &str) -> &str {
+    match t {
+        "startup" => "启动",
+        "data_sync" => "数据同步",
+        "manual" => "手动",
+        "cli" => "CLI",
+        other => other,
     }
 }
