@@ -159,8 +159,8 @@ UPSTREAM.json     上游仓库/commit/文件 sha256/接口记录
 
 ## 上游同步
 
-- `UPSTREAM.json` 记录上游仓库、commit、各文件 sha256 与两个接口的形态；`scripts/upstream_sync_wencai.py`
-  查询最新 commit 与文件指纹，`.github/workflows/upstream-sync-wencai.yml` 每周一自动跑并开 PR。
+- `UPSTREAM.json` 记录上游仓库、commit、各文件 sha256 与两个接口的形态；`qupstream upstream-sync --kind wencai`
+  （`crates/qupstream/src/upstream.rs`）查询最新 commit 与文件指纹，`.github/workflows/upstream-sync-wencai.yml` 每周一自动跑并开 PR。
 - 若 `wencai.py` 或 `hexin-v.js` 指纹变化（PR 里标 ⚠）：先本机用 Node 按「接口实测」一节的脚本重算 token、
   用 curl 实测 robot / landing 两个接口，再按需更新 `client.rs` / `parse.rs`；
   `hexin-v.js` 需重新按 `var TOKEN_SERVER_TIME` 裁剪并替换 `src/vendor/hexin-v.js`（`UPSTREAM.json` 的

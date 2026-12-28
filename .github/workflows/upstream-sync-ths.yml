@@ -2,7 +2,8 @@ name: Upstream Sync (ths)
 
 # 每周检查同花顺上游：luffy953/ths-trade 最新 commit 与 jyApiZx/thsapi 最新 release，
 # 更新 crates/qths/UPSTREAM.json（版本 / 资产 URL / sha256 / 时间）并开 PR。
-# 不下载二进制进 git（sha256 取 GitHub asset digest，缺失时下载到临时目录计算后即删）。
+# 不下载二进制进 git（sha256 取 GitHub asset digest，缺失时下载到内存计算后即弃）。
+# 同步工具为 Rust crate `qupstream`（`qupstream upstream-sync --kind ths`）。
 
 on:
   schedule:
@@ -22,23 +23,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.12"
+          key: upstream-sync
 
       - name: Sync UPSTREAM.json
         id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/upstream_sync_ths.py \
+          # --no-default-features 跳过 ddb 子命令（不编译原生 libduckdb），只构建上游同步逻辑
+          cargo run --release -p qupstream --no-default-features -- upstream-sync \
+            --kind ths \
             --manifest crates/qths/UPSTREAM.json \
             --body-out "${{ runner.temp }}/pr-body.md"
           echo "--- diff ---"
           git --no-pager diff -- crates/qths/UPSTREAM.json || true
 
       - name: Validate UPSTREAM.json is valid JSON
-        run: python -c "import json;json.load(open('crates/qths/UPSTREAM.json',encoding='utf-8'));print('UPSTREAM.json ok')"
+        run: jq empty crates/qths/UPSTREAM.json && echo "UPSTREAM.json ok"
 
       - name: Open pull request
         if: steps.sync.outputs.changed == 'true'

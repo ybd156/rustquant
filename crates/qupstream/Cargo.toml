@@ -1,0 +1,26 @@
+[package]
+name = "qupstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "qupstream"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qupstream"
+path = "src/main.rs"
+
+[dependencies]
+qcore = { path = "../qcore" }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+duckdb = { version = "1.20001.0", optional = true }
+
+[features]
+# `ddb` 子命令需要原生 libduckdb；云端的 upstream-sync 工作流用 --no-default-features 跳过它。
+default = ["ddb"]
+ddb = ["dep:duckdb"]

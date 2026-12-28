@@ -1,16 +1,18 @@
 //! 数据管理 → 扩展数据源（ext_data）：新鲜度概览 + 每日自动增量采集。
 //!
 //! 设计要点：
-//! - 采集脚本 `scripts/upstream_sync_ext.py`（`--what cb|lhb|moneyflow|north|attention|all`，
+//! - 采集脚本 `upstream_sync_ext.py`（`--what cb|lhb|moneyflow|north|attention|all`，
 //!   `--data-root <root>`），落库 `<data_root>/ext_data/...`：可转债估值 cb、龙虎榜 lhb、
-//!   资金流 moneyflow、北向 north、关注度 attention；
+//!   资金流 moneyflow、北向 north、关注度 attention；仓库内不再保存 `.py`，脚本按
+//!   环境变量 `RUSTQUANT_EXT_SCRIPT` → `<workspace>/scripts/upstream_sync_ext.py`
+//!   → `<workspace>/../_scratch/research/upstream_sync_ext.py` 查找（待 t77 移植为 Rust `qupstream ext`）；
 //! - 触发方式：① 夸克网盘当日同步成功后（`on_quark_sync_done`）立即自动触发；
 //!   ② 交易日 `auto_time`（默认 18:20，晚于夸克 18:10）定时兜底触发；
 //!   两种自动方式当日最多跑一次（`last_auto_date`）；手动「立即采集」不受限制；
 //! - 采集在后台线程运行，stdout/stderr 逐行流入界面日志，界面永不阻塞；完成后置位 `need_refresh`，
 //!   数据页随即重新扫描各数据源的新鲜度；
-//! - 配置存放在 `<workspace>/.cache/settings.json` 的 `ext` 段；Python 解释器复用夸克模块的定位逻辑
-//!   （RUSTQUANT_PYTHON → ext.python_path → quark.python_path → PATH → dsh 运行时 → uv）。
+//! - 配置存放在 `<workspace>/.cache/settings.json` 的 `ext` 段；Python 解释器由本页自行定位
+//!   （RUSTQUANT_PYTHON → ext.python_path → PATH → dsh 运行时 → uv）。
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -27,8 +29,8 @@ use qdata::ext::{fmt_count, scan_ext_freshness, ExtFreshness};
 use crate::theme::*;
 use super::kv;
 
-/// 采集脚本（相对 workspace 根）。
-const SCRIPT_REL: &str = "scripts/upstream_sync_ext.py";
+/// 采集脚本文件名（仓库内不再跟踪 `.py`；查找顺序见 [`script_path`]）。
+const SCRIPT_NAME: &str = "upstream_sync_ext.py";
 /// 默认定时兜底时间（夸克 18:10 同步完成之后，本机东八区）。
 const DEFAULT_AUTO_TIME: &str = "18:20";
 /// 默认采集范围：全部数据源。
@@ -338,7 +340,7 @@ impl ExtState {
         self.message = None;
         self.log.clear();
         self.push_log(format!(
-            "开始扩展数据采集（{reason}）：scripts/upstream_sync_ext.py --what {} --data-root {}",
+            "开始扩展数据采集（{reason}）：{SCRIPT_NAME} --what {} --data-root {}",
             cfg.what,
             root.display()
         ));
@@ -362,7 +364,91 @@ fn emit(tx: &Sender<ExtMsg>, ctx: &egui::Context, line: String) {
     ctx.request_repaint();
 }
 
-/// 后台执行采集脚本：`python -u scripts/upstream_sync_ext.py --what <what> --data-root <root>`。
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
+/// 定位采集脚本：`RUSTQUANT_EXT_SCRIPT` → `<workspace>/scripts/upstream_sync_ext.py`
+/// → `<workspace>/../_scratch/research/upstream_sync_ext.py`。
+fn script_path(workspace: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RUSTQUANT_EXT_SCRIPT") {
+        let p = PathBuf::from(p.trim());
+        if !p.as_os_str().is_empty() && p.is_file() {
+            return Some(p);
+        }
+    }
+    let in_repo = workspace.join("scripts").join(SCRIPT_NAME);
+    if in_repo.is_file() {
+        return Some(in_repo);
+    }
+    let scratch = workspace
+        .parent()
+        .map(|p| p.join("_scratch").join("research").join(SCRIPT_NAME))
+        .unwrap_or_default();
+    if scratch.is_file() {
+        return Some(scratch);
+    }
+    None
+}
+
+fn version_ok(exe: &Path, expect_prefix: &str) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    hide_console(&mut cmd);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().starts_with(expect_prefix)
+        }
+        _ => false,
+    }
+}
+
+/// 定位 Python 3：RUSTQUANT_PYTHON → ext.python_path → PATH 的 python/python3
+/// → dsh 运行时自带 Python → uv 管理的 Python（新版本优先）；WindowsApps 存根会被 `--version` 过滤。
+fn resolve_python(cfg: &ExtCfg) -> Result<PathBuf, String> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("RUSTQUANT_PYTHON") {
+        if !p.trim().is_empty() {
+            cands.push(PathBuf::from(p.trim()));
+        }
+    }
+    if !cfg.python_path.trim().is_empty() {
+        cands.push(PathBuf::from(cfg.python_path.trim()));
+    }
+    cands.push(PathBuf::from("python"));
+    cands.push(PathBuf::from("python3"));
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        cands.push(
+            PathBuf::from(&home)
+                .join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"),
+        );
+        let uv = PathBuf::from(&home).join("AppData/Roaming/uv/python");
+        if let Ok(rd) = std::fs::read_dir(&uv) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("python.exe"))
+                .filter(|p| p.exists())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            cands.extend(dirs);
+        }
+    }
+    for c in &cands {
+        if version_ok(c, "Python 3") {
+            return Ok(c.clone());
+        }
+    }
+    Err("找不到可用的 Python 3 解释器（已尝试 PATH、dsh 运行时与 uv 目录）；可在 .cache/settings.json 的 ext.python_path 或环境变量 RUSTQUANT_PYTHON 指定 python.exe".into())
+}
+
+/// 后台执行采集脚本：`python -u <脚本> --what <what> --data-root <root>`。
 /// 返回成功摘要；失败时带上退出码与最后一行 stderr。
 fn run_sync(
     cfg: &ExtCfg,
@@ -371,13 +457,14 @@ fn run_sync(
     tx: &Sender<ExtMsg>,
     ctx: &egui::Context,
 ) -> Result<String, String> {
-    let script = workspace.join(SCRIPT_REL);
-    if !script.is_file() {
+    let Some(script) = script_path(workspace) else {
         return Err(format!(
-            "未找到采集脚本 {SCRIPT_REL}（请等待 ext_data 采集脚本合并到 main 后重试）"
+            "未找到采集脚本 {SCRIPT_NAME}（已查找 {}/scripts/ 与 {}/../_scratch/research/；仓库内不再保存 .py，待移植为 Rust `qupstream ext` 前请把脚本放在这两个位置之一，或用 RUSTQUANT_EXT_SCRIPT 指定）",
+            workspace.display(),
+            workspace.display()
         ));
-    }
-    let python = super::quark::python_for_tasks(&cfg.python_path)?;
+    };
+    let python = resolve_python(cfg)?;
     let what = normalize_what(&cfg.what);
     emit(tx, ctx, format!("Python：{}", python.display()));
     emit(tx, ctx, format!("目标数据目录：{}", root.display()));
@@ -395,7 +482,7 @@ fn run_sync(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
-    super::quark::hide_console(&mut cmd);
+    hide_console(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 Python 失败（{}）：{e}", python.display()))?;
@@ -816,7 +903,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("说明：采集脚本 scripts/upstream_sync_ext.py（--what all 依次 cb→lhb→moneyflow→north→attention，增量幂等）；落库 <数据目录>/ext_data/ 下的 parquet。触发后自动刷新上方新鲜度；配置保存在 .cache/settings.json 的 ext 段（可填 python_path 指定解释器）。")
+            RichText::new("说明：采集脚本 upstream_sync_ext.py（--what all 依次 cb→lhb→moneyflow→north→attention，增量幂等；仓库内不放 .py，按 <workspace>/scripts/ → <workspace>/../_scratch/research/ 查找，待 t77 移植为 Rust qupstream ext）；落库 <数据目录>/ext_data/ 下的 parquet。触发后自动刷新上方新鲜度；配置保存在 .cache/settings.json 的 ext 段（可填 python_path 指定解释器）。")
                 .size(FS_MICRO)
                 .color(FAINT),
         );
@@ -930,5 +1017,23 @@ mod tests {
         let res = run_sync(&ExtCfg::default(), &root, &workspace, &tx, &ctx);
         let err = res.unwrap_err();
         assert!(err.contains("upstream_sync_ext.py"), "{err}");
+        assert!(err.contains("_scratch"), "{err}");
+    }
+
+    #[test]
+    fn script_path_prefers_repo_then_scratch() {
+        let base = std::env::temp_dir().join(format!("qdesk_ext_script_test_{}", std::process::id()));
+        let ws = base.join("rustquant");
+        let scratch = base.join("_scratch").join("research");
+        std::fs::create_dir_all(&scratch).unwrap();
+        // 只在 _scratch 时能回退找到
+        std::fs::write(scratch.join(SCRIPT_NAME), "print('stub')\n").unwrap();
+        assert_eq!(script_path(&ws), Some(scratch.join(SCRIPT_NAME)));
+        // 仓库内存在时优先仓库内
+        let in_repo = ws.join("scripts");
+        std::fs::create_dir_all(&in_repo).unwrap();
+        std::fs::write(in_repo.join(SCRIPT_NAME), "print('stub')\n").unwrap();
+        assert_eq!(script_path(&ws), Some(in_repo.join(SCRIPT_NAME)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

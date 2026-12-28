@@ -801,7 +801,7 @@ fn cmd_data(args: &[String]) -> Result<()> {
                 );
             }
             if !any {
-                println!("（尚未采集：数据目录下没有 ext_data 文件；桌面端数据管理页可一键采集，或运行 scripts/upstream_sync_ext.py --what all --data-root <DIR>）");
+                println!("（尚未采集：数据目录下没有 ext_data 文件；桌面端数据管理页可一键采集，或运行仓库外采集脚本 _scratch/research/upstream_sync_ext.py --what all --data-root <DIR>（待 t77 移植为 Rust `qupstream ext`））");
             }
             if errors > 0 {
                 return Err(anyhow!("{errors} 个扩展数据源读取失败"));

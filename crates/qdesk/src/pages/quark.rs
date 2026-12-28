@@ -3,8 +3,8 @@
 //! 设计要点：
 //! - 登录状态由 `node quark-drive.cjs get-user-info` 判定；登录时后台运行 `node quark-drive.cjs login`
 //!   （自动打开浏览器授权页，界面同时给出可点击的授权链接作为兜底）；
-//! - 同步由 `python scripts/sync_datahub.py` 完成（只下载新增/更新文件、逐个校验 SHA256），
-//!   stdout/stderr 逐行流入界面日志，界面永不阻塞；
+//! - 同步由 `qupstream::sync_datahub`（Rust 移植版，原 `scripts/sync_datahub.py`）在后台线程完成
+//!   （只下载新增/更新文件、逐个校验 SHA256），进度逐行流入界面日志，界面永不阻塞；
 //! - 每个交易日（周一至周五）`auto_time`（默认 18:10）之后、已登录且当天未自动同步过时，由后台调度线程自动触发；
 //! - 同步成功后置位 `need_db_sync` / `need_info_refresh`，数据页随即刷新体检并触发 qdata 分片库同步；
 //! - 配置存放在 `<workspace>/.cache/settings.json` 的 `quark` 段（与 realtime / ths / wencai 等段并列）。
@@ -37,7 +37,6 @@ struct QuarkCfg {
     auto_sync: bool,
     auto_time: String,
     share_url: String,
-    python_path: String,
     node_path: String,
     cli_path: String,
     last_sync_at: String,
@@ -51,7 +50,6 @@ impl Default for QuarkCfg {
             auto_sync: true,
             auto_time: DEFAULT_AUTO_TIME.to_string(),
             share_url: DEFAULT_SHARE_URL.to_string(),
-            python_path: String::new(),
             node_path: String::new(),
             cli_path: String::new(),
             last_sync_at: String::new(),
@@ -94,9 +92,6 @@ fn load_cfg() -> QuarkCfg {
             cfg.share_url = u;
         }
     }
-    if let Some(p) = s("python_path") {
-        cfg.python_path = p;
-    }
     if let Some(p) = s("node_path") {
         cfg.node_path = p;
     }
@@ -134,7 +129,6 @@ fn save_cfg(cfg: &QuarkCfg) {
                 "auto_sync": cfg.auto_sync,
                 "auto_time": cfg.auto_time,
                 "share_url": cfg.share_url,
-                "python_path": cfg.python_path,
                 "node_path": cfg.node_path,
                 "cli_path": cfg.cli_path,
                 "last_sync_at": cfg.last_sync_at,
@@ -209,55 +203,6 @@ fn version_ok(exe: &Path, expect_prefix: &str) -> bool {
         }
         _ => false,
     }
-}
-
-/// 定位 Python 3：环境变量 RUSTQUANT_PYTHON → settings.quark.python_path → PATH 上的 python/python3
-/// → dsh 运行时自带 Python → uv 管理的 Python（新版本优先）。PATH 上的 WindowsApps 存根会被 `--version` 过滤掉。
-fn resolve_python(cfg: &QuarkCfg) -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("RUSTQUANT_PYTHON") {
-        if !p.trim().is_empty() {
-            cands.push(PathBuf::from(p.trim()));
-        }
-    }
-    if !cfg.python_path.trim().is_empty() {
-        cands.push(PathBuf::from(cfg.python_path.trim()));
-    }
-    cands.push(PathBuf::from("python"));
-    cands.push(PathBuf::from("python3"));
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        cands.push(
-            PathBuf::from(&home)
-                .join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"),
-        );
-        let uv = PathBuf::from(&home).join("AppData/Roaming/uv/python");
-        if let Ok(rd) = std::fs::read_dir(&uv) {
-            let mut dirs: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path().join("python.exe"))
-                .filter(|p| p.exists())
-                .collect();
-            dirs.sort();
-            dirs.reverse();
-            cands.extend(dirs);
-        }
-    }
-    for c in &cands {
-        if version_ok(c, "Python 3") {
-            return Ok(c.clone());
-        }
-    }
-    Err("找不到可用的 Python 3 解释器（已尝试 PATH、dsh 运行时与 uv 目录）；可在 .cache/settings.json 的 quark.python_path 指定 python.exe".into())
-}
-
-/// 供其它页面（扩展数据采集）定位 Python：RUSTQUANT_PYTHON → 页面自填路径 → settings.quark.python_path
-/// → PATH → dsh 运行时 → uv（与夸克同步共用同一套探测逻辑）。
-pub(super) fn python_for_tasks(explicit: &str) -> Result<PathBuf, String> {
-    let cfg = QuarkCfg {
-        python_path: explicit.trim().to_string(),
-        ..load_cfg()
-    };
-    resolve_python(&cfg)
 }
 
 /// 定位 node：环境变量 RUSTQUANT_NODE → settings.quark.node_path → PATH → dsh 运行时 → dsh-desktop 内置 node。
@@ -455,23 +400,6 @@ struct SyncSummary {
 }
 
 impl SyncSummary {
-    fn from_json(v: &serde_json::Value) -> Self {
-        let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-        Self {
-            downloaded: n("downloaded"),
-            up_to_date: n("skipped_up_to_date"),
-            over_50mb: n("skipped_over_50mb"),
-            missing_remote: n("skipped_missing_remote"),
-            failed: n("failed_checksum"),
-            not_selected: v.get("not_selected").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-            manifest_version: v
-                .get("manifest_version")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
-        }
-    }
-
     fn describe(&self) -> String {
         let mut s = format!(
             "新增/更新 {} 个 · 未变化 {} 个",
@@ -678,7 +606,7 @@ impl QuarkState {
         self.busy = Some(Busy::Sync);
         self.message = None;
         self.log.clear();
-        self.push_log("开始增量同步（scripts/sync_datahub.py）…".into());
+        self.push_log("开始增量同步（qupstream 夸克同步）…".into());
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let res = run_sync(&cfg, &root, &workspace, &tx, &ctx);
@@ -708,7 +636,7 @@ fn run_sync(
     tx: &Sender<QMsg>,
     ctx: &egui::Context,
 ) -> Result<SyncSummary, String> {
-    let python = resolve_python(cfg)?;
+    let _ = workspace;
     let node = resolve_node(cfg)?;
     let cli = cli_path(cfg);
     if !cli.exists() {
@@ -717,83 +645,33 @@ fn run_sync(
             cli.display()
         ));
     }
-    let script = workspace.join("scripts").join("sync_datahub.py");
-    if !script.exists() {
-        return Err(format!("找不到同步脚本：{}", script.display()));
-    }
-    emit(tx, ctx, format!("Python：{}", python.display()));
+    emit(tx, ctx, format!("Node：{}", node.display()));
     emit(tx, ctx, format!("目标数据目录：{}", root.display()));
-
-    let mut cmd = Command::new(&python);
-    cmd.arg("-u")
-        .arg(&script)
-        .arg("--cli")
-        .arg(&cli)
-        .arg("--node")
-        .arg(&node)
-        .arg("--share-url")
-        .arg(&cfg.share_url)
-        .arg("--local-dir")
-        .arg(root)
-        .current_dir(workspace)
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null());
-    hide_console(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 Python 失败（{}）：{e}", python.display()))?;
-
-    // stderr（进度行）由独立线程读取，避免管道写满阻塞子进程。
-    let stderr_thread = child.stderr.take().map(|se| {
-        let tx2 = tx.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(se).lines().map_while(Result::ok) {
-                let l = line.trim();
-                if !l.is_empty() {
-                    emit(&tx2, &ctx2, l.to_string());
-                }
-            }
-        })
-    });
-
-    let mut summary: Option<Result<SyncSummary, String>> = None;
-    if let Some(so) = child.stdout.take() {
-        for line in BufReader::new(so).lines().map_while(Result::ok) {
-            let l = line.trim();
-            if l.is_empty() {
-                continue;
-            }
-            if l.starts_with('{') {
-                match serde_json::from_str::<serde_json::Value>(l) {
-                    Ok(v) => {
-                        if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
-                            summary = Some(Err(err.to_string()));
-                        } else {
-                            summary = Some(Ok(SyncSummary::from_json(&v)));
-                        }
-                    }
-                    Err(e) => emit(tx, ctx, format!("摘要 JSON 解析失败：{e}")),
-                }
-            } else {
-                emit(tx, ctx, l.to_string());
-            }
+    let opts = qupstream::sync_datahub::SyncOptions {
+        cli,
+        node: node.to_string_lossy().into_owned(),
+        share_url: cfg.share_url.clone(),
+        passcode: String::new(),
+        prefixes: Vec::new(),
+        all: false,
+        local_dir: root.to_path_buf(),
+    };
+    let mut progress = |line: &str| {
+        let l = line.trim();
+        if !l.is_empty() {
+            emit(tx, ctx, l.to_string());
         }
-    }
-    let status = child.wait().map_err(|e| format!("等待同步进程失败：{e}"))?;
-    if let Some(th) = stderr_thread {
-        let _ = th.join();
-    }
-    match summary {
-        Some(r) => r,
-        None => Err(format!(
-            "同步脚本未输出结果（退出码 {:?}），请查看上方日志",
-            status.code()
-        )),
-    }
+    };
+    let summary = qupstream::sync_datahub::run_sync(&opts, &mut progress)?;
+    Ok(SyncSummary {
+        downloaded: summary.downloaded.len(),
+        up_to_date: summary.skipped_up_to_date.len(),
+        over_50mb: summary.skipped_over_50mb.len(),
+        missing_remote: summary.skipped_missing_remote.len(),
+        failed: summary.failed_checksum.len(),
+        not_selected: summary.not_selected,
+        manifest_version: summary.manifest_version.clone(),
+    })
 }
 
 fn run_login(cfg: &QuarkCfg, tx: &Sender<QMsg>, ctx: &egui::Context) -> Result<LoginInfo, String> {
@@ -1230,7 +1108,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("说明：同步脚本 scripts/sync_datahub.py（源自 a-stock-quark）只下载 qdata 核心数据集用到的文件（日线/复权/指数/涨跌停/股本/ST/主表/交易日历），单个文件超过 50MB 的会跳过；同步完成后自动刷新体检并触发分片库同步。配置保存在 .cache/settings.json 的 quark 段。")
+            RichText::new("说明：同步由内置 Rust 模块 qupstream（移植自 a-stock-quark 的 sync_datahub.py，仓库内不含 .py）在后台线程执行，只下载 qdata 核心数据集用到的文件（日线/复权/指数/涨跌停/股本/ST/主表/交易日历），单个文件超过 50MB 的会跳过；同步完成后自动刷新体检并触发分片库同步。配置保存在 .cache/settings.json 的 quark 段。")
                 .size(FS_MICRO)
                 .color(FAINT),
         );

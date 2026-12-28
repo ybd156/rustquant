@@ -3,6 +3,7 @@ name: Upstream Sync (wencai)
 # 每周检查问财上游：HeRiki/pywencai-enhanced 最新 commit 与关键文件指纹，
 # 更新 crates/qwencai/UPSTREAM.json 并开 PR。
 # 不下载仓库压缩包、不改写 vendor JS（hexin-v.js 变化时在 PR 里标 ⚠ 由人工复核）。
+# 同步工具为 Rust crate `qupstream`（`qupstream upstream-sync --kind wencai`）。
 
 on:
   schedule:
@@ -22,23 +23,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.12"
+          key: upstream-sync
 
       - name: Sync UPSTREAM.json
         id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/upstream_sync_wencai.py \
+          # --no-default-features 跳过 ddb 子命令（不编译原生 libduckdb），只构建上游同步逻辑
+          cargo run --release -p qupstream --no-default-features -- upstream-sync \
+            --kind wencai \
             --manifest crates/qwencai/UPSTREAM.json \
             --body-out "${{ runner.temp }}/pr-body.md"
           echo "--- diff ---"
           git --no-pager diff -- crates/qwencai/UPSTREAM.json || true
 
       - name: Validate UPSTREAM.json is valid JSON
-        run: python -c "import json;json.load(open('crates/qwencai/UPSTREAM.json',encoding='utf-8'));print('UPSTREAM.json ok')"
+        run: jq empty crates/qwencai/UPSTREAM.json && echo "UPSTREAM.json ok"
 
       - name: Open pull request
         if: steps.sync.outputs.changed == 'true'

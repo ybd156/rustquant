@@ -3,7 +3,7 @@
 PR: https://github.com/ybd156/rustquant/pull/4 （feat/t43-p0-ext-data @ ae8fe62，CI run 52216755970 success，已合入 main adac85e）
 
 ## 1. 可转债（`ext_data/cb/`）
-- 采集：`python scripts/upstream_sync_ext.py --what cb [--since YYYY-MM-DD] [--until YYYY-MM-DD]`
+- 采集：`python ../_scratch/research/upstream_sync_ext.py --what cb [--since YYYY-MM-DD] [--until YYYY-MM-DD]`
   - 东财 `RPTA_WEB_KZZ_LS`（date-only 过滤，`sortColumns=date,zcode`，pageSize=8000）：`SWAPVALUE`→`conv_value`（转股价值），`SWAPOR`→`premium`（溢价率 %），`FCLOSE`→参考价。
   - `RPT_BOND_CB_LIST`：刷新 `cb_list.parquet` 全量字段；`TRANSFER_PRICE`（当前转股价）由面板最新 `transfer_price` 回写。
   - 口径：`transfer_price = ROUND(100 * stock_close / conv_value, 4)`（`stock_close` 为面板已有正股价）；`dual_low = ROUND(close + premium, 4)`。
@@ -17,7 +17,7 @@ PR: https://github.com/ybd156/rustquant/pull/4 （feat/t43-p0-ext-data @ ae8fe62
   - 未匹配：KZZ_LS 中约 2 万行属于面板与 cb_list 不含的 71 只新债/EB（137xxx/117xxx/810xxx 等），未纳入。
 
 ## 2. 龙虎榜（`ext_data/lhb/`）
-- 采集：`python scripts/upstream_sync_ext.py --what lhb [--since YYYY-MM-DD] [--until YYYY-MM-DD]`
+- 采集：`python ../_scratch/research/upstream_sync_ext.py --what lhb [--since YYYY-MM-DD] [--until YYYY-MM-DD]`
   - `RPT_DAILYBILLBOARD_DETAILSNEW` → `lhb_detail_{YYYY}.parquet`（26 列白名单，主键 TRADE_ID）
   - `RPT_ORGANIZATION_TRADE_DETAILS` → `lhb_org_{YYYY}.parquet`（19 列，键 TRADE_DATE+SECURITY_CODE+EXPLANATION）
   - `RPT_BILLBOARD_DAILYDETAILSBUY` + `...SELL` → `lhb_seat_{YYYY}.parquet`（16 列，含 `direction`=buy/sell）
@@ -42,4 +42,4 @@ PR: https://github.com/ybd156/rustquant/pull/4 （feat/t43-p0-ext-data @ ae8fe62
 ## 5. 后续
 - 共享真数据根 `行情/quant_data_v2` 的分片库尚未重建新 4 个 Ds：合入后执行 `rustquant data sync`（或等 t48 每日自动更新）即可生成 `cb_valuation`/`lhb_*` 分片。
 - 龙虎榜历史目前只抓 2025-12-01 起 13 个月；如需 2014 起全历史：`--what lhb --since 2014-11-17`（约 30–40 分钟）。
-- t44 的 moneyflow/northbound/attention 数据集（Ds 与采集已在其分支）将在其 rebase 后并入同一 `db.rs` / `scripts/upstream_sync_ext.py`。
+- t44 的 moneyflow/northbound/attention 数据集（Ds 与采集已在其分支）将在其 rebase 后并入同一 `db.rs` / 扩展采集脚本（仓库外 `_scratch/research/upstream_sync_ext.py`）。
