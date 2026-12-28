@@ -215,6 +215,40 @@ let board: MarketBoard = fetch_board()?; // 8 个子项并行、错误隔离（�
 - **东财 `push2.eastmoney.com` 限流**：连续 60+ 次 `clist` 请求后该域名及镜像（`1./7./82.push2`、`push2delay`、`push2his`）全部连接失败（curl `000`），约 10 分钟未恢复；`push2ex`、`qt.gtimg.cn`、新浪域名正常。因此 breadth 改为新浪优先，sectors 在东财失败时自动走腾讯板块榜（实测返回 31 条：电力设备 +1.06%、煤炭 +0.93% … 农林牧渔 -1.37%）；
 - 板块榜条数/口径差异：东财 495 细分行业 vs 腾讯 31 申万一级，兜底时 `code` 形如 `pt01801730`。
 
+### 2.2 财经日历（`calendar`，t31）
+
+```rust
+use qrealtime::calendar::{
+    fetch_trade_calendar, fetch_trade_calendar_from, is_trading_date, latest_trading_date,
+    fetch_econ_calendar, fetch_ipo_applies, fetch_unlocks, fetch_earnings_appoints, fetch_dividends,
+    fetch_calendar, fetch_calendar_with, month_range, today_beijing,
+    TradeDay, EconEvent, IpoApply, UnlockEvent, EarningsAppoint, DividendEvent,
+    CalendarKind, CalendarEvent, CalendarDay, CalendarSnapshot,
+};
+
+let days: Vec<TradeDay> = fetch_trade_calendar()?;        // 本地 parquet：1990-12-19 ~ 2027-12-31，共 9040 个交易日
+is_trading_date(&days, "2026-12-28");                     // true；latest_trading_date(&days, today)
+let snap: CalendarSnapshot = fetch_calendar("2026-12-01", "2026-12-31"); // 5 类事件并发抓取（约 1.2s）
+snap.ok(); snap.total(); snap.errors;                     // 错误隔离：单源失败不拖垮其它源
+for day in snap.days() { /* CalendarDay { date, econ, ipos, unlocks, earnings, dividends } */ }
+snap.day("2026-12-31").map(|d| d.total());               // 单日聚合；CalendarDay::all() 展开为 CalendarEvent
+```
+
+- 交易日历：`<data_root>/reference/trade_calendar.parquet`（`date/is_open/prev_open/next_open`，只保留 `is_open=true` 的交易日），数据根由 `qcore::resolve_data_root(None)` 解析（`RUSTQUANT_DATA_ROOT` 或工作区默认路径）；文件缺失返回 Err。
+- 5 类事件（东财数据中心 `datacenter-web.eastmoney.com/api/data/v1/get`，`Referer: https://data.eastmoney.com/`，每页 100 条、最多 20 页 / 1000 行）：
+
+| 类别 `CalendarKind` | reportName | 关键字段 |
+| --- | --- | --- |
+| `Econ` 财经事件/经济数据 | `RPT_ECONOMICVALUE_FOCUS` | `EconEvent{id,date,time,start,end,kind,city,title,content}`；`kind` 取 `FE_TYPE`（经济数据/行业会议/高峰论坛/事件/其他） |
+| `Ipo` 新股申购 | `RPTA_APP_IPOAPPLY` | `IpoApply{code,name,apply_code,apply_date,listing_date,issue_price,online_apply_upper,issue_num,industry,market,issue_state}` |
+| `Unlock` 限售解禁 | `RPT_LIFT_STAGE` | `UnlockEvent{code,name,free_date,free_shares,lift_market_cap,shares_type,b20_adjchrate,a20_adjchrate,free_ratio,total_ratio,holder_num,market}`（`free_shares` 万股、`lift_market_cap` 万元） |
+| `Earnings` 财报预约披露 | `RPT_PUBLIC_BS_APPOIN` | `EarningsAppoint{code,name,report_name,report_date,appoint_date,first_appoint_date,actual_date,published,change,change_days,quarter,board}` |
+| `Dividend` 分红送转 | `RPT_SHAREBONUS_DET` | `DividendEvent{code,name,ex_date,record_date,plan_notice_date,notice_date,report_date,bonus_it_ratio,bonus_ratio,it_ratio,cash_rmb,dividend_ratio,progress,plan}`（`cash_rmb` 元/10 股） |
+
+- 日期过滤坑（实测）：东财 `filter` 上界只写 `<= '2026-12-28'` 会丢掉当天带时分的事件（3 条 vs 9 条），所以上界统一补成 `'end 23:59:59'`（`range_filter`）；空结果（`success=false` + `code=9201` / `message` 含「为空」）视为空页 `Ok(vec![])`，不是错误。
+- `CalendarEvent{kind: Option<CalendarKind>, date, code, title, detail, tag}`：`tag` 为中文可读标签（如 `经济数据`/`事件`/`新股申购`/`限售解禁`/`财报预约`/`分红送转`），`detail` 由各源关键字段拼成（无内容时只留地区/代码等，不出现悬空分隔符）。
+- 实测（2026-12-28，`cargo run -q -p qrealtime --example calendar_live -- [all|trade|econ|ipo|unlock|earnings|dividend|range <start> <end>]`）：`fetch_calendar("2026-12-01","2026-12-31")` → `ok=true total=1117`（econ 788 / ipo 9 / unlock 169 / earnings 1 / dividend 150），31 天全部有日期桶，耗时约 1.18s。
+
 ## 3. 存储
 
 - 库文件：`<workspace>/.cache/db/realtime.duckdb`（与 qdata 的 `meta.duckdb` 同目录；环境变量 `RUSTQUANT_DB` 可覆盖目录，便于隔离测试）。
@@ -240,9 +274,10 @@ let board: MarketBoard = fetch_board()?; // 8 个子项并行、错误隔离（�
 - 时间：北京时间换算（与 Node `Date` 对照值）、`weekday`、交易时段边界（09:14 / 09:15 / 15:05 / 15:06 / 周末 / 节假日）；
 - 存储：内存 DuckDB 建表、行情 upsert 覆盖、新闻幂等写入、最近 N 条排序、prune、空写入；
 - 政策：10 个固定样例的解析（gov.cn JSON、证监会列表/政策、央行 title 属性、发改委/财政部/上交所/深交所列表、东财 JSON）、分类/标签/个股/情绪/重要度、去重与 `limit`、存储幂等与按分类/标签/个股过滤；
+- 日历：5 类东财固定样例（`tests/data/calendar_*.json`，含空结果样例）解析与字段映射、`CalendarSnapshot` 按日期分组、日期区间校验（非法区间在联网前 Err）、`month_range` 闰年、`trade_day_helpers`、错误隔离（`fetch_calendar_isolates_errors_without_network`，21 个）；
 - HTTP：重试/错误隔离/并发保序（本地 mock 闭包，无网络）；
 - 组合：`SyncReport::ok()` 语义、`default_watchlist()` 重导出（含 000300.SH / 399006.SZ）。
 
 ## 6. CI
 
-推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（93 个单测，不依赖网络；board 23 个）。
+推送后由 GitHub Actions 编译验证（`windows-latest`，`cargo build --release --workspace` + `cargo test --release --workspace`）；同样可在本机执行 `cargo test -p qrealtime`（114 个单测，不依赖网络；board 23 个、calendar 21 个）。
