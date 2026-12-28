@@ -26,7 +26,7 @@ use qrealtime::{
     NewsItem, PolicyItem, Quote, RealtimeStore,
 };
 
-use crate::rt::SignalRow;
+use crate::rt::{SignalRow, REALTIME_DB_LOCK};
 use crate::theme::*;
 
 const ANALYSIS_SHOW_DEFAULT: usize = 12;
@@ -727,6 +727,10 @@ pub fn run_once(root: &str, cfg: &AutoConfig, inputs: &AutoInputs) -> Result<Aut
     let mut news: Vec<NewsItem> = Vec::new();
     let mut policies: Vec<PolicyItem> = Vec::new();
     let mut quotes: Vec<Quote> = Vec::new();
+    // 与 rt 采集线程串行化同一进程内的实时库打开/读写，避免 DuckDB 进程内文件锁冲突。
+    let db_guard = REALTIME_DB_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match open_store_retry() {
         Ok(store) => {
             if let Some(q) = &fetched_quotes {
@@ -767,6 +771,7 @@ pub fn run_once(root: &str, cfg: &AutoConfig, inputs: &AutoInputs) -> Result<Aut
             }
         }
     }
+    drop(db_guard);
     if news.len() > AUTO_NEWS_KEEP {
         news.truncate(AUTO_NEWS_KEEP);
     }
