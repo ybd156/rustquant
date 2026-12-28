@@ -22,6 +22,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use qcore::{ts_to_date, Bar, Date, IndexBar, Limit, SecurityInfo};
 
 pub mod db;
+pub mod ext;
 
 pub struct Store {
     pub root: PathBuf,
