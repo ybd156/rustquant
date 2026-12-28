@@ -16,7 +16,7 @@
 | 东财公告列表 API | — | — | **不可用**：`np-anotice-stock` 忽略 `stock_list`，返回全市场公告 |
 | `RPTA_WEB_KZZ_LS`（日频估值） | — | 已被 `cb_daily_panel` 使用 | **不含公告日/条款字段**，只含日频估值（SWAPVALUE/SWAPOR/PUREBONDVALUE 等） |
 
-## 1. 东财 `RPT_BOND_CB_LIST`（datacenter，token 同 upstream_sync_ext.py）
+## 1. 东财 `RPT_BOND_CB_LIST`（datacenter，token 同 `crates/qupstream/src/ext/mod.rs`）
 
 - 全量 1072 行（已含 764 只已退市债），一页 500 翻 3 页；单只过滤 `filter=(SECURITY_CODE="113643")` 可用。
 - 72 个字段，与条款相关的非空计数（1072 行）：
@@ -71,7 +71,7 @@
 ## 7. 复现
 
 ```bash
-python ../_scratch/research/upstream_sync_ext.py --what cb_terms --data-root <root>            # 增量（默认）
-python ../_scratch/research/upstream_sync_ext.py --what cb_terms --data-root <root> --full-adj # adj_logs 全量重抓
-python ../_scratch/research/upstream_sync_ext.py --what all --data-root <root>                 # all 已含 cb_terms
+qupstream ext --what cb_terms --data-root <root>            # 增量（默认）
+qupstream ext --what cb_terms --data-root <root> --full-adj # adj_logs 全量重抓
+qupstream ext --what all --data-root <root>                 # all 已含 cb_terms
 ```

@@ -36,15 +36,15 @@ stdout 为单行 JSON 摘要（`ok` / `downloaded` / `skipped_up_to_date` / `ski
 
 ## 扩展数据源新鲜度与每日自动采集（ext_data）
 
-模块：`src/pages/ext.rs`（界面 + 调度 + 执行），数据扫描在 `qdata::ext`（`crates/qdata/src/ext.rs`），采集脚本 `upstream_sync_ext.py`（`--what all|cb|lhb|moneyflow|north|attention --data-root <root>`；仓库内不放 `.py`：按 `RUSTQUANT_EXT_SCRIPT` → `<workspace>/scripts/` → `<workspace>/../_scratch/research/` 查找，待 t77 移植为 Rust `qupstream ext`）。
+模块：`src/pages/ext.rs`（界面 + 调度 + 执行），数据扫描在 `qdata::ext`（`crates/qdata/src/ext.rs`），采集引擎为 Rust `qupstream::ext`（`qupstream ext --what all|cb|cb_terms|lhb|moneyflow|north|attention --data-root <root>`，源码 `crates/qupstream/src/ext/`；桌面端在进程内直接调用 `qupstream::ext::run_ext`，不依赖 Python / 外部脚本）。
 
 - **新鲜度卡片**：数据管理页底部（夸克卡片之下），只读 `<数据目录>/ext_data/*.parquet`，不依赖分片库、不抢 DB 锁。固定顺序 5 源：可转债估值 `cb/cb_daily_panel.parquet`（`conv_value` 非空行）、龙虎榜 `lhb/lhb_detail_*.parquet`（附机构/席位行数）、资金流 `moneyflow/mf_daily_*.parquet`、北向资金 `northbound/north_deal_*.parquet`（附季度持股快照日期）、关注度榜单 `attention/{em_pop,ths_hot}_*.parquet`。列：最新日期 / 最新日条数 / 累计条数 / 状态（以数据体检 `last_day` 为基准：最新、滞后 N 天、缺失）/ 说明；损坏文件只在该源显示「读取失败」，不中断其它源。
 - **自动触发**（当日最多一次，`last_auto_date`；周末跳过；非交易日读 `reference/trade_calendar.parquet` 后跳过，读不到时退化为「工作日即尝试」）：
   1. 夸克网盘当日同步成功后立即触发（`quark.rs` 的 `QMsg::SyncDone` Ok 分支调用 `ext::on_quark_sync_done()`，调度线程每 30 秒 tick 一次，下一 tick 即启动）；
   2. 交易日 `auto_time`（默认 `18:20`，晚于夸克 `18:10`）之后定时兜底触发。
 - **手动采集**：点「立即采集」不受限制（并把当日标记为已自动处理，避免随后再自动跑一次）；「重新扫描」只刷新新鲜度。采集完成后自动重新扫描并刷新数据体检（`App::start_info`）。
-- **执行**：后台线程 `python -u <upstream_sync_ext.py> --what <what> --data-root <root>`（cwd = workspace，`PYTHONIOENCODING=utf-8`/`PYTHONUTF8=1`，无窗口），stderr 逐行进界面日志（最新在上，最多 200 行），非 0 退出码显示「采集脚本退出码 N：最后一行 stderr」；界面始终不阻塞。依赖 `<workspace>/bin/duckdb.dll`（与 qdata 分片库相同的 DLL，不入库）。Python 定位由本页自行完成（`RUSTQUANT_PYTHON` → `ext.python_path` → PATH → dsh 运行时 → uv）。
-- **配置**：`.cache/settings.json` 的 `ext` 段：`auto_sync`（默认 true）、`auto_time`（默认 `18:20`）、`what`（默认 `all`）、`python_path`、`last_run_at`、`last_summary`、`last_auto_date`。只改写 `ext` 段，保留其它段。
+- **执行**：后台线程调用 `qupstream::ext::run_ext`（进度回调逐行进界面日志，最新在上，最多 200 行），失败时显示错误信息（数据根目录无效 / 网络错误 / DuckDB 写入失败）；界面始终不阻塞。DuckDB 由 `qupstream` 的 `ddb` 特性（默认开启）静态链接，不再需要 `bin/duckdb.dll` 或 Python。
+- **配置**：`.cache/settings.json` 的 `ext` 段：`auto_sync`（默认 true）、`auto_time`（默认 `18:20`）、`what`（默认 `all`）、`last_run_at`、`last_summary`、`last_auto_date`。只改写 `ext` 段，保留其它段。
 - **命令行**：`rustquant data ext [--data-root PATH]` 只读打印同一份新鲜度表（`qdata::ext::scan_ext_freshness`）。
 - **耗时参考**（真机实测）：`attention` <2 秒、`cb` 日增量约 10 秒、`lhb` 约 30 秒、`north` 约 30 秒、`moneyflow` 全市场约 15 分钟。
 

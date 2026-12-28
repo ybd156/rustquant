@@ -4,6 +4,7 @@
 //! - `sync-datahub`：夸克网盘 a-stock-quark 增量同步（原 `scripts/sync_datahub.py`）
 //! - `upstream-sync --kind quark|ths|wencai`：GitHub 上游清单同步（原 `scripts/upstream_sync_*.py`）
 //! - `ddb [SQL]`：只读 DuckDB 查询（原 `scripts/research/ddb.py`）
+//! - `ext`：ext_data 扩展数据补采（原 `scripts/upstream_sync_ext.py`）
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ fn usage() -> String {
         "                        [--prefix PREFIX]... [--all] [--local-dir DIR]",
         "  qupstream upstream-sync --kind quark|ths|wencai [--manifest PATH] [--body-out PATH] [--now TS]",
         "  qupstream ddb [SQL] [--db PATH] [--max-rows N]",
+        "  qupstream ext [--what cb|cb_terms|lhb|moneyflow|north|attention|all] [--data-root DIR] [--since YYYY-MM-DD] [--until YYYY-MM-DD]",
         "  qupstream --help | --version",
     ]
     .join("\n")
@@ -129,6 +131,24 @@ fn main() -> ExitCode {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("ddb 失败：{e}");
+                        1
+                    }
+                }
+            }
+            #[cfg(not(feature = "ddb"))]
+            {
+                let _ = rest;
+                eprintln!("qupstream 未启用 ddb 特性（需要 libduckdb）：请不带 --no-default-features 构建");
+                2
+            }
+        }
+        "ext" => {
+            #[cfg(feature = "ddb")]
+            {
+                match qupstream::ext::run_ext_cli(rest) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        eprintln!("ext 失败：{e}");
                         1
                     }
                 }
