@@ -22,6 +22,9 @@ pub const PAGE_SIZE: usize = 50; // entries per share-detail page
 
 /// 公开分享链接（a-stock-quark 主数据集，提取码已带在 URL 里）。
 pub const DEFAULT_SHARE_URL: &str = "https://pan.quark.cn/s/363de4ac7e04?pwd=D7f8";
+/// 默认转存到的网盘目录名（相对网盘根）。网盘目录里的 fid 才是可 `browse`/`download` 的 fid；
+/// 分享链接自己的 fid 直接 download 会报 `21001 文件找不到`，所以必须「先转存再读网盘目录」。
+pub const DEFAULT_SAVE_DIR: &str = "quant_data_latest";
 /// 默认同步范围：与 qdata 核心数据集（日线/复权/指数/涨跌停/股本/ST/主表/交易日历）一致。
 pub const DEFAULT_PREFIXES: &[&str] = &[
     "stock/1d/",
@@ -145,6 +148,35 @@ pub fn dir_may_contain(rel_dir: &str, prefixes: &[String]) -> bool {
     })
 }
 
+/// 拆掉网盘重名副本后缀：`manifest(1).json` / `name.ext(1)` -> (`manifest.json` / `name.ext`, true)。
+/// `saveas` 重复转存会生成 `(N)` 副本，规范化后与原名落到同一个相对路径，由 updated_at 决定取哪份。
+pub fn split_dup_suffix(name: &str) -> (String, bool) {
+    // 形如 "name.ext(1)" / "name(1)"
+    if let Some(open) = name.rfind('(') {
+        if let Some(digits) = name[open + 1..].strip_suffix(')') {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return (name[..open].to_string(), true);
+            }
+        }
+    }
+    // 形如 "manifest(1).json"
+    if let Some(open) = name.rfind('(') {
+        let rest = &name[open..];
+        if let Some(close) = rest.find(')') {
+            let digits = &rest[1..close];
+            let tail = &rest[close + 1..];
+            if !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && tail.starts_with('.')
+                && tail.len() > 1
+            {
+                return (format!("{}{}", &name[..open], tail), true);
+            }
+        }
+    }
+    (name.to_string(), false)
+}
+
 /// Join a relative POSIX path (from manifest / remote index) onto a local root.
 fn rel_join(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -161,6 +193,13 @@ pub struct RemoteEntry {
     pub fid: String,
     pub size: u64,
     pub updated_at: i64,
+}
+
+/// 网盘里已转存的分享目录（`get-share-saved-dir` 的返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDir {
+    pub pdir_fid: String,
+    pub pdir_name: String,
 }
 
 /// Abstraction over the quark-drive CLI invocation so tests can inject a fake runner.
@@ -288,6 +327,189 @@ impl QuarkShareClient {
 
     fn run(&self, args: &[String]) -> Result<Value, String> {
         self.runner.run(args)
+    }
+
+    /// 带提取码的分享 URL（CLI 对子目录分享只在 URL 带 pwd 时生效）。
+    pub fn url_with_pwd(&self) -> String {
+        if self.passcode.is_empty() {
+            self.share_url.clone()
+        } else {
+            format!("{}?pwd={}", self.share_url, self.passcode)
+        }
+    }
+
+    /// 网盘里已转存的分享目录（`get-share-saved-dir`）；尚未转存返回 `None`。
+    pub fn saved_dir(&self) -> Result<Option<SavedDir>, String> {
+        let args = vec![
+            "get-share-saved-dir".to_string(),
+            "--url".to_string(),
+            self.url_with_pwd(),
+        ];
+        let res = self.run(&args)?;
+        if res.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return Ok(None);
+        }
+        let fid = res.pointer("/data/pdir_fid").and_then(|v| v.as_str()).unwrap_or("");
+        if fid.is_empty() {
+            return Ok(None);
+        }
+        let name = res.pointer("/data/pdir_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        Ok(Some(SavedDir {
+            pdir_fid: fid.to_string(),
+            pdir_name: name,
+        }))
+    }
+
+    /// 分享自上次转存后新增/更新的文件数（`get-share-update-files`）。
+    pub fn share_update_count(&self) -> Result<u64, String> {
+        let args = vec![
+            "get-share-update-files".to_string(),
+            "--url".to_string(),
+            self.url_with_pwd(),
+        ];
+        let res = self.run(&args)?;
+        if res.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return Err(format!("get-share-update-files failed: {res}"));
+        }
+        Ok(res
+            .pointer("/data/file_count")
+            .and_then(|v| v.as_u64())
+            .or_else(|| res.pointer("/data/total").and_then(|v| v.as_u64()))
+            .unwrap_or(0))
+    }
+
+    /// 首次转存：把分享保存到网盘目录 `to_dir`（相对网盘根，如 `quant_data_latest`）。
+    pub fn save_share(&self, to_dir: &str) -> Result<(), String> {
+        let mut args = vec!["saveas".to_string(), "--url".to_string(), self.url_with_pwd()];
+        let dir = to_dir.trim();
+        if !dir.is_empty() {
+            args.push("--to-pdir-path".to_string());
+            args.push(dir.to_string());
+        }
+        let res = self.run(&args)?;
+        if res.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return Err(format!("saveas failed: {res}"));
+        }
+        Ok(())
+    }
+
+    /// 增量转存：只把分享里新增/更新的文件写入上次转存目录（`saveas-update`）。
+    pub fn save_share_update(&self) -> Result<(), String> {
+        let args = vec!["saveas-update".to_string(), "--url".to_string(), self.url_with_pwd()];
+        let res = self.run(&args)?;
+        if res.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return Err(format!("saveas-update failed: {res}"));
+        }
+        Ok(())
+    }
+
+    /// 确保分享已转存到自己的网盘并追平更新，返回网盘保存目录（fid 每次现查，不缓存）。
+    pub fn ensure_saved(&self, save_dir: &str, progress: &mut dyn FnMut(&str)) -> Result<SavedDir, String> {
+        if let Some(sd) = self.saved_dir()? {
+            match self.share_update_count() {
+                Ok(0) => {}
+                Ok(n) => {
+                    progress(&format!("分享有 {n} 个新增/更新文件，增量转存到网盘目录 {}…", sd.pdir_name));
+                    self.save_share_update()?;
+                }
+                Err(e) => progress(&format!("检查分享更新失败（忽略，直接使用已转存目录）: {e}")),
+            }
+            return Ok(sd);
+        }
+        let dir = if save_dir.trim().is_empty() { DEFAULT_SAVE_DIR } else { save_dir.trim() };
+        progress(&format!("分享尚未转存，首次转存到网盘目录 {dir}…"));
+        self.save_share(dir)?;
+        self.saved_dir()?
+            .ok_or_else(|| format!("转存后仍未找到网盘保存目录 {dir}"))
+    }
+
+    /// 列出网盘目录全部条目（`browse --all --task-dir`，完整结果在 CLI 写出的 JSONL 文件里）。
+    pub fn browse_dir(&self, pdir_fid: &str, task_dir: &Path) -> Result<Vec<Value>, String> {
+        // quark-drive CLI 的 `browse --task-dir` 要求目录已存在（否则返回 ENOENT），这里先建好。
+        fs::create_dir_all(task_dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", task_dir.display()))?;
+        let args = vec![
+            "browse".to_string(),
+            "--parent-fid".to_string(),
+            pdir_fid.to_string(),
+            "--all".to_string(),
+            "--task-dir".to_string(),
+            task_dir.to_string_lossy().into_owned(),
+        ];
+        let res = self.run(&args)?;
+        if res.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return Err(format!("browse failed for pdir={pdir_fid}: {res}"));
+        }
+        let data = res.get("data").cloned().unwrap_or(Value::Null);
+        if let Some(fp) = data.get("file_path").and_then(|v| v.as_str()) {
+            if !fp.is_empty() {
+                let text =
+                    fs::read_to_string(fp).map_err(|e| format!("读取 browse 结果失败 {fp}: {e}"))?;
+                let mut out = Vec::new();
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        out.push(v);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        Ok(data.get("file_list").and_then(|v| v.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// 递归列出网盘保存目录：相对 POSIX 路径 -> RemoteEntry。
+    /// 网盘 fid 含易变前缀（`~...|suffix`），所以每次同步都现 browse 现下载，不缓存 fid。
+    pub fn list_drive_tree(
+        &self,
+        root_fid: &str,
+        task_dir: &Path,
+    ) -> Result<HashMap<String, RemoteEntry>, String> {
+        let mut index = HashMap::new();
+        self.walk_drive(root_fid, "", task_dir, &mut index)?;
+        Ok(index)
+    }
+
+    fn walk_drive(
+        &self,
+        pdir_fid: &str,
+        prefix: &str,
+        task_dir: &Path,
+        index: &mut HashMap<String, RemoteEntry>,
+    ) -> Result<(), String> {
+        for it in self.browse_dir(pdir_fid, task_dir)? {
+            let raw_name = it.get("filename").and_then(|x| x.as_str()).unwrap_or("");
+            if raw_name.is_empty() {
+                continue;
+            }
+            let (name, is_dup) = split_dup_suffix(raw_name);
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let fid = it.get("fid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if it.get("file_type").and_then(|x| x.as_str()) == Some("0") {
+                if dir_may_contain(&rel, &self.prefixes) {
+                    self.walk_drive(&fid, &rel, task_dir, index)?;
+                }
+            } else {
+                let size = it.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                let updated_at = it.get("updated_at").and_then(|x| x.as_i64()).unwrap_or(0);
+                let entry = RemoteEntry { fid, size, updated_at };
+                let replace = match index.get(&rel) {
+                    None => true,
+                    Some(old) => updated_at > old.updated_at || (updated_at == old.updated_at && !is_dup),
+                };
+                if replace {
+                    index.insert(rel, entry);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Recursively map relative POSIX paths -> RemoteEntry in the shared folder.
@@ -587,6 +809,8 @@ pub struct SyncOptions {
     pub node: String,
     pub share_url: String,
     pub passcode: String,
+    /// 转存到的网盘目录名（相对网盘根）；空则用 [`DEFAULT_SAVE_DIR`]。
+    pub save_dir: String,
     pub prefixes: Vec<String>,
     pub all: bool,
     pub local_dir: PathBuf,
@@ -650,12 +874,18 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
         format!("{} 个核心前缀", prefixes.len())
     };
     progress(&format!("同步范围 {scope}"));
-    progress("读取网盘分享目录…");
 
     let client = QuarkShareClient::new(&cli, &opts.share_url, &opts.passcode, "datahub-sync", &prefixes, &opts.node);
-    let remote_index = client.list_share_tree()?;
+    // 分享链接自己的 fid 不能直接下载（21001 文件找不到），必须先转存进网盘，再读网盘目录拿 fid。
+    progress("确认分享已转存到网盘…");
+    let saved = client.ensure_saved(&opts.save_dir, progress)?;
+    progress(&format!("读取网盘目录 {}（{}）…", saved.pdir_name, saved.pdir_fid));
+    let browse_task = std::env::temp_dir().join(format!("rustquant-quark-browse-{}", std::process::id()));
+    let tree = client.list_drive_tree(&saved.pdir_fid, &browse_task);
+    let _ = fs::remove_dir_all(&browse_task);
+    let remote_index = tree?;
     let Some(manifest_meta) = remote_index.get("manifest.json") else {
-        return Err("分享目录里没有 manifest.json".to_string());
+        return Err("网盘目录里没有 manifest.json".to_string());
     };
     let manifest_fid = manifest_meta.fid.clone();
 
@@ -948,5 +1178,209 @@ mod tests {
     fn normalize_prefixes_matches_python_lstrip() {
         let out = normalize_prefixes(&["stock\\1d\\".to_string(), "./reference/x".to_string(), "  ".to_string(), "a".to_string()]);
         assert_eq!(out, vec!["stock/1d/".to_string(), "reference/x".to_string(), "a".to_string()]);
+    }
+
+    type Handler = Box<dyn Fn(&[String]) -> Result<Value, String> + Send + Sync>;
+
+    struct FnRunner {
+        handler: Handler,
+    }
+
+    impl CliRunner for FnRunner {
+        fn run(&self, args: &[String]) -> Result<Value, String> {
+            (self.handler)(args)
+        }
+    }
+
+    fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+    }
+
+    #[test]
+    fn dup_suffix_is_stripped() {
+        assert_eq!(split_dup_suffix("manifest(1).json"), ("manifest.json".to_string(), true));
+        assert_eq!(split_dup_suffix("data.parquet(2)"), ("data.parquet".to_string(), true));
+        assert_eq!(split_dup_suffix("stock(1)"), ("stock".to_string(), true));
+        assert_eq!(split_dup_suffix("manifest.json"), ("manifest.json".to_string(), false));
+        assert_eq!(split_dup_suffix("foo(bar).x"), ("foo(bar).x".to_string(), false));
+        assert_eq!(split_dup_suffix("name().x"), ("name().x".to_string(), false));
+    }
+
+    #[test]
+    fn ensure_saved_reuses_saved_dir_and_applies_updates() {
+        use std::sync::{Arc, Mutex};
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let runner = FnRunner {
+            handler: Box::new(move |args: &[String]| {
+                c2.lock().unwrap().push(args.to_vec());
+                match args[0].as_str() {
+                    "get-share-saved-dir" => Ok(json!({"code": 0, "data": {"pdir_fid": "saved_fid", "pdir_name": "quant_data_latest"}})),
+                    "get-share-update-files" => Ok(json!({"code": 0, "data": {"file_count": 3, "total": 3}})),
+                    "saveas-update" => Ok(json!({"code": 0, "data": {}})),
+                    other => Err(format!("unexpected command {other}")),
+                }
+            }),
+        };
+        let c = QuarkShareClient::new("cli.cjs", "https://pan.quark.cn/s/abc?pwd=b9dp", "", "t", &[], "node")
+            .with_runner(Box::new(runner));
+        let mut logs = Vec::new();
+        let mut progress = |line: &str| logs.push(line.to_string());
+        let sd = c.ensure_saved("quant_data_latest", &mut progress).unwrap();
+        assert_eq!(sd.pdir_fid, "saved_fid");
+        assert_eq!(sd.pdir_name, "quant_data_latest");
+        let locked = calls.lock().unwrap();
+        let names: Vec<String> = locked.iter().map(|a| a[0].clone()).collect();
+        assert_eq!(names, vec!["get-share-saved-dir", "get-share-update-files", "saveas-update"]);
+        assert_eq!(arg_val(&locked[0], "--url"), Some("https://pan.quark.cn/s/abc?pwd=b9dp"));
+        assert_eq!(arg_val(&locked[2], "--url"), Some("https://pan.quark.cn/s/abc?pwd=b9dp"));
+        assert!(logs.iter().any(|l| l.contains("3 个新增")), "logs: {logs:?}");
+    }
+
+    #[test]
+    fn ensure_saved_skips_update_when_nothing_changed() {
+        use std::sync::{Arc, Mutex};
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let runner = FnRunner {
+            handler: Box::new(move |args: &[String]| {
+                c2.lock().unwrap().push(args.to_vec());
+                match args[0].as_str() {
+                    "get-share-saved-dir" => Ok(json!({"code": 0, "data": {"pdir_fid": "saved_fid", "pdir_name": "quant_data_latest"}})),
+                    "get-share-update-files" => Ok(json!({"code": 0, "data": {"total": 0, "file_count": 0}})),
+                    other => Err(format!("unexpected command {other}")),
+                }
+            }),
+        };
+        let c = QuarkShareClient::new("cli.cjs", "https://pan.quark.cn/s/abc?pwd=b9dp", "", "t", &[], "node")
+            .with_runner(Box::new(runner));
+        let mut progress = |_line: &str| {};
+        let sd = c.ensure_saved("quant_data_latest", &mut progress).unwrap();
+        assert_eq!(sd.pdir_fid, "saved_fid");
+        let names: Vec<String> = calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
+        assert_eq!(names, vec!["get-share-saved-dir", "get-share-update-files"]);
+    }
+
+    #[test]
+    fn ensure_saved_first_time_calls_saveas_then_returns_saved_dir() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let saved = Arc::new(AtomicBool::new(false));
+        let sf = saved.clone();
+        let runner = FnRunner {
+            handler: Box::new(move |args: &[String]| {
+                c2.lock().unwrap().push(args.to_vec());
+                match args[0].as_str() {
+                    "get-share-saved-dir" => {
+                        if sf.load(Ordering::SeqCst) {
+                            Ok(json!({"code": 0, "data": {"pdir_fid": "new_fid", "pdir_name": "my_dir"}}))
+                        } else {
+                            Ok(json!({"code": -2101, "msg": "分享未转存"}))
+                        }
+                    }
+                    "saveas" => {
+                        sf.store(true, Ordering::SeqCst);
+                        Ok(json!({"code": 0, "data": {}}))
+                    }
+                    other => Err(format!("unexpected command {other}")),
+                }
+            }),
+        };
+        let c = QuarkShareClient::new("cli.cjs", "https://pan.quark.cn/s/abc?pwd=b9dp", "", "t", &[], "node")
+            .with_runner(Box::new(runner));
+        let mut progress = |_line: &str| {};
+        let sd = c.ensure_saved("my_dir", &mut progress).unwrap();
+        assert_eq!(sd.pdir_fid, "new_fid");
+        let locked = calls.lock().unwrap();
+        let names: Vec<String> = locked.iter().map(|a| a[0].clone()).collect();
+        assert_eq!(names, vec!["get-share-saved-dir", "saveas", "get-share-saved-dir"]);
+        assert_eq!(arg_val(&locked[1], "--to-pdir-path"), Some("my_dir"));
+    }
+
+    #[test]
+    fn browse_dir_reads_jsonl_file_and_falls_back_to_file_list() {
+        let td = std::env::temp_dir().join(format!("qupstream_browse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let jsonl = td.join("browse-0.jsonl");
+        fs::write(
+            &jsonl,
+            "{\"fid\":\"a\",\"filename\":\"one.parquet\",\"file_type\":\"1\"}\n\n{\"fid\":\"b\",\"filename\":\"two.parquet\",\"file_type\":\"1\"}\n",
+        )
+        .unwrap();
+        let jp = jsonl.to_string_lossy().into_owned();
+        let runner = FnRunner {
+            handler: Box::new(move |args: &[String]| match arg_val(args, "--parent-fid") {
+                Some("with_file") => Ok(json!({"code": 0, "data": {"file_path": jp, "count": 2}})),
+                _ => Ok(json!({"code": 0, "data": {"file_list": [{"fid": "c", "filename": "three.parquet"}]}})),
+            }),
+        };
+        let c = QuarkShareClient::new("cli.cjs", "https://pan.quark.cn/s/abc?pwd=b9dp", "", "t", &[], "node")
+            .with_runner(Box::new(runner));
+        let items = c.browse_dir("with_file", &td).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["filename"], "one.parquet");
+        assert_eq!(items[1]["fid"], "b");
+        let fallback = c.browse_dir("inline", &td).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["filename"], "three.parquet");
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn list_drive_tree_browses_jsonl_and_prefers_newer_duplicate() {
+        let td = std::env::temp_dir().join(format!("qupstream_tree_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let browse_task = td.join("browse_task");
+        let runner = FnRunner {
+            handler: Box::new(move |args: &[String]| {
+                if args[0] != "browse" {
+                    return Err(format!("unexpected command {}", args[0]));
+                }
+                let parent = arg_val(args, "--parent-fid").unwrap_or("").to_string();
+                let task_dir = PathBuf::from(arg_val(args, "--task-dir").unwrap_or(""));
+                let items: Vec<Value> = match parent.as_str() {
+                    "root" => vec![
+                        json!({"fid": "d1", "filename": "stock", "file_type": "0"}),
+                        json!({"fid": "d2", "filename": "reference", "file_type": "0"}),
+                        json!({"fid": "f_old", "filename": "manifest.json", "file_type": "1", "size": 10, "updated_at": 5}),
+                        json!({"fid": "f_new", "filename": "manifest(1).json", "file_type": "1", "size": 20, "updated_at": 9}),
+                    ],
+                    "d1" => vec![json!({"fid": "d3", "filename": "1d", "file_type": "0"})],
+                    "d3" => vec![json!({"fid": "f_1d", "filename": "2026.parquet", "file_type": "1", "size": 7, "updated_at": 1})],
+                    "d2" => vec![json!({"fid": "f_ref", "filename": "trade_calendar.parquet", "file_type": "1", "size": 3, "updated_at": 1})],
+                    _ => vec![],
+                };
+                let dir = task_dir.join("browse");
+                fs::create_dir_all(&dir).unwrap();
+                let fp = dir.join(format!("browse-{parent}.jsonl"));
+                let body: String = items.iter().map(|v| format!("{v}\n")).collect();
+                fs::write(&fp, body).unwrap();
+                Ok(json!({"code": 0, "data": {"file_path": fp.to_string_lossy(), "count": items.len()}}))
+            }),
+        };
+        let c = QuarkShareClient::new(
+            "cli.cjs",
+            "https://pan.quark.cn/s/abc?pwd=b9dp",
+            "",
+            "t",
+            &["stock/1d/".to_string()],
+            "node",
+        )
+        .with_runner(Box::new(runner));
+        let idx = c.list_drive_tree("root", &browse_task).unwrap();
+        // 重名副本规范化到 manifest.json，updated_at 更大的胜出
+        assert_eq!(idx["manifest.json"].fid, "f_new");
+        assert_eq!(idx["manifest.json"].size, 20);
+        assert_eq!(idx["stock/1d/2026.parquet"].fid, "f_1d");
+        // reference 不在前缀内，被剪枝
+        assert!(!idx.contains_key("reference/trade_calendar.parquet"));
+        let _ = fs::remove_dir_all(&td);
     }
 }

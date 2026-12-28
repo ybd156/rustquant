@@ -3951,18 +3951,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qupstream"
-version = "0.1.0"
-dependencies = [
- "duckdb",
- "hex",
- "qcore",
- "reqwest",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4040,6 +4028,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "qupstream"
+version = "0.1.0"
+dependencies = [
+ "duckdb",
+ "hex",
+ "qcore",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -4448,6 +4449,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

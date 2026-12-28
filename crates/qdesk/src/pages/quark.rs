@@ -469,6 +469,16 @@ struct QuarkState {
     last_probe_at: Instant,
     /// 数据页传入的实际数据目录（`--data-root` 可能覆盖默认值）。
     root_hint: String,
+    /// 本地 manifest.json 的版本信息（按文件 mtime 缓存，避免每帧解析大 JSON）。
+    local_manifest_path: String,
+    local_manifest_mtime: Option<SystemTime>,
+    local_manifest_version: String,
+    local_manifest_built_at: String,
+    /// 上游 data_status.json 的探测结果（用于提示本地数据是否滞后）。
+    upstream: Option<qupstream::upstream::QuarkDataStatus>,
+    upstream_error: Option<String>,
+    upstream_checked_at: Option<Instant>,
+    upstream_busy: bool,
 }
 
 impl QuarkState {
@@ -542,6 +552,8 @@ impl QuarkState {
                             save_cfg(&self.cfg);
                             self.need_db_sync = true;
                             self.need_info_refresh = true;
+                            // 同步后重新探测上游 data_status.json（确认本地已追平最新交易日）。
+                            self.upstream_checked_at = None;
                             // 夸克同步成功 → 通知扩展数据采集模块（下一次调度 tick 自动触发 ext_data 增量采集）。
                             crate::pages::ext::on_quark_sync_done();
                             let ok = sum.failed == 0;
@@ -614,6 +626,69 @@ impl QuarkState {
             ctx.request_repaint();
         });
     }
+
+    /// 读取 `<root>/manifest.json` 的版本号与生成时间（按文件 mtime 缓存，避免每帧解析大 JSON）。
+    fn refresh_local_manifest(&mut self, root: &Path) {
+        let path = root.join("manifest.json");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let path_text = path.to_string_lossy().into_owned();
+        if mtime.is_none() {
+            self.local_manifest_path = path_text;
+            self.local_manifest_mtime = None;
+            self.local_manifest_version.clear();
+            self.local_manifest_built_at.clear();
+            return;
+        }
+        if self.local_manifest_path == path_text && self.local_manifest_mtime == mtime {
+            return;
+        }
+        self.local_manifest_path = path_text;
+        self.local_manifest_mtime = mtime;
+        self.local_manifest_version.clear();
+        self.local_manifest_built_at.clear();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                self.local_manifest_version = v
+                    .get("manifest_version")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.local_manifest_built_at = v
+                    .get("built_at")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+    }
+
+    /// 后台探测上游 data_status.json（不阻塞界面；结果直接写回全局状态）。
+    fn start_upstream_probe(&mut self) {
+        if self.upstream_busy {
+            return;
+        }
+        self.upstream_busy = true;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = qupstream::upstream::fetch_quark_data_status_live();
+            if let Some(m) = QUARK.get() {
+                if let Ok(mut st) = m.lock() {
+                    st.upstream_busy = false;
+                    st.upstream_checked_at = Some(Instant::now());
+                    match res {
+                        Ok(s) => {
+                            st.upstream = Some(s);
+                            st.upstream_error = None;
+                        }
+                        Err(e) => {
+                            st.upstream_error = Some(e);
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
 }
 
 static QUARK: OnceLock<Mutex<QuarkState>> = OnceLock::new();
@@ -652,6 +727,7 @@ fn run_sync(
         node: node.to_string_lossy().into_owned(),
         share_url: cfg.share_url.clone(),
         passcode: String::new(),
+        save_dir: qupstream::sync_datahub::DEFAULT_SAVE_DIR.to_string(),
         prefixes: Vec::new(),
         all: false,
         local_dir: root.to_path_buf(),
@@ -870,6 +946,14 @@ pub fn ensure_started(ctx: &egui::Context) {
         need_info_refresh: false,
         last_probe_at: Instant::now() - Duration::from_secs(3600),
         root_hint: String::new(),
+        local_manifest_path: String::new(),
+        local_manifest_mtime: None,
+        local_manifest_version: String::new(),
+        local_manifest_built_at: String::new(),
+        upstream: None,
+        upstream_error: None,
+        upstream_checked_at: None,
+        upstream_busy: false,
     };
     if QUARK.set(Mutex::new(st)).is_err() {
         return;
@@ -927,6 +1011,26 @@ pub fn take_need_info_refresh() -> bool {
 
 // ==================== 界面 ====================
 
+/// 本地最新交易日与上游 `data_status.json` 的 `latest_date` 对比：本地滞后时返回提示文案。
+fn lag_message(
+    last_day: Option<i32>,
+    upstream: Option<&qupstream::upstream::QuarkDataStatus>,
+) -> Option<String> {
+    let u = upstream?;
+    let up = qcore::date::parse_date(&u.latest_date)?;
+    let local = last_day?;
+    if local < up {
+        Some(format!(
+            "本地数据滞后：本地最新交易日 {}，上游 data_status.json 最新日期 {}（manifest {}），请点击「立即同步」",
+            date_full(local),
+            u.latest_date,
+            if u.manifest_version.is_empty() { "-" } else { u.manifest_version.as_str() }
+        ))
+    } else {
+        None
+    }
+}
+
 /// 数据管理页的「夸克网盘自动更新」卡片。`root` 为当前数据目录，`last_day` 为数据体检得到的最新交易日。
 pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
     let Some(m) = QUARK.get() else {
@@ -939,6 +1043,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
     if st.root_hint != root {
         st.root_hint = root.to_string();
     }
+    st.refresh_local_manifest(Path::new(root));
 
     let mut do_sync = false;
     let mut do_check = false;
@@ -998,6 +1103,28 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
                 kv(ui, "上次同步", &last_sync);
                 let day = last_day.map(date_full).unwrap_or_else(|| "-".into());
                 kv(ui, "数据最新日期", &day);
+                let local_ver = if st.local_manifest_version.is_empty() {
+                    "-".to_string()
+                } else if st.local_manifest_built_at.is_empty() {
+                    st.local_manifest_version.clone()
+                } else {
+                    format!("{}（生成于 {}）", st.local_manifest_version, st.local_manifest_built_at)
+                };
+                kv(ui, "本地数据版本", &local_ver);
+                let up_text = if let Some(u) = &st.upstream {
+                    format!(
+                        "最新交易日 {} · manifest {}",
+                        u.latest_date,
+                        if u.manifest_version.is_empty() { "-" } else { u.manifest_version.as_str() }
+                    )
+                } else if let Some(e) = &st.upstream_error {
+                    format!("检测失败：{e}")
+                } else if st.upstream_busy {
+                    "检测中…".to_string()
+                } else {
+                    "未检测".to_string()
+                };
+                kv(ui, "上游最新数据", &up_text);
                 ui.end_row();
 
                 // 自动同步开关（仅交易日、已登录时生效）
@@ -1036,6 +1163,25 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
                 ui.end_row();
             });
         ui.add_space(8.0);
+
+        // ---- 本地 vs 上游：滞后提示 / 已是最新 ----
+        if let Some(msg) = lag_message(last_day, st.upstream.as_ref()) {
+            ui.label(RichText::new(msg).size(FS_SMALL).color(UP));
+            ui.add_space(6.0);
+        } else if let (Some(up), Some(local)) = (st.upstream.as_ref(), last_day) {
+            if qcore::date::parse_date(&up.latest_date).map(|d| local >= d).unwrap_or(false) {
+                ui.label(
+                    RichText::new(format!(
+                        "本地数据已是最新：最新交易日 {}，与上游 data_status.json（{}）一致",
+                        date_full(local),
+                        up.latest_date
+                    ))
+                    .size(FS_SMALL)
+                    .color(ACCENT),
+                );
+                ui.add_space(6.0);
+            }
+        }
 
         // ---- 操作按钮 ----
         ui.horizontal_wrapped(|ui| {
@@ -1114,6 +1260,14 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
         );
     });
 
+    // 上游 data_status.json 探测：首次进入、同步完成后、或距上次检测超过 10 分钟时在后台刷新。
+    let need_probe = st
+        .upstream_checked_at
+        .map(|t| t.elapsed() > Duration::from_secs(600))
+        .unwrap_or(true);
+    if need_probe && !st.upstream_busy {
+        st.start_upstream_probe();
+    }
     if do_sync {
         st.start_sync(PathBuf::from(root));
     }
@@ -1124,7 +1278,46 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
         st.start_login();
     }
     // 让重绘在后台任务运行时保持活跃（轮询通道用）。
-    if st.busy.is_some() {
+    if st.busy.is_some() || st.upstream_busy {
         st.ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(latest_date: &str, manifest_version: &str) -> qupstream::upstream::QuarkDataStatus {
+        qupstream::upstream::QuarkDataStatus {
+            latest_date: latest_date.to_string(),
+            manifest_version: manifest_version.to_string(),
+            updated_at: String::new(),
+            file_count: 0,
+            manifest_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn lag_message_warns_when_local_is_behind_upstream() {
+        let up = status("2026-12-28", "v2.20261228.180438");
+        let local = qcore::date::parse_date("2026-12-25").expect("date");
+        let msg = lag_message(Some(local), Some(&up)).expect("lagging local data should warn");
+        assert!(msg.contains("2026-12-25"), "msg = {msg}");
+        assert!(msg.contains("2026-12-28"), "msg = {msg}");
+        assert!(msg.contains("v2.20261228.180438"), "msg = {msg}");
+    }
+
+    #[test]
+    fn lag_message_is_silent_when_local_is_up_to_date_or_unknown() {
+        let up = status("2026-12-28", "v2.20261228.180438");
+        let same = qcore::date::parse_date("2026-12-28").expect("date");
+        let ahead = qcore::date::parse_date("2026-12-29").expect("date");
+        let behind = qcore::date::parse_date("2026-12-25").expect("date");
+        assert!(lag_message(Some(same), Some(&up)).is_none());
+        assert!(lag_message(Some(ahead), Some(&up)).is_none());
+        assert!(lag_message(None, Some(&up)).is_none());
+        assert!(lag_message(Some(behind), None).is_none());
+        let bad = status("not-a-date", "v");
+        assert!(lag_message(Some(behind), Some(&bad)).is_none());
     }
 }

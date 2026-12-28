@@ -21,7 +21,7 @@ fn usage() -> String {
         "",
         "用法：",
         "  qupstream sync-datahub [--cli PATH] [--node PATH] [--share-url URL] [--passcode CODE]",
-        "                        [--prefix PREFIX]... [--all] [--local-dir DIR]",
+        "                        [--save-dir NAME] [--prefix PREFIX]... [--all] [--local-dir DIR]",
         "  qupstream upstream-sync --kind quark|ths|wencai [--manifest PATH] [--body-out PATH] [--now TS]",
         "  qupstream ddb [SQL] [--db PATH] [--max-rows N]",
         "  qupstream ext [--what cb|cb_terms|lhb|moneyflow|north|attention|all] [--data-root DIR] [--since YYYY-MM-DD] [--until YYYY-MM-DD]",
@@ -35,6 +35,7 @@ fn run_sync_datahub(args: &[String]) -> u8 {
     let mut node: Option<String> = None;
     let mut share_url: Option<String> = None;
     let mut passcode = String::new();
+    let mut save_dir: Option<String> = None;
     let mut prefixes: Vec<String> = Vec::new();
     let mut all = false;
     let mut local_dir: Option<PathBuf> = None;
@@ -51,6 +52,7 @@ fn run_sync_datahub(args: &[String]) -> u8 {
                 "--node" => node = Some(take(&mut i)?),
                 "--share-url" => share_url = Some(take(&mut i)?),
                 "--passcode" => passcode = take(&mut i)?,
+                "--save-dir" => save_dir = Some(take(&mut i)?),
                 "--prefix" => {
                     for p in take(&mut i)?.split(',') {
                         if !p.trim().is_empty() {
@@ -76,6 +78,7 @@ fn run_sync_datahub(args: &[String]) -> u8 {
         node: node.unwrap_or_else(sync_datahub::default_node),
         share_url: share_url.unwrap_or_else(|| sync_datahub::DEFAULT_SHARE_URL.to_string()),
         passcode,
+        save_dir: save_dir.unwrap_or_else(|| sync_datahub::DEFAULT_SAVE_DIR.to_string()),
         prefixes,
         all,
         local_dir: local_dir.unwrap_or_else(sync_datahub::default_local_dir),

@@ -327,6 +327,53 @@ pub fn sync_quark(old: &Value, http: &dyn Http, ts: &str) -> SyncOutcome {
     )
 }
 
+/// 上游 a-stock-quark 的 `data_status.json`（master 分支，随上游数据更新）。
+pub const QUARK_DATA_STATUS_URL: &str =
+    "https://raw.githubusercontent.com/insogao/a-stock-quark/master/data_status.json";
+
+/// 上游 `data_status.json` 的解析结果：上游数据最新日期 / manifest 版本 / 更新时间。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarkDataStatus {
+    pub latest_date: String,
+    pub manifest_version: String,
+    pub updated_at: String,
+    pub file_count: u64,
+    pub manifest_sha256: String,
+}
+
+/// 解析 `data_status.json`（字段缺失时给空串 / 0）。
+pub fn parse_quark_data_status(v: &Value) -> QuarkDataStatus {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    QuarkDataStatus {
+        latest_date: s("latest_date"),
+        manifest_version: s("manifest_version"),
+        updated_at: s("updated_at"),
+        file_count: v.get("file_count").and_then(|x| x.as_u64()).unwrap_or(0),
+        manifest_sha256: s("manifest_sha256"),
+    }
+}
+
+/// 通过任意 `Http` 读取上游 `data_status.json`（测试可注入 fake）。
+pub fn fetch_quark_data_status(http: &dyn Http) -> Result<QuarkDataStatus, String> {
+    let body = http.get_bytes(QUARK_DATA_STATUS_URL)?;
+    let Some(bytes) = body else {
+        return Err(format!("上游 data_status.json 不存在（404）: {QUARK_DATA_STATUS_URL}"));
+    };
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("解析上游 data_status.json 失败: {e}"))?;
+    let status = parse_quark_data_status(&v);
+    if status.latest_date.is_empty() && status.manifest_version.is_empty() {
+        return Err("上游 data_status.json 缺少 latest_date / manifest_version".to_string());
+    }
+    Ok(status)
+}
+
+/// 实时拉取上游 `data_status.json`（桌面端「数据管理」页用来对比本地是否滞后）。
+pub fn fetch_quark_data_status_live() -> Result<QuarkDataStatus, String> {
+    let http = ReqwestHttp::new(None)?;
+    fetch_quark_data_status(&http)
+}
+
 pub fn sync_wencai(old: &Value, http: &dyn Http, ts: &str) -> SyncOutcome {
     sync_commit_tracked(
         old,
@@ -1024,5 +1071,45 @@ mod tests {
         assert!(s.contains("\"中文\": \"值\""));
         let back: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(back, v);
+    }
+
+    #[test]
+    fn parse_quark_data_status_reads_upstream_fields() {
+        let v = json!({
+            "first_date": "2011-01-04",
+            "latest_date": "2026-12-28",
+            "manifest_version": "v2.20261228.180438",
+            "file_count": 1493,
+            "updated_at": "2026-12-28T18:04:38+08:00",
+            "manifest_sha256": "fbc8e23c00000000000000000000000000000000000000000000000000000000"
+        });
+        let st = parse_quark_data_status(&v);
+        assert_eq!(st.latest_date, "2026-12-28");
+        assert_eq!(st.manifest_version, "v2.20261228.180438");
+        assert_eq!(st.updated_at, "2026-12-28T18:04:38+08:00");
+        assert_eq!(st.file_count, 1493);
+        assert!(st.manifest_sha256.starts_with("fbc8e23c"));
+    }
+
+    #[test]
+    fn fetch_quark_data_status_handles_ok_missing_and_garbage() {
+        let body = br#"{"latest_date":"2026-12-28","manifest_version":"v2.20261228.180438","updated_at":"2026-12-28T18:04:38+08:00","file_count":1493}"#;
+        let http = FakeHttp::new().with_bytes(QUARK_DATA_STATUS_URL, body);
+        let st = fetch_quark_data_status(&http).unwrap();
+        assert_eq!(st.latest_date, "2026-12-28");
+        assert_eq!(st.manifest_version, "v2.20261228.180438");
+        assert_eq!(st.file_count, 1493);
+
+        let missing = FakeHttp::new().with_missing(QUARK_DATA_STATUS_URL);
+        let err = fetch_quark_data_status(&missing).unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+
+        let garbage = FakeHttp::new().with_bytes(QUARK_DATA_STATUS_URL, b"not json");
+        let err = fetch_quark_data_status(&garbage).unwrap_err();
+        assert!(err.contains("解析"), "{err}");
+
+        let empty = FakeHttp::new().with_bytes(QUARK_DATA_STATUS_URL, b"{}");
+        let err = fetch_quark_data_status(&empty).unwrap_err();
+        assert!(err.contains("缺少"), "{err}");
     }
 }
