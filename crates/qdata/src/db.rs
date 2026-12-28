@@ -834,6 +834,22 @@ fn parquet_list_union(paths: &[PathBuf]) -> String {
     format!("read_parquet([{}], union_by_name=true)", items.join(", "))
 }
 
+/// 同 [`parquet_list_union`]，额外带 `filename=true`：按标的拆文件的源（如 `ext_data/etf/1d/<代码>.parquet`）
+/// 文件内没有 `code` 列，需要用文件名注入标的代码。
+fn parquet_list_union_named(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        return format!(
+            "read_parquet('{}', union_by_name=true, filename=true)",
+            sql_path(&paths[0])
+        );
+    }
+    let items: Vec<String> = paths.iter().map(|p| format!("'{}'", sql_path(p))).collect();
+    format!(
+        "read_parquet([{}], union_by_name=true, filename=true)",
+        items.join(", ")
+    )
+}
+
 fn open_ro(path: &Path) -> Result<Connection> {
     open_with_retry(|| {
         let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
@@ -1531,8 +1547,14 @@ impl Db {
             | Ds::LhbSeat
             | Ds::CbTerms
             | Ds::CbAdjustLogs => format!("CREATE TABLE data AS SELECT * FROM {list}"),
-            // ETF 日线来自两批源文件（列顺序/列名可能漂移），按列名合并兜底，避免整库同步被一个文件阻断。
-            Ds::EtfDaily => format!("CREATE TABLE data AS SELECT * FROM {}", parquet_list_union(&paths)),
+            // ETF 日线：源文件按标的拆分（`<6位代码>.parquet`，文件本身无 code 列）→ 从 filename 注入 code；
+            // 两批源文件列顺序/列名有漂移（旧批次 pct_chg,turnover；新批次 turn,pct_chg），按列名合并兜底，
+            // 避免整库同步被一个文件阻断。
+            Ds::EtfDaily => format!(
+                "CREATE TABLE data AS SELECT regexp_extract(filename, '([0-9]{{6}})\\.parquet$', 1) AS code, * EXCLUDE (filename) \
+                 FROM {} ORDER BY code, date",
+                parquet_list_union_named(&paths)
+            ),
             Ds::Master => return Err(anyhow!("master 不生成分片文件")),
         };
         Ok(sql)
@@ -1984,13 +2006,13 @@ mod tests {
         writer
             .execute_batch(&format!(
                 "COPY (SELECT DATE '2026-12-25' AS date, 1.0::DOUBLE AS open, 2.0::DOUBLE AS close, 2.5::DOUBLE AS high, 0.9::DOUBLE AS low, 100::BIGINT AS volume, 200.0::DOUBLE AS amount, 1.0::DOUBLE AS pct_chg, 0.5::DOUBLE AS turnover) TO '{}' (FORMAT PARQUET)",
-                sql_path(&dir.join("old.parquet"))
+                sql_path(&dir.join("510300.parquet"))
             ))
             .unwrap();
         writer
             .execute_batch(&format!(
                 "COPY (SELECT DATE '2026-12-26' AS date, 2.0::DOUBLE AS open, 2.5::DOUBLE AS high, 0.9::DOUBLE AS low, 2.1::DOUBLE AS close, 1000::BIGINT AS volume, 2100.0::DOUBLE AS amount, 0.7::DOUBLE AS turn, 5.0::DOUBLE AS pct_chg) TO '{}' (FORMAT PARQUET)",
-                sql_path(&dir.join("new.parquet"))
+                sql_path(&dir.join("159915.parquet"))
             ))
             .unwrap();
         let mk = |name: &str, path: PathBuf| SrcFile {
@@ -2002,8 +2024,9 @@ mod tests {
             size: 0,
             mtime: 0,
         };
-        let s_old = mk("old.parquet", dir.join("old.parquet"));
-        let s_new = mk("new.parquet", dir.join("new.parquet"));
+        // 源文件名即 6 位标的代码（与 ext_data/etf/1d 实际命名一致）
+        let s_old = mk("510300.parquet", dir.join("510300.parquet"));
+        let s_new = mk("159915.parquet", dir.join("159915.parquet"));
         let db = Db {
             dir: dir.clone(),
             meta: Connection::open_in_memory().unwrap(),
@@ -2012,6 +2035,10 @@ mod tests {
         assert!(
             sql.contains("union_by_name=true"),
             "etf_daily shard_sql 必须带 union_by_name: {sql}"
+        );
+        assert!(
+            sql.contains("EXCLUDE (filename)") && sql.contains("AS code"),
+            "etf_daily shard_sql 必须从文件名注入 code 并剔除 filename 列: {sql}"
         );
         // 兜底 SQL 真能跑通：旧批次缺 turn、新批次缺 turnover，两边行都保留，缺失列补 NULL。
         let mem = Connection::open_in_memory().unwrap();
@@ -2022,6 +2049,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!((n, n_turn, n_turnover), (2, 1, 1));
+        // code 从文件名注入，且不再残留 filename 列（同一张表里才能区分不同 ETF）。
+        let mut stmt = mem.prepare("SELECT code FROM data ORDER BY code").unwrap();
+        let codes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(codes, vec!["159915".to_string(), "510300".to_string()]);
+        let col_names: Vec<String> = mem
+            .prepare("SELECT name FROM pragma_table_info('data')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !col_names.iter().any(|c| c == "filename"),
+            "data 不应残留 filename 列: {col_names:?}"
+        );
         // 负控：不带 union_by_name 的旧写法对同样两文件直接报 schema mismatch（t50 阻断的根因）。
         let bad = format!(
             "SELECT COUNT(*) FROM {}",
