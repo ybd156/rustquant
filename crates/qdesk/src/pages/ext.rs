@@ -333,6 +333,14 @@ impl ExtState {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let res = run_ext_sync(&cfg, &root, &tx, &ctx);
+            // 采集成功即落盘 last_run_at / last_summary：自动触发（夸克同步后 / 定时）时用户可能不在本页，
+            // 不能等界面 poll 才写回 settings。按磁盘现值读改写，保留 last_auto_date 等其它字段。
+            if let Ok(desc) = &res {
+                let mut c = load_cfg();
+                c.last_run_at = super::quark::now_stamp();
+                c.last_summary = desc.clone();
+                save_cfg(&c);
+            }
             let _ = tx.send(ExtMsg::Done(res));
             ctx.request_repaint();
         });
