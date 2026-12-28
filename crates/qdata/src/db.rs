@@ -2050,13 +2050,19 @@ mod tests {
             .unwrap();
         assert_eq!((n, n_turn, n_turnover), (2, 1, 1));
         // code 从文件名注入，且不再残留 filename 列（同一张表里才能区分不同 ETF）。
-        let mut stmt = mem.prepare("SELECT code FROM data ORDER BY code").unwrap();
-        let codes: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
+        let mut stmt = mem
+            .prepare("SELECT code, close FROM data ORDER BY code")
+            .unwrap();
+        let rows: Vec<(String, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(codes, vec!["159915".to_string(), "510300".to_string()]);
+        // 按列名（而非列位置）合并：新批次列序 open,high,low,close 与旧批次不同，若按位置读会把 high 当 close。
+        assert_eq!(
+            rows,
+            vec![("159915".to_string(), 2.1), ("510300".to_string(), 2.0)]
+        );
         let col_names: Vec<String> = mem
             .prepare("SELECT name FROM pragma_table_info('data')")
             .unwrap()
@@ -2068,15 +2074,29 @@ mod tests {
             !col_names.iter().any(|c| c == "filename"),
             "data 不应残留 filename 列: {col_names:?}"
         );
-        // 负控：不带 union_by_name 的旧写法对同样两文件直接报 schema mismatch（t50 阻断的根因）。
+        assert!(
+            col_names.iter().any(|c| c == "turn") && col_names.iter().any(|c| c == "turnover"),
+            "union_by_name 应并集出新旧两批列: {col_names:?}"
+        );
+        // 负控：不带 union_by_name 的旧写法无法合并列漂移——要么直接报错，要么只按首个文件 schema 建表，
+        // 丢失新批次的 turn 列（t50 被 schema mismatch 阻断的根因）；不会像 union_by_name 那样两行都保真。
         let bad = format!(
-            "SELECT COUNT(*) FROM {}",
+            "CREATE TABLE old_style AS SELECT * FROM {}",
             parquet_list(&[s_old.path.clone(), s_new.path.clone()])
         );
-        assert!(
-            mem.query_row(&bad, [], |r| r.get::<_, i64>(0)).is_err(),
-            "负控失败：旧写法本应因列漂移报错"
-        );
+        if mem.execute_batch(&bad).is_ok() {
+            let old_cols: Vec<String> = mem
+                .prepare("SELECT name FROM pragma_table_info('old_style')")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                !old_cols.iter().any(|c| c == "turn"),
+                "负控失败：旧写法不应能合并出新批次的 turn 列: {old_cols:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
