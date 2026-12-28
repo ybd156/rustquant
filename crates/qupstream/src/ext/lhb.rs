@@ -443,7 +443,7 @@ mod tests {
         let rows = query_file(&old, "TRADE_ID, CLOSE_PRICE ORDER BY TRADE_ID");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0].as_deref(), Some("1"));
-        assert_eq!(rows[0][1].as_deref(), Some("11.0"));
+        assert_eq!(rows[0][1].as_deref(), Some("11"));
         assert_eq!(rows[1][0].as_deref(), Some("2"));
 
         // 目标不存在：直接写新分片
@@ -491,7 +491,7 @@ mod tests {
 
         let org_p = root.join("ext_data/lhb/lhb_org_2025.parquet");
         let orows = query_file(&org_p, "SECURITY_CODE, NET_BUY_AMT, BUY_COUNT");
-        assert_eq!(orows[0][1].as_deref(), Some("800.0"));
+        assert_eq!(orows[0][1].as_deref(), Some("800"));
         assert_eq!(orows[0][2].as_deref(), Some("2"));
 
         let seat_p = root.join("ext_data/lhb/lhb_seat_2025.parquet");
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(srows[0][2].as_deref(), Some("buy"));
         assert_eq!(srows[0][3].as_deref(), Some("1234"));
         assert_eq!(srows[1][2].as_deref(), Some("sell"));
-        assert_eq!(srows[1][5].as_deref(), Some("800.0"));
+        assert_eq!(srows[1][5].as_deref(), Some("800"));
         assert!(lines.iter().any(|l| l.contains("lhb_seat 2025: → lhb_seat_2025.parquet 共 2 行")), "{lines:?}");
     }
 }

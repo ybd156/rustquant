@@ -1016,7 +1016,13 @@ pub(crate) mod testutil {
 
     pub fn query_file(parquet: &Path, sql_select: &str) -> Vec<Vec<Option<String>>> {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        duck_query(&conn, &format!("SELECT {sql_select} FROM read_parquet({})", path_lit(parquet))).unwrap()
+        let sql = match sql_select.split_once(" ORDER BY ") {
+            Some((cols, tail)) => {
+                format!("SELECT {cols} FROM read_parquet({}) ORDER BY {tail}", path_lit(parquet))
+            }
+            None => format!("SELECT {sql_select} FROM read_parquet({})", path_lit(parquet)),
+        };
+        duck_query(&conn, &sql).unwrap()
     }
 
     /// 构造东财 datacenter 查询 URL（与 `dc_page` 完全一致，供假 HTTP 精确匹配）。

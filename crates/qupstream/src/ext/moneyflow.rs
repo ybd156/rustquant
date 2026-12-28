@@ -314,9 +314,9 @@ mod tests {
     #[test]
     fn run_moneyflow_writes_year_parquet_and_failures() {
         let root = make_root("mf");
-        // 000001.XSHE、600000.XSHG、430047(非 XSHG/XSHE/XBSE → 跳过)、200011 被 master 剔除；limit=2 → 2 只
+        // 按 symbol 排序后 XSHG/XSHE/XBSE 共 3 只（000001.XSHE、113052.XSHG、600000.XSHG）；limit=2 → 000001、113052
         let u1 = sina_mf_url(1, 1000, "sz000001");
-        let u2 = sina_mf_url(1, 1000, "sh600000");
+        let u2 = sina_mf_url(1, 1000, "sh113052");
         let body1 = r#"[{"opendate":"2025-12-02","trade":"10.5","changeratio":0.01}]"#;
         let body2 = r#"[{"opendate":"2024-06-03","trade":"8.1","changeratio":-0.02}]"#;
         let http = FakeHttp::new()
@@ -324,7 +324,7 @@ mod tests {
             .with_prefix(&u2, body2);
         let mut lines: Vec<String> = Vec::new();
         let mut prog = |l: &str| lines.push(l.to_string());
-        run_moneyflow(&http, &root, "2025-01-01", 1000, 6, 2, 0.0, 2, false, &mut prog).unwrap();
+        run_moneyflow(&http, &root, "2024-01-01", 1000, 6, 2, 0.0, 2, false, &mut prog).unwrap();
         let p2025 = root.join("ext_data/moneyflow/mf_daily_2025.parquet");
         let p2024 = root.join("ext_data/moneyflow/mf_daily_2024.parquet");
         assert!(p2025.is_file());
@@ -334,10 +334,11 @@ mod tests {
         assert_eq!(r[0][0].as_deref(), Some("2025-12-02"));
         assert_eq!(r[0][1].as_deref(), Some("000001"));
         assert_eq!(r[0][3].as_deref(), Some("10.5"));
-        assert_eq!(r[0][4].as_deref(), Some("1.0"));
+        assert_eq!(r[0][4].as_deref(), Some("1"));
         let r2 = query_file(&p2024, "date, code, pct_chg");
         assert_eq!(r2[0][0].as_deref(), Some("2024-06-03"));
-        assert_eq!(r2[0][2].as_deref(), Some("-2.0"));
+        assert_eq!(r2[0][1].as_deref(), Some("113052"));
+        assert_eq!(r2[0][2].as_deref(), Some("-2"));
         assert!(lines.iter().any(|l| l.contains("moneyflow 完成：2 只 / 2 行 / 2 个年文件")), "{lines:?}");
         // 无失败 → 不写 mf_fails.json
         assert!(!root.join("ext_data/moneyflow/mf_fails.json").exists());

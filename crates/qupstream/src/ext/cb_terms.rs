@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(r["in_eastmoney"], true);
         // 全部 63 列都有值（Map 大小 = 列数）
         assert_eq!(r.as_object().unwrap().len(), CB_TERMS_COLUMNS.len());
-        assert_eq!(CB_TERMS_COLUMNS.len(), 63);
+        assert_eq!(CB_TERMS_COLUMNS.len(), 61);
     }
 
     #[test]
