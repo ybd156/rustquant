@@ -31,11 +31,48 @@ pub fn run(md: &MarketData, strategy: &StrategyKind, cfg: &BacktestConfig) -> Ba
     run_with_universe(md, strategy, cfg, None)
 }
 
+/// 选股器抽象：内置策略与扩展策略（如 `strategy_b::BAll5Selector`）共用同一套回测与成交规则。
+pub trait Selector {
+    /// 收盘后生成目标组合 `(symbol_id, 目标权重)`（权重按归一化后计算，次日开盘执行）。
+    fn select_in(
+        &mut self,
+        md: &MarketData,
+        date: Date,
+        p: &SelectParams,
+        universe: Option<&HashSet<u32>>,
+    ) -> Vec<(u32, f64)>;
+}
+
+struct KindSelector<'a>(&'a StrategyKind);
+
+impl Selector for KindSelector<'_> {
+    fn select_in(
+        &mut self,
+        md: &MarketData,
+        date: Date,
+        p: &SelectParams,
+        universe: Option<&HashSet<u32>>,
+    ) -> Vec<(u32, f64)> {
+        self.0.select_scored_in(md, date, p, universe)
+    }
+}
+
 /// 同 [`run`]，但可限定选股池：`universe = Some(ids)` 时每个调仓日只在这些 symbol_id 里选股
 /// （问财等外部选股池），`None` 等价于 `run`。
 pub fn run_with_universe(
     md: &MarketData,
     strategy: &StrategyKind,
+    cfg: &BacktestConfig,
+    universe: Option<&HashSet<u32>>,
+) -> BacktestResult {
+    let mut sel = KindSelector(strategy);
+    run_with_selector(md, &mut sel, cfg, universe)
+}
+
+/// 同 [`run`]，但用自定义 [`Selector`] 选股（多因子等需要额外数据的策略）。
+pub fn run_with_selector(
+    md: &MarketData,
+    selector: &mut dyn Selector,
     cfg: &BacktestConfig,
     universe: Option<&HashSet<u32>>,
 ) -> BacktestResult {
@@ -71,7 +108,7 @@ pub fn run_with_universe(
 
         // 4) 收盘后：调仓日生成目标组合（次日开盘执行）
         if i % rebalance_days == 0 {
-            let mut targets = strategy.select_in(md, d, &cfg.select, universe);
+            let mut targets = selector.select_in(md, d, &cfg.select, universe);
             if let Some((code, win)) = &cfg.market_filter {
                 if md.index_risk_on(code, d, *win) == Some(false) {
                     targets.clear();
