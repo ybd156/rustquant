@@ -15,7 +15,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use duckdb::types::ValueRef;
 use serde_json::Value;
 
 pub mod attention;

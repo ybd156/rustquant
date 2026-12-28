@@ -207,8 +207,10 @@ pub(crate) fn lhb_fetch_year(
     extra: &[(&str, Value)],
     progress: &mut dyn FnMut(&str),
 ) -> Result<i64, String> {
-    let y_from = since.max(&format!("{y}-01-01")).to_string();
-    let y_to = until.min(&format!("{y}-12-31")).to_string();
+    let y_lo = format!("{y}-01-01");
+    let y_hi = format!("{y}-12-31");
+    let y_from = std::cmp::max(since, y_lo.as_str()).to_string();
+    let y_to = std::cmp::min(until, y_hi.as_str()).to_string();
     if y_from > y_to {
         return Ok(0);
     }
@@ -283,8 +285,10 @@ pub(crate) fn run_lhb(
         // 营业部买卖两侧先合并到同一临时分片再落 shard（同 key 新抓优先）
         let seat_new = tmp_dir.join(format!("lhb_seat_{y}.new.parquet"));
         let seat_work = tmp_dir.join(format!("_seat_{y}.duckdb"));
-        let y_from = since.max(&format!("{y}-01-01")).to_string();
-        let y_to = until.min(&format!("{y}-12-31")).to_string();
+        let y_lo = format!("{y}-01-01");
+        let y_hi = format!("{y}-12-31");
+        let y_from = std::cmp::max(since.as_str(), y_lo.as_str()).to_string();
+        let y_to = std::cmp::min(until.as_str(), y_hi.as_str()).to_string();
         if y_from > y_to {
             continue;
         }
