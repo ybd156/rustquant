@@ -24,6 +24,7 @@ use qrealtime::{
     Quote, RealtimeStore,
 };
 
+use crate::auto_analysis::AutoState;
 use crate::theme::*;
 
 /// 界面保留的新闻条数上限（来自实时库最新 N 条）。
@@ -247,6 +248,8 @@ pub struct RtState {
     pub news_filter: usize,
     pub news_kw: String,
     pub store_path: String,
+    /// 自动分析管线 + 政策动态状态（tab = 8 内）。
+    pub auto: AutoState,
     codes: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     refresh: Arc<AtomicBool>,
@@ -263,6 +266,7 @@ impl RtState {
             .to_string();
         let mut quotes = Vec::new();
         let mut news = Vec::new();
+        let mut policy = Vec::new();
         let mut counts = (0i64, 0i64);
         let mut status_note = "尚未开始采集".to_string();
         // 启动时尝试读取上次落库的缓存（短暂打开实时库后关闭；被其它进程占用时忽略）。
@@ -273,6 +277,9 @@ impl RtState {
                 }
                 if let Ok(n) = store.latest_news(cfg.news_limit) {
                     news = n;
+                }
+                if let Ok(p) = store.latest_policy(80) {
+                    policy = p;
                 }
                 if let Ok(c) = store.counts() {
                     counts = c;
@@ -290,6 +297,8 @@ impl RtState {
             }
         }
         let codes = Arc::new(Mutex::new(cfg.watchlist.clone()));
+        let mut auto = AutoState::new(ctx.clone());
+        auto.set_policy(policy);
         Self {
             ctx,
             rx,
@@ -308,6 +317,7 @@ impl RtState {
             news_filter: 0,
             news_kw: String::new(),
             store_path,
+            auto,
             codes,
             stop: Arc::new(AtomicBool::new(true)),
             refresh: Arc::new(AtomicBool::new(false)),
@@ -362,6 +372,13 @@ impl RtState {
         } else {
             self.start();
         }
+    }
+
+    /// 启动自动分析管线（后台线程；enabled 控制定时调度，关闭后仍可手动「立即分析」）。
+    pub fn start_auto(&mut self, root: &str) {
+        self.auto.set_root(root);
+        self.auto.set_inputs(&self.watchlist, &[], self.running);
+        self.auto.start_loop();
     }
 
     pub fn add_code(&mut self, raw: &str) -> Result<(), String> {
@@ -443,11 +460,19 @@ impl RtState {
                 }
             }
         }
+        self.auto.poll();
+        if self.news.is_empty() {
+            if let Some(out) = &self.auto.last {
+                if !out.news.is_empty() {
+                    self.news = out.news.clone();
+                }
+            }
+        }
     }
 
     pub fn ready_for_shot(&self) -> bool {
-        // 至少完成一轮采集（成功或失败都会产生 Round）再截图，确保快讯/行情状态是最新的。
-        self.last_update.is_some()
+        // 至少完成一轮采集（成功或失败都会产生 Round），且自动分析首轮完成（或未启用）再截图。
+        self.last_update.is_some() && self.auto.ready_for_shot()
     }
 
     pub fn nav_badge(&self) -> Option<String> {
@@ -475,13 +500,22 @@ impl RtState {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, signals: &[SignalRow]) {
         self.poll();
+        self.auto.set_inputs(&self.watchlist, signals, self.running);
         self.status_card(ui);
         ui.add_space(10.0);
         self.watchlist_card(ui);
         ui.add_space(10.0);
         self.signal_card(ui, signals);
         ui.add_space(10.0);
+        if let Some(code) = self.auto.ui(ui, &self.watchlist, signals) {
+            let _ = self.add_code(&code);
+        }
+        ui.add_space(10.0);
         self.news_card(ui);
+        ui.add_space(10.0);
+        if let Some(code) = self.auto.policy_ui(ui, &self.watchlist) {
+            let _ = self.add_code(&code);
+        }
         ui.add_space(10.0);
         self.settings_card(ui);
     }

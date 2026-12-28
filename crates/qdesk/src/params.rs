@@ -840,6 +840,13 @@ fn build_info(store: &Store, root: &str) -> DataInfo {
     info
 }
 
+/// 启动时后台自动推进预测账本（独立线程调用；与手动滚动验证共用同一逻辑，不写历史）。
+pub fn walkforward_auto(root: &str) -> Result<WfOutcome, String> {
+    let store = Store::new(root);
+    let mut cache: Cache = None;
+    do_walkforward(&store, &mut cache, root)
+}
+
 /// 滚动验证（walk-forward）：读取最新数据版本，按「当时信息预测 → 后续验证 → 据此改进」
 /// 推进预测账本；数据未推进时不写新版本，历史预测与评分永不改写。
 fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutcome, String> {

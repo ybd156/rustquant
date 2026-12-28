@@ -11,6 +11,7 @@
 //!   运行日志不单独占栏：在「设置」页的「最近运行日志」块里查看
 
 mod analysis;
+mod auto_analysis;
 mod charts;
 mod pages;
 mod params;
@@ -63,6 +64,8 @@ pub struct App {
     pub wf: Option<WfOutcome>,
     /// 进入页面时是否已自动检查过数据更新（只自动触发一次）。
     pub wf_auto_checked: bool,
+    /// 启动时后台自动推进预测账本的接收端（独立线程，不占用主任务队列、不阻塞界面）。
+    pub wf_auto_rx: Option<Receiver<Result<WfOutcome, String>>>,
     pub logs: Vec<LogEntry>,
     pub report_tab: usize,
     pub symbol_sel: usize,
@@ -185,6 +188,7 @@ impl App {
             info: None,
             wf: None,
             wf_auto_checked: false,
+            wf_auto_rx: None,
             logs: Vec::new(),
             report_tab,
             symbol_sel: 0,
@@ -234,6 +238,11 @@ impl App {
             app.rt.start();
         }
         if root_found {
+            // 自动分析管线：启动即跑首轮，交易时段定时；失败降级不阻塞界面。
+            let root_for_auto = app.root.clone();
+            app.rt.start_auto(&root_for_auto);
+        }
+        if root_found {
             // 启动时后台只读检查分片数据库缓存状态（不抢写锁，不影响并行回测）；同步可在数据页一键触发。
             app.start_db_auto_core();
         }
@@ -241,6 +250,10 @@ impl App {
         app.paper.auto = crate::paper::load_auto_flag();
         if root_found && app.paper.auto {
             app.start_paper_auto();
+        }
+        if root_found && !(autorun && tab == 5) {
+            // walkforward 启动自动推进：新交易日数据到位时后台 advance，历史只追加；不依赖手动按钮。
+            app.start_wf_auto(&cc.egui_ctx);
         }
         if autorun {
             match tab {
@@ -459,6 +472,27 @@ impl App {
         }
     }
 
+    /// 启动时后台自动检查并推进预测账本（独立线程；不设 busy、不切页面、失败只记日志）。
+    pub fn start_wf_auto(&mut self, ctx: &egui::Context) {
+        if self.wf_auto_rx.is_some() || self.root.trim().is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<WfOutcome, String>>();
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::params::walkforward_auto(&root);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.wf_auto_rx = Some(rx);
+        self.wf_auto_checked = true;
+        self.log(
+            0,
+            "启动自动检查：数据有新交易日时后台推进预测账本（不阻塞界面、不改写历史）",
+        );
+    }
+
     pub fn start_db_refresh(&mut self) {
         if self.db_busy {
             return;
@@ -511,6 +545,42 @@ impl App {
     }
 
     fn poll(&mut self) {
+        let wf_auto_res = self.wf_auto_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(r) => Some(Some(r)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(res_opt) = wf_auto_res {
+            self.wf_auto_rx = None;
+            if let Some(res) = res_opt {
+                match res {
+                    Ok(o) => {
+                        for (l, t) in &o.logs {
+                            self.log(*l, t.clone());
+                        }
+                        self.log(
+                            0,
+                            format!(
+                                "自动推进预测账本完成 · 账本 v{} · {}（后台静默更新，不切换页面）",
+                                o.version,
+                                if o.changed {
+                                    "新版本（数据已推进）"
+                                } else {
+                                    "数据未推进，历史未改写"
+                                }
+                            ),
+                        );
+                        self.wf = Some(o);
+                    }
+                    Err(e) => {
+                        self.log(
+                            1,
+                            format!("自动推进预测账本失败（已降级，可到滚动验证页手动重试）：{e}"),
+                        );
+                    }
+                }
+            }
+        }
         while let Ok(msg) = self.msg_rx.try_recv() {
             match msg {
                 Msg::Bt(res) => {
