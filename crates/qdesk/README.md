@@ -1,6 +1,6 @@
 # qdesk — 桌面端（egui）
 
-本文件说明「数据管理」页的两个后台模块：夸克网盘自动更新（`src/pages/quark.rs`）与扩展数据源（`src/pages/ext.rs`）。总览见仓库根 `README.md`。
+本文件说明「数据管理」页的后台模块：夸克网盘自动更新（`src/pages/quark.rs`）、扩展数据源（`src/pages/ext.rs`）与日线新鲜度/腾讯备用源同步（`src/pages/daily_sync.rs`）。总览见仓库根 `README.md`。
 
 ## 夸克网盘自动更新（a-stock-quark）
 
@@ -68,3 +68,13 @@ RUSTQUANT_KLINE_SYMBOL=600519 RUSTQUANT_KLINE_RANGE=1 \
 ```
 
 截图见 `screenshots/t72/`（默认 120 日、近 60 日、全部、无数据降级等）。
+
+## 日线新鲜度与腾讯备用源同步（ext_data/spare_daily，t85）
+
+模块：`src/pages/daily_sync.rs`（界面 + 调度 + 后台线程），检查与抓取在 `crates/qrealtime/src/daily.rs`，回测/选股载入时叠加在 `crates/qengine/src/market.rs`（`apply_spare_overlay`）。
+
+- **卡片位置**：数据管理页底部（扩展数据源卡片之下）。展示：本地日线最新交易日、预期最新完成交易日（按 `reference/trade_calendar.parquet`，北京时间 15:30 收盘后当日才算完成）、滞后交易日数、备用源最新日期/行数/上次同步时间、自动补齐开关、按钮「一键补最新日线（腾讯快照）」「补最近 3 日（腾讯K线，较慢）」「重新检查」、进度与同步日志（最新在上，最多 200 行）。
+- **备用源落库**：`<数据目录>/ext_data/spare_daily/daily_YYYYMMDD.parquet`（+ `_meta.json`）。① 腾讯快照（`qt.gtimg.cn`，6 线程 × 50 只/批，全市场约 2 秒，含成交额/涨跌停/股本市值，`quality=snapshot`；停牌/无成交股票无当日快照）；② 腾讯 K 线（`web.ifzq.gtimg.cn`，8 线程，最近 N 日，仅 OHLCV 估算，`quality=kline_estimated`，已有快照行不被 K 线覆盖）。
+- **行情叠加**：`MarketData::load*` 在快照命中 / DuckDB / Parquet 回退路径上都会调用 `apply_spare_overlay`：同一交易日以备用源覆盖 OHLCV 并补涨跌停/总市值，新交易日直接追加并补入 `day_symbols`，最后重算前复权价。二进制快照 key 含备用源指纹（`spare_fingerprint`），备用源文件变化自动重建快照。数据体检 `last_day` 取主数据指数日线与备用源最新日期的较新者。
+- **自动补齐**：启动即后台检查一次，之后每 30 秒调度（两次检查至少间隔 60 秒）。`auto_sync` 开启且状态为 Lag 时自动触发腾讯快照补齐，每日最多一次（`last_auto_date`）；完成后置位 `need_refresh` 刷新数据体检并重新检查。
+- **配置**：`.cache/settings.json` 的 `daily_sync` 段：`auto_sync`（默认 true）、`last_auto_date`、`last_run_at`、`last_summary`。只改写 `daily_sync` 段。

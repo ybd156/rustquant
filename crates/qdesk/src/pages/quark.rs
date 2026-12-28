@@ -974,6 +974,8 @@ pub fn ensure_started(ctx: &egui::Context) {
     std::thread::spawn(move || scheduler_loop(ctx2));
     // 扩展数据采集（ext_data）状态与每日自动调度。
     crate::pages::ext::ensure_started(ctx);
+    // 日线新鲜度检查与腾讯备用源增量同步（ext_data/spare_daily）。
+    crate::pages::daily_sync::ensure_started(ctx);
 }
 
 /// 同步成功后是否需要触发 qdata 分片库同步（数据页读取）。

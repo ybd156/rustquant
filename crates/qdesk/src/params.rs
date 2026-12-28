@@ -921,6 +921,26 @@ fn build_info(store: &Store, root: &str) -> DataInfo {
         .find(|(code, _, _)| code == BENCH_CODE)
         .and_then(|(_, _, d)| *d)
         .or_else(|| info.index_info.iter().filter_map(|(_, _, d)| *d).max());
+    // 备用源（ext_data/spare_daily，t85）可能已补到比主数据更晚的交易日，体检日期取二者较新者。
+    let spare_last = qrealtime::daily::spare_latest_date(std::path::Path::new(root))
+        .as_deref()
+        .and_then(qcore::parse_date);
+    if let Some(sp) = spare_last {
+        if data_last.map(|d| sp > d).unwrap_or(true) {
+            logs.push((
+                1,
+                format!(
+                    "备用源 ext_data/spare_daily 已补至 {}（晚于主数据，最新交易日按备用源取）",
+                    format_date(sp)
+                ),
+            ));
+        }
+    }
+    let data_last = match (data_last, spare_last) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (None, Some(b)) => Some(b),
+        (a, _) => a,
+    };
     match store.read_calendar() {
         Ok(cal) => {
             info.first_day = cal.first().copied();

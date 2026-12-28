@@ -12,6 +12,7 @@ use crate::{App, HistEntry};
 
 pub mod quark;
 pub mod ext;
+pub mod daily_sync;
 
 const REPORT_TABS: [&str; 4] = ["交易记录", "每日收益", "个股K线", "绩效分析"];
 /// 工作台 5 张 KPI 卡的统一行高（含卡片内边距）。
@@ -833,6 +834,13 @@ impl App {
         self::ext::view(ui, &self.root, q_last_day);
         if self::ext::take_need_refresh() {
             self::ext::start_scan();
+            self.start_info();
+        }
+
+        // ==================== 日线新鲜度与腾讯备用源（ext_data/spare_daily） ====================
+        ui.add_space(10.0);
+        self::daily_sync::view(ui, &self.root, q_last_day);
+        if self::daily_sync::take_need_refresh() {
             self.start_info();
         }
     }

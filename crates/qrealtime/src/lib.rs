@@ -60,6 +60,7 @@
 pub mod board;
 pub mod calendar;
 pub mod crypto;
+pub mod daily;
 pub mod classify;
 pub mod http;
 pub mod model;
@@ -79,6 +80,10 @@ pub use calendar::{
     fetch_econ_calendar, fetch_ipo_applies, fetch_trade_calendar, fetch_trade_calendar_from,
     fetch_unlocks, CalendarDay, CalendarEvent, CalendarKind, CalendarSnapshot, DividendEvent,
     EarningsAppoint, EconEvent, IpoApply, TradeDay, UnlockEvent,
+};
+pub use daily::{
+    active_stock_symbols, backfill_kline, backfill_snapshot, check_freshness, read_spare_range,
+    spare_latest_date, DailyFreshness, FreshnessState, SpareBar,
 };
 pub use model::{content_hash, default_watchlist, normalize_code, NewsItem, Quote, DEFAULT_WATCHLIST};
 pub use news::{

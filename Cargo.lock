@@ -3906,6 +3906,7 @@ dependencies = [
  "parquet",
  "qcore",
  "qdata",
+ "qrealtime",
  "serde",
  "serde_json",
 ]

@@ -216,7 +216,8 @@ impl MarketData {
     ) -> Result<(MarketData, LoadInfo)> {
         let t0 = Instant::now();
         if allow_parquet && std::env::var("RUSTQUANT_NO_DB").ok().as_deref() == Some("1") {
-            let md = Self::load_parquet(store, start, end, index_codes)?;
+            let mut md = Self::load_parquet(store, start, end, index_codes)?;
+            md.apply_spare_overlay(&store.root, start, end);
             return Ok((
                 md,
                 LoadInfo {
@@ -232,6 +233,8 @@ impl MarketData {
         let version = store
             .manifest_version()
             .unwrap_or_else(|_| "unknown".to_string());
+        // 备用源日线指纹（t85）：`ext_data/spare_daily` 变化时快照自动失效重建。
+        let spare_fp = qrealtime::daily::spare_fingerprint(&store.root);
         // 分片库每次同步会写 `sync_state`（raw_version|core_sig|synced_at）：
         // 把它并入快照 key，数据更新后旧快照自动失效；读取小文件即可，不打开 DuckDB、不碰锁。
         let make_key = |db_path: &std::path::Path, version: &str| -> String {
@@ -253,7 +256,7 @@ impl MarketData {
                         })
                 })
                 .unwrap_or_else(|| "none".to_string());
-            let ver_key = format!("{version}|meta={meta_fp}");
+            let ver_key = format!("{version}|meta={meta_fp}|spare={spare_fp}");
             crate::snapshot::snapshot_key(db_path, &ver_key, start, end, index_codes)
         };
         let key = make_key(&db_path, &version);
@@ -262,7 +265,8 @@ impl MarketData {
         // 1) 快照优先
         if snap_path.exists() {
             match crate::snapshot::load(&snap_path, &key) {
-                Ok(md) => {
+                Ok(mut md) => {
+                    md.apply_spare_overlay(&store.root, start, end);
                     return Ok((
                         md,
                         LoadInfo {
@@ -283,7 +287,8 @@ impl MarketData {
 
         // 2) DuckDB 只读载入
         match Self::load_from_db_path(store, &db_path, start, end, index_codes) {
-            Ok(md) => {
+            Ok(mut md) => {
+                md.apply_spare_overlay(&store.root, start, end);
                 let load_secs = t0.elapsed().as_secs_f64();
                 let detail = db_path.display().to_string();
                 let ts = Instant::now();
@@ -319,7 +324,8 @@ impl MarketData {
                 }
                 let lock_conflict = qdata::db::is_lock_err(&e);
                 eprintln!("[qdata] DuckDB 缓存不可用，回退 Parquet 直读: {e:#}");
-                let md = Self::load_parquet(store, start, end, index_codes)?;
+                let mut md = Self::load_parquet(store, start, end, index_codes)?;
+                md.apply_spare_overlay(&store.root, start, end);
                 Ok((
                     md,
                     LoadInfo {
@@ -332,6 +338,92 @@ impl MarketData {
                 ))
             }
         }
+    }
+
+    /// 兼容旧调用：只返回行情数据（不关心来源/耗时）。
+    /// 把 `ext_data/spare_daily` 中区间内的备用源日线叠加到已载入的行情上（t85）：
+    /// 新增交易日直接追加；已有交易日以备用源覆盖 OHLCV，并同步涨跌停/总市值；
+    /// 最后重算前复权价。没有备用源文件时是空操作。
+    pub fn apply_spare_overlay(&mut self, root: &std::path::Path, start: Date, end: Date) {
+        let bars = match qrealtime::daily::read_spare_range(root, start as i64, end as i64) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[qdata] 备用日线读取失败（忽略）: {e:#}");
+                return;
+            }
+        };
+        if bars.is_empty() {
+            return;
+        }
+        let mut touched: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for b in bars {
+            let date = qcore::ts_to_date(b.ts);
+            if date < start || date > end {
+                continue;
+            }
+            let id = match self.symbol_id.get(&b.symbol) {
+                Some(id) => *id,
+                None => {
+                    let id = self.symbols.len() as u32;
+                    self.symbols.push(b.symbol.clone());
+                    self.symbol_id.insert(b.symbol.clone(), id);
+                    self.series.push(Some(Series::default()));
+                    id
+                }
+            };
+            let idx = id as usize;
+            if self.series.len() <= idx {
+                self.series.resize_with(idx + 1, || None);
+            }
+            let s = self.series[idx].get_or_insert_with(Series::default);
+            match s.dates.binary_search(&date) {
+                Ok(i) => {
+                    s.open[i] = b.open;
+                    s.high[i] = b.high;
+                    s.low[i] = b.low;
+                    s.close[i] = b.close;
+                    s.volume[i] = b.volume;
+                    s.amount[i] = b.amount;
+                }
+                Err(pos) => {
+                    s.dates.insert(pos, date);
+                    s.open.insert(pos, b.open);
+                    s.high.insert(pos, b.high);
+                    s.low.insert(pos, b.low);
+                    s.close.insert(pos, b.close);
+                    s.volume.insert(pos, b.volume);
+                    s.amount.insert(pos, b.amount);
+                }
+            }
+            if b.limit_up.is_some() || b.limit_down.is_some() {
+                let old = self.limits.get(&(id, date)).copied().unwrap_or_default();
+                self.limits.insert(
+                    (id, date),
+                    Limit {
+                        up: b.limit_up.or(old.up),
+                        down: b.limit_down.or(old.down),
+                    },
+                );
+            }
+            if let Some(mv) = b.total_mv {
+                self.mv.insert((id, date), mv);
+            }
+            touched.insert(id);
+        }
+        for id in touched {
+            if let Some(Some(s)) = self.series.get(id as usize) {
+                for &d in &s.dates {
+                    if d < start || d > end {
+                        continue;
+                    }
+                    let list = self.day_symbols.entry(d).or_default();
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+            }
+        }
+        self.fill_adj_prices();
     }
 
     /// 兼容旧调用：只返回行情数据（不关心来源/耗时）。
@@ -852,5 +944,110 @@ impl MarketData {
         }
         let sma: f64 = series[i + 1 - window..=i].iter().map(|x| x.1).sum::<f64>() / window as f64;
         Some(series[i].1 >= sma)
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use qrealtime::daily::{write_spare_date, SpareBar};
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("qengine_overlay_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn apply_spare_overlay_inserts_new_day_and_overrides_ohlcv() {
+        let root = temp_root("insert");
+        let _ = std::fs::remove_dir_all(&root);
+        let d29 = qcore::parse_date("2026-12-29").unwrap();
+        let d28 = qcore::parse_date("2026-12-28").unwrap();
+        let bars = vec![
+            SpareBar {
+                ts: d29 as i64 * 86_400_000,
+                symbol: "000001.XSHE".into(),
+                open: 12.0,
+                high: 12.3,
+                low: 11.9,
+                close: 12.2,
+                volume: 1_000_000.0,
+                amount: 12_200_000.0,
+                limit_up: Some(13.27),
+                limit_down: Some(10.85),
+                total_shares: Some(19_405_918_198.0),
+                float_shares: None,
+                total_mv: Some(236_752_202_015.6),
+                circ_mv: None,
+                turnover_rate: Some(0.45),
+                source: "tencent_snapshot".into(),
+                quality: "snapshot".into(),
+            },
+            SpareBar {
+                ts: d28 as i64 * 86_400_000,
+                symbol: "000001.XSHE".into(),
+                open: 11.5,
+                high: 12.1,
+                low: 11.4,
+                close: 12.08,
+                volume: 87_369_600.0,
+                amount: 1_052_725_679.0,
+                limit_up: Some(13.27),
+                limit_down: Some(10.85),
+                total_shares: None,
+                float_shares: None,
+                total_mv: Some(234_423_000_000.0),
+                circ_mv: None,
+                turnover_rate: Some(0.45),
+                source: "tencent_snapshot".into(),
+                quality: "snapshot".into(),
+            },
+        ];
+        write_spare_date(&root, "2026-12-29", &bars[..1]).unwrap();
+        write_spare_date(&root, "2026-12-28", &bars[1..]).unwrap();
+
+        let mut md = MarketData {
+            symbols: Vec::new(),
+            symbol_id: HashMap::new(),
+            series: Vec::new(),
+            day_symbols: BTreeMap::new(),
+            limits: FastMap::default(),
+            st: HashMap::new(),
+            mv: FastMap::default(),
+            list_dates: HashMap::new(),
+            adj: HashMap::new(),
+            index: HashMap::new(),
+        };
+        // 已有 12-28 的旧行情，应被备用源覆盖；12-29 是新增交易日。
+        let id = 0u32;
+        md.symbols.push("000001.XSHE".into());
+        md.symbol_id.insert("000001.XSHE".into(), id);
+        md.series.push(Some(Series {
+            dates: vec![d28],
+            open: vec![1.0],
+            high: vec![1.0],
+            low: vec![1.0],
+            close: vec![1.0],
+            volume: vec![1.0],
+            amount: vec![1.0],
+            ..Default::default()
+        }));
+        md.day_symbols.insert(d28, vec![id]);
+
+        md.apply_spare_overlay(&root, d28, d29);
+        let s = md.series[0].as_ref().unwrap();
+        assert_eq!(s.dates, vec![d28, d29]);
+        assert_eq!(s.close[0], 12.08);
+        assert_eq!(s.close[1], 12.2);
+        assert_eq!(md.day_symbols.get(&d29).unwrap(), &vec![id]);
+        assert_eq!(md.limits.get(&(id, d29)).unwrap().up, Some(13.27));
+        assert_eq!(md.mv.get(&(id, d29)).copied(), Some(236_752_202_015.6));
+        // 前复权价已重算（无因子时等于原始价）。
+        assert!((s.adj_close[1] - 12.2).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
