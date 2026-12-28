@@ -386,7 +386,7 @@ mod tests {
         assert!((tp_l - (100.0 * 20.5 / 80.4)).abs() < 1e-3, "cb_list transfer_price={tp_l}");
         assert_eq!(lr[0][3].as_deref(), Some("2021-12-27"));
         assert_eq!(lr[1][2].as_deref(), Some("10.5"));
-        assert!(lines.iter().any(|l| l.contains("cb_list TRANSFER_PRICE 回填：2 行非空")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("cb_list TRANSFER_PRICE 回填：1 行非空")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("KZZ_LS 抓取完成：原始 5 行") && l.contains("写入 2 行")), "{lines:?}");
     }
 

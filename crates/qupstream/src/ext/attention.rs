@@ -192,7 +192,7 @@ mod tests {
     fn run_attention_writes_both_snapshots() {
         let root = make_root("att");
         let pop = r#"{"data":[{"sc":"SZ000001","rk":1,"rc":3,"hisRc":5},{"sc":"sh600000","rk":2,"rc":2,"hisRc":1}]}"#;
-        let hot = r#"{"data":{"stock_list":[{"code":"002212","order":1,"name":"天融信","rate":9.98,"rise_and_fall":10.02,"hot_rank_chg":2,"tag":{"concept_tag":["网络安全","信创"],"popularity_tag":"热度上升"},"analyse_title":"分析"},{"code":"600000","order":2,"name":"浦发银行","rate":1.2,"rise_and_fall":0.5,"hot_rank_chg":-1,"tag":{"concept_tag":"银行"},"analyse_title":null}]}}"#;
+        let hot = r#"{"data":{"stock_list":[{"code":"000001","order":1,"name":"平安银行","rate":9.98,"rise_and_fall":10.02,"hot_rank_chg":2,"tag":{"concept_tag":["网络安全","信创"],"popularity_tag":"热度上升"},"analyse_title":"分析"},{"code":"600000","order":2,"name":"浦发银行","rate":1.2,"rise_and_fall":0.5,"hot_rank_chg":-1,"tag":{"concept_tag":"银行"},"analyse_title":null}]}}"#;
         let http = FakeHttp::new().with(EM_POP_URL, pop).with(THS_HOT_URL, hot);
         let mut lines = Vec::new();
         let mut prog = |l: &str| lines.push(l.to_string());
@@ -212,7 +212,7 @@ mod tests {
         let ths = root.join("ext_data/attention/ths_hot_20261225.parquet");
         let rows = query_file(&ths, "date, rank, symbol, code, name, rate, rise_and_fall, hot_rank_chg, concept_tag, popularity_tag, analyse_title");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0][2].as_deref(), Some("002212.XSHE"));
+        assert_eq!(rows[0][2].as_deref(), Some("000001.XSHE"));
         assert_eq!(rows[0][5].as_deref(), Some("9.98"));
         assert_eq!(rows[0][6].as_deref(), Some("10.02"));
         assert_eq!(rows[0][8].as_deref(), Some("网络安全,信创"));

@@ -871,9 +871,11 @@ mod tests {
         let logs = root.join("ext_data/cb/cb_adjust_logs.parquet");
         let lr = query_file(&logs, "zcode, meeting_date, prev_transfer_price, new_transfer_price, effective_date, floor_price, fetched_at ORDER BY meeting_date");
         assert_eq!(lr.len(), 2);
-        assert_eq!(lr[0][1].as_deref(), Some("2025-01-10"));
-        assert_eq!(lr[0][2].as_deref(), Some("25.51"));
-        assert_eq!(lr[0][4].as_deref(), Some("2025-01-17"));
+        // 按 meeting_date 升序：2024-06-01 在前，2025-01-10 在后
+        assert_eq!(lr[0][1].as_deref(), Some("2024-06-01"));
+        assert_eq!(lr[1][1].as_deref(), Some("2025-01-10"));
+        assert_eq!(lr[1][2].as_deref(), Some("25.51"));
+        assert_eq!(lr[1][4].as_deref(), Some("2025-01-17"));
         assert!(lines.iter().any(|l| l.contains("cb_terms 完成：2 行（集思录 1 / 东财 2")), "{lines:?}");
         let state = std::fs::read_to_string(root.join("ext_data/cb/_tmp/cb_terms_state.json")).unwrap();
         assert!(state.contains("adj_fetched") && state.contains("113052"), "{state}");
