@@ -89,6 +89,8 @@ pub struct ThsState {
 
 impl ThsState {
     pub fn new(ctx: egui::Context) -> Self {
+        // 启动夸克网盘自动更新状态与后台调度线程（幂等；数据管理页展示其卡片）。
+        crate::pages::quark::ensure_started(&ctx);
         let workspace = workspace_dir();
         let (config, config_msg) = ThsConfig::load_or_default(&workspace);
         let bundled = UpstreamManifest::bundled().ok();

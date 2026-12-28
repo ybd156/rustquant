@@ -10,7 +10,7 @@
 |---|---|---|
 | 0 | 回测工作台 | 策略 / 回看 / 持仓数 / 调仓间隔 / 区间 / 初始资金 / 交易成本 → 报告（KPI、净值、回撤、月度收益、持仓、交易记录、每日收益、个股 K 线、绩效分析），可导出结果 |
 | 1 | 选股扫描 | 单日选股与关键指标，可导出 CSV |
-| 2 | 数据管理 | 数据体检 + 「数据库缓存」卡片：分片库路径、核心/全部数据集状态、分片文件数、库大小、最大分片（≤100 MB）、各数据集行数、分片明细；按钮「同步核心数据 / 同步全部数据 / 刷新状态」 |
+| 2 | 数据管理 | 数据体检 + 「数据库缓存」卡片：分片库路径、核心/全部数据集状态、分片文件数、库大小、最大分片（≤100 MB）、各数据集行数、分片明细；按钮「同步核心数据 / 同步全部数据 / 刷新状态」；「夸克网盘自动更新」卡片：登录状态、自动同步开关、立即同步、同步日志 |
 | 3 | 策略库 | 内置策略与统一过滤规则说明 |
 | 4 | 运行记录 | 本次会话的回测记录（参数、指标、净值、交易） |
 | 5 | 滚动验证 | 预测 → 验证 → 改进：OOS 指标、逐折明细、参数演化、预测账本 |
@@ -34,6 +34,7 @@
 - **日历**：交易日历月视图读取本地 `reference/trade_calendar.parquet`（无需联网），支持翻月、回到今天、刷新；财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权 五类事件待 `qrealtime` 日历后端（t31）接入后显示，当前未接入时显示空态说明，不阻塞页面。
 - **每日总结**：读取 `<项目根>/docs/daily/index.json`（`qcore::workspace_root()` 的父目录，可用 `RUSTQUANT_DOCS_DAILY` 覆盖），按 `reports[]` 倒序展示，正文按 `path` 只读渲染 Markdown（标题/引用/列表/表格），`data_asof` 显示行情、净值/结算、新闻截止日；约每 2 秒检查 `index.json` mtime 自动刷新；文件缺失时显示空态「尚无每日总结，运行 t28_daily_summary.py 生成」。
 - **同花顺下单**：默认禁用；需在「同花顺连接」页显式开启下单开关（二次确认），且单笔金额/数量不超过配置上限；所有请求写脱敏审计日志。需先启动同花顺客户端并运行 `ths-trade` 网关；未运行时页面给出指引，不崩溃。
+- **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 18:10，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
 - 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-13>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
 
 ## 2. 数据目录约定
@@ -54,6 +55,7 @@
 - **只通过 GitHub Actions 编译**（`.github/workflows/ci.yml`，`windows-latest`）：`cargo build --release --workspace` → `cargo test --release --workspace` → 上传 artifact `rustquant-windows-x64`（`rustquant.exe`、`rustquant-desktop.exe`、`duckdb.dll`）。本机不执行 cargo/rustc 编译。
 - 更新本机程序：CI 绿灯后下载 artifact，解压到 `bin/` 替换同名文件。
 - 上游自动同步（每周）：`upstream-sync-ths.yml` 更新 `crates/qths/UPSTREAM.json`（luffy953/ths-trade 最新 commit、jyApiZx/thsapi 最新 release 与资产 URL/sha256），不把二进制提交进 git。
+- 夸克网盘数据上游自动同步（每周）：`upstream-sync-quark.yml` 更新 `crates/qdesk/UPSTREAM_QUARK.json`（insogao/a-stock-quark 最新 commit、`sync_datahub.py`/`test_sync_datahub.py`/`data_status.json`/`README.md` 的 sha256 与数据最新日期）；`sync_datahub.py` 指纹变化时 PR 标 ⚠ 由人工复核适配，不下载数据文件。
 
 ## 4. 回测规则与策略
 
