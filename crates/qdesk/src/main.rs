@@ -18,6 +18,7 @@ mod params;
 mod paper;
 mod intraday;
 mod calendar;
+mod screen_b;
 mod daily;
 mod board;
 mod ths;
@@ -116,6 +117,8 @@ pub struct App {
     pub daily: crate::daily::DailyState,
     /// 实时盘面页状态（tab = 14）。
     pub board: crate::board::BoardState,
+    /// 多因子 / 可转债研究页状态（tab = 15）。
+    pub bscreen: crate::screen_b::ScreenBState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -225,6 +228,7 @@ impl App {
             calendar: crate::calendar::CalendarState::new(cc.egui_ctx.clone()),
             daily: crate::daily::DailyState::new(cc.egui_ctx.clone()),
             board: crate::board::BoardState::new(cc.egui_ctx.clone()),
+            bscreen: crate::screen_b::ScreenBState::new(cc.egui_ctx.clone()),
         };
         // 截屏辅助：仅 --screenshot 模式生效，RUSTQUANT_SHOT_PAPER_TAB=0..5 指定虚拟资金池详情子页
         // （当前持仓 / 委托 / 成交 / 信号名单 / 参数 / 执行记录）。
@@ -290,7 +294,7 @@ impl App {
                 8 => {}
                 14 => app.board.start_refresh(),
                 10 => {}
-                2 | 3 | 9 | 12 | 13 => {}
+                2 | 3 | 9 | 12 | 13 | 15 => {}
                 _ => app.start_bt(),
             }
         }
@@ -322,6 +326,7 @@ impl App {
             12 => self.calendar.ready_for_shot(),
             13 => self.daily.ready_for_shot(),
             14 => self.board.ready_for_shot(),
+            15 => self.bscreen.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -1090,6 +1095,7 @@ impl App {
             (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
             (13, NavIcon::Daily, "每日总结", self.daily.nav_badge()),
             (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
+            (15, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
             (
                 10,
@@ -1180,6 +1186,7 @@ impl App {
             12 => ("日历", self.calendar.topbar_summary()),
             13 => ("每日总结", self.daily.topbar_summary()),
             14 => ("实时盘面", self.board.topbar_summary()),
+            15 => ("多因子与可转债", self.bscreen.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1248,6 +1255,19 @@ impl App {
                             };
                             if primary_button_sized(ui, label, !busy, 96.0, 30.0) {
                                 self.idt.refresh(&self.root);
+                            }
+                        }
+                        15 => {
+                            if primary_button_sized(
+                                ui,
+                                "重新运行",
+                                !self.bscreen.is_busy(),
+                                96.0,
+                                30.0,
+                            ) {
+                                let root = self.root.clone();
+                                let sub = self.bscreen.sub;
+                                self.bscreen.start(&root, sub);
                             }
                         }
                         _ => {}
@@ -1864,6 +1884,7 @@ impl eframe::App for App {
                                 12 => self.calendar.ui(ui, &self.root),
                                 13 => self.daily.ui(ui),
                                 14 => self.board.ui(ui),
+                                15 => self.bscreen.ui(ui, &self.root),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1973,7 +1994,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(14);
+            tab = args[i + 1].parse().unwrap_or(0).min(15);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);

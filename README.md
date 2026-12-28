@@ -23,6 +23,7 @@
 | 12 | 日历 | 交易日历月视图（交易日/休市标记、今日高亮、点击选日/翻月）；当日事件按财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权 五类展示，下方列出本月事件；交易日历读本地 `reference/trade_calendar.parquet`，其余事件源接入 `qrealtime` 日历后端后自动显示（未接入时明确提示空态） |
 | 13 | 每日总结 | 只读查看 `docs/daily/index.json` 的每日总结 / 每周复盘 / 自我迭代报告：左侧列表（标题/日期/一句话/类型），右侧渲染 Markdown 正文与表格，展示报告日期、生成时间与「数据截至」（行情/净值结算/新闻）；自动监听 `index.json` 变化并刷新，缺失时显示空态提示，不写 `docs/daily/` |
 | 14 | 实时盘面 | 6 大指数卡片（价/涨跌幅/成交额）、全A涨跌家数与 11 档涨跌分布条、涨停/跌停池（含连板/首封时间/换手）、行业板块涨跌幅榜（可滚动）、领涨/领跌各 10 只、上证指数分时（价格线+均价线+昨收虚线）；交易时段 10s 自动刷新（涨跌分布/板块 60s 降频）、非交易时段手动刷新，各块错误隔离并提示 |
+| 15 | 多因子与可转债 | 两个子页：① **多因子 B_all5**（ep / bp / cfp / lowvol_250 / turn20_low / chip_dev / size 七因子横截面 z 等权，前 50、20 日调仓，2011 起）；② **可转债低价轮动**（2018 起，价格过滤后按价格升序等权前 20、20 日调仓）。后台线程计算，展示 KPI、净值 vs 沪深300、逐年度对比、期末持仓与复现命令 |
 
 要点：
 
@@ -38,7 +39,7 @@
 - **同花顺下单**：默认禁用；需在「同花顺连接」页显式开启下单开关（二次确认），且单笔金额/数量不超过配置上限；所有请求写脱敏审计日志。需先启动同花顺客户端并运行 `ths-trade` 网关；未运行时页面给出指引，不崩溃。
 - **夸克网盘自动更新**：数据管理页底部「夸克网盘自动更新」卡片，从 a-stock-quark 公开分享链接增量同步（`scripts/sync_datahub.py`，只下载新增/更新文件并逐个校验 SHA256，单文件 >50 MB 跳过）；每个交易日 `auto_time`（默认 18:10，周一至周五）之后、已登录且当天未同步过时由后台线程自动触发，也可点「立即同步」；同步完成后自动重新体检并触发分片库同步。登录走 `quark-drive.cjs login`（浏览器授权，界面同时显示授权链接），登录状态用 `get-user-info` 探测；配置在 `.cache/settings.json` 的 `quark` 段（`auto_sync`/`auto_time`/`share_url`/`python_path`/`node_path`/`cli_path`），详见 `crates/qdesk/README.md`。
 - **扩展数据源新鲜度与每日自动采集（ext_data）**：数据管理页「扩展数据源新鲜度」卡片只读 `<数据目录>/ext_data/*.parquet`（`qdata::ext::scan_ext_freshness`，读 parquet footer 与日期列，不依赖分片库、不受 data sync 锁影响），固定顺序展示 5 源：可转债估值（`cb/cb_daily_panel.parquet`，`conv_value` 非空行）、龙虎榜（`lhb/lhb_detail_*.parquet`，附机构/席位行数）、资金流（`moneyflow/mf_daily_*.parquet`）、北向资金（`northbound/north_deal_*.parquet`，附季度持股快照日期）、关注度榜单（`attention/em_pop_*.parquet` + `ths_hot_*.parquet`）；状态以数据最新交易日（数据体检 `last_day`）为基准，判「最新 / 滞后 N 天 / 缺失」。采集脚本 `scripts/upstream_sync_ext.py`（`--what all|cb|lhb|moneyflow|north|attention --data-root <root>`，仅标准库 + `scripts/research/ddb.py` + `<workspace>/bin/duckdb.dll`，stderr `[ext] ...` 逐行进界面日志；`moneyflow` 全市场约 15 分钟、`cb` 日增量约 10 秒、`lhb` 约 30 秒、`north` 约 30 秒、`attention` <2 秒）。触发：① 夸克网盘当日同步成功后立即自动触发（`on_quark_sync_done`）；② 交易日 `auto_time`（默认 18:20，晚于夸克 18:10）定时兜底；自动方式当日最多一次（`last_auto_date`），周末与非交易日（读 `reference/trade_calendar.parquet`）跳过；手动「立即采集」不受限制，采集完成后自动重新扫描新鲜度并刷新数据体检。配置在 `.cache/settings.json` 的 `ext` 段（`auto_sync`/`auto_time`/`what`/`python_path`/`last_run_at`/`last_summary`/`last_auto_date`）；Python 解释器定位与夸克同步共用（`RUSTQUANT_PYTHON` → `ext.python_path` → `quark.python_path` → PATH → dsh 运行时 → uv）。命令行查看：`rustquant data ext [--data-root PATH]`。
-- 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-14>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
+- 命令行参数（用于自动化/截屏）：`--data-root <目录>`、`--tab <0-15>`、`--autorun`、`--report-tab <0-3>`、`--screenshot <png>`、`--scroll <px>`。
 
 ## 2. 数据目录约定
 
@@ -68,6 +69,9 @@
 - 通用过滤：板块（默认沪深主板）、剔除 ST、上市满 120 日、20 日平均成交额 ≥ 5000 万。
 - 策略：`momentum`（后复权收益降序）、`reversal`（升序）、`lowvol`（收益波动升序）、`microcap`（总市值升序）。
 - 滚动验证：训练窗口内选参 → 测试窗口严格样本外；账本 `walkforward/ledger_vNNNN.json` 只追加。
+- 多因子 B_all5（`rustquant multifactor [--start 2011-01-04 --top 50 --rebalance 20 --factors ... --out]`）：七因子横截面百分位排名 z 等权合成（缺失因子按可用因子重新归一）；财务数据按公告日 `notice_date` 严格次日可用、TTM 口径，市值/换手/筹码取当日值；默认沪深主板、非 ST、上市满 120 日、20 日均成交额 ≥ 5000 万，全 A 等权基准（`qcli`）。
+- 可转债（`rustquant cb [--start 2018-01-04 --top 20 --rebalance 20 --min-price 0 --max-price 130 --out]`）：按价格过滤后取价格最低前 N 只等权，20 日调仓，T+1 开盘成交、含费用与滑点；基准为中证转债指数。
+- 数据来源：`stock/fin`（季度财务）、`stock/cap`（总市值/换手）、`stock/chip`（筹码）、`bond/cb`（可转债日线）由 `qdata::ext` 从 Parquet/分片库读取；桌面端「多因子与可转债」页调用同一套 `qengine::strategy_b` 计算。
 
 ## 5. 虚拟资金池（模拟交易）
 
