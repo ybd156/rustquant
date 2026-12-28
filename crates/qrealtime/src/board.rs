@@ -83,6 +83,10 @@ const EM_CLIST_CONCURRENCY: usize = 3;
 const EM_CLIST_BATCH_GAP_MS: u64 = 120;
 const SINA_PAGE_SIZE: usize = 100;
 const SINA_CONCURRENCY: usize = 4;
+/// 新浪全A 单页失败后的额外重试次数与退避基数（毫秒，第 n 次重试等 n × 基数）。
+/// 响应被截断等「解析失败」不会触发 `HttpClient` 的传输层重试，因此在页级补一次短重试。
+const SINA_PAGE_RETRIES: u32 = 2;
+const SINA_PAGE_BACKOFF_MS: u64 = 100;
 const EM_POOL_PAGE_SIZE: usize = 200;
 const EM_POOL_MAX_PAGES: usize = 10;
 /// 盘前/非交易日向前回看的自然日数（覆盖周末 + 节假日）。
@@ -645,7 +649,7 @@ fn fetch_sina_breadth(client: &HttpClient) -> Result<Vec<Option<f64>>> {
         let batch: Vec<usize> = (pn..=(pn + SINA_CONCURRENCY - 1).min(pages)).collect();
         let jobs: Vec<_> = batch
             .iter()
-            .map(|&p| move |c: &HttpClient| fetch_sina_page(c, p))
+            .map(|&p| move |c: &HttpClient| fetch_sina_page_retry(c, p))
             .collect();
         let results = parallel_map(client, jobs);
         for r in results {
@@ -657,6 +661,36 @@ fn fetch_sina_breadth(client: &HttpClient) -> Result<Vec<Option<f64>>> {
         return Err(anyhow!("新浪全A分页结果为空"));
     }
     Ok(all)
+}
+
+/// 带短退避重试地执行 `task`：最多 `1 + retries` 次尝试，第 n 次失败后等待 n × `backoff`；
+/// 全部失败返回最后一次错误。
+fn retry_with_backoff<T>(
+    retries: u32,
+    backoff: Duration,
+    mut task: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        match task() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt >= retries => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(backoff * attempt);
+            }
+        }
+    }
+}
+
+/// 抓取新浪全A 单页，解析失败/请求失败时按 `SINA_PAGE_RETRIES` 重试。
+fn fetch_sina_page_retry(client: &HttpClient, page: usize) -> Result<Vec<Option<f64>>> {
+    retry_with_backoff(
+        SINA_PAGE_RETRIES,
+        Duration::from_millis(SINA_PAGE_BACKOFF_MS),
+        || fetch_sina_page(client, page),
+    )
+    .with_context(|| format!("新浪全A第 {page} 页重试 {SINA_PAGE_RETRIES} 次后仍失败"))
 }
 
 fn fetch_sina_page(client: &HttpClient, page: usize) -> Result<Vec<Option<f64>>> {
@@ -1657,6 +1691,64 @@ mod tests {
         assert_eq!(parse_sina_count(" 5584\n").unwrap(), 5584);
         assert!(parse_sina_count("abc").is_err());
         assert!(parse_sina_market(r#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn retry_with_backoff_recovers_and_bounds_attempts() {
+        // 前 2 次失败、第 3 次成功：retries=2 刚好够
+        let mut calls = 0;
+        let out: Result<u32> = retry_with_backoff(2, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(anyhow!("transient {calls}"))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(out.unwrap(), 3);
+        assert_eq!(calls, 3);
+
+        // 一直失败：最多尝试 1 + retries 次，返回最后一次错误
+        let mut calls = 0;
+        let out: Result<u32> = retry_with_backoff(2, Duration::ZERO, || {
+            calls += 1;
+            Err(anyhow!("always {calls}"))
+        });
+        assert_eq!(calls, 3);
+        assert!(out.unwrap_err().to_string().contains("always 3"));
+
+        // retries = 0：只尝试一次
+        let mut calls = 0;
+        let out: Result<u32> = retry_with_backoff(0, Duration::ZERO, || {
+            calls += 1;
+            Err(anyhow!("once"))
+        });
+        assert_eq!(calls, 1);
+        assert!(out.is_err());
+    }
+
+    #[test]
+    fn sina_page_retry_recovers_from_truncated_json() {
+        // 模拟新浪分页响应偶发截断（解析失败，不触发 HTTP 层重试）：第 3 次拿到完整 JSON 即成功
+        let good = include_str!("../tests/data/board_sina_market.json");
+        let truncated = &good[..good.len() / 2];
+        assert!(parse_sina_market(truncated).is_err());
+        let mut calls = 0;
+        let out: Result<Vec<Option<f64>>> = retry_with_backoff(2, Duration::ZERO, || {
+            calls += 1;
+            parse_sina_market(if calls < 3 { truncated } else { good })
+        });
+        let pcts = out.unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(pcts.len(), 3);
+        // 连续截断超过重试上限：整页失败（由 fetch_sina_breadth 向上传播）
+        let mut calls = 0;
+        let out: Result<Vec<Option<f64>>> = retry_with_backoff(2, Duration::ZERO, || {
+            calls += 1;
+            parse_sina_market(truncated)
+        });
+        assert_eq!(calls, 3);
+        assert!(out.is_err());
     }
 
     #[test]
