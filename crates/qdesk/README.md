@@ -47,3 +47,23 @@ python scripts/test_sync_datahub.py                                       # 离�
 - **配置**：`.cache/settings.json` 的 `ext` 段：`auto_sync`（默认 true）、`auto_time`（默认 `18:20`）、`what`（默认 `all`）、`python_path`、`last_run_at`、`last_summary`、`last_auto_date`。只改写 `ext` 段，保留其它段。
 - **命令行**：`rustquant data ext [--data-root PATH]` 只读打印同一份新鲜度表（`qdata::ext::scan_ext_freshness`）。
 - **耗时参考**（真机实测）：`attention` <2 秒、`cb` 日增量约 10 秒、`lhb` 约 30 秒、`north` 约 30 秒、`moneyflow` 全市场约 15 分钟。
+
+## 个股 K 线详情页（kline.rs）
+
+模块：`src/kline.rs`（tab = 16，侧栏「个股 K 线」）；`src/main.rs` 只做最小挂载（`mod kline`、`App.kline` 字段、导航/顶栏/渲染分支、`--tab` 上限 16、`--screenshot` 就绪判定）。数据读取在 `qdata::ext` 新增的 `normalize_symbol` / `read_stock_profile` / `read_stock_daily` / `read_stock_cap` / `read_stock_fin`（按列投影直读 Parquet，不依赖 DuckDB 分片库、不抢写锁）。
+
+- **输入与切换**：股票代码输入框（支持 `600519`、`600519.XSHG`、`sh600519` 等，6 位代码自动补 `.XSHG/.XSHE/.XBSE` 后缀）+ 快捷标的（贵州茅台/平安银行/宁德时代/中国平安/五粮液/中芯国际）+ 区间按钮（近60日 / 近120日 / 近250日 / 全部）。一次加载全部日线，区间切换只切片，不重读磁盘；后台线程加载，加载中/过期请求（序号）自动丢弃。
+- **图表**：蜡烛图（红涨绿跌）+ MA5/MA20/MA60（简单移动平均，含区间前历史计算）+ 成交量柱（股），悬停十字线与当日 OHLC/涨跌/成交量/成交额明细。
+- **区间统计**：区间涨跌幅（区间前一日收盘为基准，「全部」取首日开盘）、区间振幅 =（最高 − 最低）/ 基准、区间换手（自由流通换手率日值累计，仅最近 2 个年度有数据，标注覆盖天数）、最近 20 日涨跌幅、总市值与最新换手。
+- **基础信息与估值**：证券简称、代码、申万一级行业（`reference/sw_member_2021.parquet`，取在册且 `in_date` 最新一条）、板块、上市日期、数据区间；PE(TTM) = 最新价 / 最近四个季度 EPS 之和（按累计 EPS 差分推算；缺上年同期/上年年报时提示不可算）、PB = 最新价 / 最新报告期每股净资产；数据来自 `ext_data/fin/fin_quarterly.parquet`。口径说明见页面底部。
+- **数据来源**：`stock/1d/<YYYY>.parquet`（不复权原始价，成交量单位股、成交额单位元）、`reference/securities_master.parquet`、`reference/sw_member_2021.parquet`、`reference/share_capital_daily/<YYYY>.parquet`（`total_mv` / `turnover_rate_f`）、`ext_data/fin/fin_quarterly.parquet`。
+- **降级**：输入非法/未找到该代码日线时显示「未找到数据」卡片（含原因与排查指引：换代码或到「数据管理」同步行情）；财务/市值缺失时 PE/PB/市值/换手显示「—」并给出 `fin_note` 提示；页面不崩溃。
+- **截屏辅助**：`RUSTQUANT_KLINE_SYMBOL`（默认 `600519`）、`RUSTQUANT_KLINE_RANGE`（`0`=近60日、`1`=近120日（默认）、`2`=近250日、`3`=全部）。示例：
+
+```bash
+RUSTQUANT_KLINE_SYMBOL=600519 RUSTQUANT_KLINE_RANGE=1 \
+  rustquant-desktop.exe --tab 16 --data-root ../行情/quant_data_v2 \
+  --screenshot ../screenshots/t72/kline_600519_default.png
+```
+
+截图见 `screenshots/t72/`（默认 120 日、近 60 日、全部、无数据降级等）。

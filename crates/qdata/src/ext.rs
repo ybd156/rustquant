@@ -883,6 +883,304 @@ fn scan_attention(ext: &Path) -> ExtFreshness {
     }
 }
 
+// ==================== 个股 K 线详情页数据（t72，qdesk kline.rs 调用） ====================
+
+/// 个股档案（名称 / 申万一级行业 / 板块 / 上市日）。
+#[derive(Clone, Debug, Default)]
+pub struct StockProfile {
+    /// 行情库 symbol（如 600519.XSHG）。
+    pub symbol: String,
+    /// 证券简称（securities_master.name_latest）。
+    pub name: String,
+    /// 申万一级行业（sw_member_2021.l1_name，无则空）。
+    pub industry: String,
+    /// 板块（main / gem / star / bse ...）。
+    pub board: String,
+    /// 上市日。
+    pub list_date: Option<Date>,
+}
+
+/// 把用户输入的股票代码归一化为行情库 symbol：
+/// - `600519` → `600519.XSHG`（沪市 6/9 开头）、`000001` → `000001.XSHE`（深市）、
+///   `430047` / `830799` / `920xxx` → `.XBSE`（北交所）；
+/// - 已带后缀（`.XSHG/.XSHE/.XBSE/.SH/.SZ/.BJ`）或前缀（`sh600519`）时只做大小写/后缀归一；
+/// - 非 6 位数字（如 `600519.XSHG` 之外的自定义串）原样返回，由调用方给出「未找到」。
+pub fn normalize_symbol(input: &str) -> String {
+    let raw = input.trim().to_uppercase().replace(' ', "");
+    if raw.is_empty() {
+        return raw;
+    }
+    let (mut code, mut suffix) = match raw.split_once('.') {
+        Some((c, s)) => (c.to_string(), Some(s.to_string())),
+        None => (raw.clone(), None),
+    };
+    // sh600519 / sz000001 / bj430047
+    if suffix.is_none()
+        && code.len() == 8
+        && (code.starts_with("SH") || code.starts_with("SZ") || code.starts_with("BJ"))
+    {
+        suffix = Some(code[..2].to_string());
+        code = code[2..].to_string();
+    }
+    let sfx = match suffix.as_deref() {
+        Some("XSHG") | Some("SH") | Some("SS") => "XSHG",
+        Some("XSHE") | Some("SZ") => "XSHE",
+        Some("XBSE") | Some("BJ") | Some("BSE") => "XBSE",
+        _ => "",
+    };
+    if !sfx.is_empty() {
+        return format!("{code}.{sfx}");
+    }
+    let six: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if six.len() != 6 || six.len() != code.len() {
+        return code;
+    }
+    if six.starts_with('6') || six.starts_with('9') {
+        format!("{six}.XSHG")
+    } else if six.starts_with('4') || six.starts_with('8') || six.starts_with("92") {
+        format!("{six}.XBSE")
+    } else {
+        format!("{six}.XSHE")
+    }
+}
+
+/// 只投影读取指定列（大小写不敏感匹配列名），逐批回调。
+fn for_each_batch_proj(
+    path: &Path,
+    cols: &[&str],
+    mut f: impl FnMut(&arrow_array::RecordBatch) -> Result<()>,
+) -> Result<()> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .with_context(|| format!("无法解析 parquet {}", path.display()))?;
+    let schema = builder.schema().clone();
+    let mut roots: Vec<usize> = Vec::new();
+    for c in cols {
+        if let Some((i, _)) = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, fl)| fl.name().eq_ignore_ascii_case(c))
+        {
+            if !roots.contains(&i) {
+                roots.push(i);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(anyhow!("{}: 需要的列 {:?} 均不存在", path.display(), cols));
+    }
+    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .with_context(|| format!("无法构建读取器 {}", path.display()))?;
+    for batch in reader {
+        let batch = batch.with_context(|| format!("读取批次失败 {}", path.display()))?;
+        f(&batch)?;
+    }
+    Ok(())
+}
+
+/// 读取个股档案：`reference/securities_master.parquet`（名称/板块/上市日）
+/// + `reference/sw_member_2021.parquet`（申万一级行业，取当前在册 in_date 最新的一条）。
+/// 找不到该 symbol 时返回 `None`。
+pub fn read_stock_profile(store: &Store, symbol: &str) -> Option<StockProfile> {
+    let sym = normalize_symbol(symbol);
+    if sym.is_empty() {
+        return None;
+    }
+    let mut out: Option<StockProfile> = None;
+    let master = store.p("reference/securities_master.parquet");
+    if master.is_file() {
+        let r = for_each_batch_proj(
+            &master,
+            &["symbol", "name_latest", "board", "list_date"],
+            |b| {
+                let syms = text_col(b, "symbol")?;
+                let names = text_col(b, "name_latest")?;
+                let boards = text_col(b, "board")?;
+                let ld = ts_date_col(b, "list_date")?;
+                for i in 0..b.num_rows() {
+                    if syms[i].trim().eq_ignore_ascii_case(&sym) {
+                        out = Some(StockProfile {
+                            symbol: syms[i].trim().to_string(),
+                            name: names[i].trim().to_string(),
+                            industry: String::new(),
+                            board: boards[i].trim().to_string(),
+                            list_date: ld[i],
+                        });
+                    }
+                }
+                Ok(())
+            },
+        );
+        let _ = r;
+    }
+    let sw = store.p("reference/sw_member_2021.parquet");
+    if sw.is_file() {
+        let mut best: Option<(Date, String)> = None;
+        let r = for_each_batch_proj(&sw, &["symbol", "l1_name", "in_date", "out_date"], |b| {
+            let syms = text_col(b, "symbol")?;
+            let l1 = text_col(b, "l1_name")?;
+            let ind = ts_date_col(b, "in_date")?;
+            let outd = ts_date_col(b, "out_date")?;
+            for i in 0..b.num_rows() {
+                if outd[i].is_some() || !syms[i].trim().eq_ignore_ascii_case(&sym) {
+                    continue;
+                }
+                let d = ind[i].unwrap_or(Date::MIN);
+                if best.as_ref().map(|x| d >= x.0).unwrap_or(true) {
+                    best = Some((d, l1[i].trim().to_string()));
+                }
+            }
+            Ok(())
+        });
+        let _ = r;
+        if let (Some(p), Some((_, ind))) = (out.as_mut(), best) {
+            p.industry = ind;
+        }
+    }
+    out
+}
+
+/// 读取单只股票的日线（不复权原始价；跨全部 `stock/1d/<YYYY>.parquet` 按 symbol 过滤，升序）。
+/// 投影只读 8 列。找不到任何 K 线时返回 `Err`（中文原因，供界面直接展示）。
+pub fn read_stock_daily(store: &Store, symbol: &str) -> Result<Vec<qcore::Bar>> {
+    let sym = normalize_symbol(symbol);
+    if sym.is_empty() {
+        return Err(anyhow!("请输入股票代码"));
+    }
+    let mut out: Vec<qcore::Bar> = Vec::new();
+    let mut last_err: Option<String> = None;
+    for y in store.daily_years() {
+        let path = store.p(&format!("stock/1d/{y}.parquet"));
+        if !path.is_file() {
+            continue;
+        }
+        let r = for_each_batch_proj(
+            &path,
+            &["ts", "symbol", "open", "high", "low", "close", "volume", "amount"],
+            |b| {
+                let ts = crate::i64_col(b, "ts")?;
+                let syms = text_col(b, "symbol")?;
+                let o = crate::f64_col(b, "open")?;
+                let h = crate::f64_col(b, "high")?;
+                let l = crate::f64_col(b, "low")?;
+                let c = crate::f64_col(b, "close")?;
+                let v = crate::f64_col(b, "volume")?;
+                let a = crate::f64_col(b, "amount")?;
+                for i in 0..b.num_rows() {
+                    if !syms[i].trim().eq_ignore_ascii_case(&sym) {
+                        continue;
+                    }
+                    if ts[i] == i64::MIN {
+                        continue;
+                    }
+                    out.push(qcore::Bar {
+                        date: ts_to_date(ts[i]),
+                        symbol: syms[i].trim().to_string(),
+                        open: o[i],
+                        high: h[i],
+                        low: l[i],
+                        close: c[i],
+                        volume: v[i],
+                        amount: a[i],
+                    });
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = r {
+            last_err = Some(format!("{e:#}"));
+        }
+    }
+    out.retain(|b| b.open.is_finite() && b.close.is_finite() && b.close > 0.0);
+    out.sort_by_key(|b| b.date);
+    out.dedup_by(|a, b| a.date == b.date);
+    if out.is_empty() {
+        return Err(match last_err {
+            Some(e) => anyhow!("未找到 {sym} 的日线数据（{e}）"),
+            None => anyhow!("未找到 {sym} 的日线数据，请检查代码或先同步行情数据"),
+        });
+    }
+    Ok(out)
+}
+
+/// 读取单只股票某几个年份的市值/换手（`reference/share_capital_daily/<YYYY>.parquet`）。
+/// 返回按日期升序的 `(date, total_mv 元, turnover_rate_f %)`；缺失的年份直接跳过。
+pub fn read_stock_cap(store: &Store, symbol: &str, years: &[i32]) -> Vec<(Date, f64, f64)> {
+    let sym = normalize_symbol(symbol);
+    let mut out: Vec<(Date, f64, f64)> = Vec::new();
+    for &y in years {
+        let path = store.p(&format!("reference/share_capital_daily/{y}.parquet"));
+        if !path.is_file() {
+            continue;
+        }
+        let r = for_each_batch_proj(&path, &["symbol", "date", "total_mv", "turnover_rate_f"], |b| {
+            let syms = text_col(b, "symbol")?;
+            let dates = ts_date_col(b, "date")?;
+            let mv = crate::f64_col(b, "total_mv")?;
+            let turn = crate::f64_col(b, "turnover_rate_f")?;
+            for i in 0..b.num_rows() {
+                if !syms[i].trim().eq_ignore_ascii_case(&sym) {
+                    continue;
+                }
+                if let Some(d) = dates[i] {
+                    out.push((d, mv[i], turn[i]));
+                }
+            }
+            Ok(())
+        });
+        let _ = r;
+    }
+    out.sort_by_key(|x| x.0);
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+/// 读取单只股票的季度财务（`ext_data/fin/fin_quarterly.parquet`，按 6 位代码过滤，按报告期升序）。
+/// 与 `read_fin_quarterly` 字段一致，只是投影 + 过滤，避免把全市场 41 万行读进内存。
+pub fn read_stock_fin(store: &Store, code: &str) -> Result<Vec<FinQuarter>> {
+    let path = store.p("ext_data/fin/fin_quarterly.parquet");
+    if !path.is_file() {
+        return Err(anyhow!("缺少 {}", path.display()));
+    }
+    let code = code.trim().to_string();
+    let mut out: Vec<FinQuarter> = Vec::new();
+    for_each_batch_proj(
+        &path,
+        &["SECURITY_CODE", "REPORTDATE", "NOTICE_DATE", "BASIC_EPS", "BPS", "PARENT_NETPROFIT"],
+        |b| {
+            let codes = text_col(b, "SECURITY_CODE")?;
+            let report = ts_date_col(b, "REPORTDATE")?;
+            let notice = ts_date_col(b, "NOTICE_DATE")?;
+            let eps = crate::f64_col(b, "BASIC_EPS")?;
+            let bps = crate::f64_col(b, "BPS")?;
+            let np = crate::f64_col(b, "PARENT_NETPROFIT")?;
+            for i in 0..b.num_rows() {
+                if codes[i].trim() != code {
+                    continue;
+                }
+                let Some(rd) = report[i] else { continue };
+                out.push(FinQuarter {
+                    code: code.clone(),
+                    report_date: rd,
+                    notice_date: notice[i],
+                    basic_eps: eps[i],
+                    bps: bps[i],
+                    parent_netprofit: np[i],
+                });
+            }
+            Ok(())
+        },
+    )?;
+    out.sort_by_key(|q| q.report_date);
+    out.dedup_by(|a, b| a.report_date == b.report_date);
+    Ok(out)
+}
+
 // ==================== 单测 ====================
 
 #[cfg(test)]
@@ -1114,4 +1412,3 @@ mod tests {
         assert_eq!(norm_date_str(""), None);
     }
 }
-
