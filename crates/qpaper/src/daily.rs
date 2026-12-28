@@ -133,6 +133,44 @@ pub struct DailyReport {
     pub data_source: String,
 }
 
+/// 待执行池（按各池自己的数据日历判断）：
+/// - 股票池：`last_date` 早于股票数据最新交易日 `latest`；
+/// - etf3 池：`last_date` 早于 ETF 分片库最新交易日（ETF 数据滞后于股票数据时不计为待执行，
+///   起始日期晚于 ETF 最新交易日也不计为待执行）。
+///
+/// ETF 分片库打不开时退回 [`pools_needing_run`]，让错误在执行阶段暴露。
+pub fn pending_pools(store: &PaperStore, latest: Date) -> Result<Vec<Pool>> {
+    let need = pools_needing_run(store, latest)?;
+    if !need.iter().any(|p| p.config.is_etf3()) {
+        return Ok(need);
+    }
+    let etf_latest = match crate::etf3::Etf3Data::load() {
+        Ok(d) => d.dates.last().copied(),
+        Err(_) => return Ok(need),
+    };
+    Ok(need
+        .into_iter()
+        .filter(|p| {
+            if !p.config.is_etf3() {
+                return true;
+            }
+            let Some(etf_d) = etf_latest else {
+                return false;
+            };
+            let start_ok = parse_date(&p.config.start_date)
+                .map(|d| d <= etf_d)
+                .unwrap_or(false);
+            if !start_ok {
+                return false;
+            }
+            match parse_date(&p.last_date) {
+                Some(ld) if ld >= etf_d => false,
+                _ => true,
+            }
+        })
+        .collect())
+}
+
 /// 自动模式开关（持久化在 `paper_auto_state`）。
 pub fn auto_enabled(store: &PaperStore) -> Result<bool> {
     Ok(store.auto_state()?.enabled)
@@ -153,7 +191,7 @@ pub fn daily_status(store: &PaperStore, data_root: Option<&Path>) -> Result<Auto
     let mut pending = Vec::new();
     if let Ok(d) = latest_data_date_at(data_root) {
         latest = Some(d);
-        if let Ok(list) = pools_needing_run(store, d) {
+        if let Ok(list) = pending_pools(store, d) {
             pending = list
                 .into_iter()
                 .map(|p| PendingPool {
@@ -230,7 +268,7 @@ pub fn daily_tick(store: &PaperStore, data_root: Option<&Path>, trigger: &str) -
     // 2) 待执行的池
     let pools = store.list_pools()?;
     let running_total = pools.iter().filter(|p| p.status == STATUS_RUNNING).count();
-    let need = pools_needing_run(store, latest)?;
+    let need = pending_pools(store, latest)?;
     let need_ids: Vec<String> = need.iter().map(|p| p.pool_id.clone()).collect();
     logs.push(format!(
         "数据检查：最新交易日 {data_date}（本地快照/DuckDB 分片库）；运行中池 {running_total} 个，待执行 {} 个",
@@ -510,7 +548,7 @@ pub fn daily_tick_with_md(
     let data_date = format_date(latest);
     let pools = store.list_pools()?;
     let running_total = pools.iter().filter(|p| p.status == STATUS_RUNNING).count();
-    let need = pools_needing_run(store, latest)?;
+    let need = pending_pools(store, latest)?;
     let need_ids: Vec<String> = need.iter().map(|p| p.pool_id.clone()).collect();
     let mut logs = vec![format!(
         "数据检查：最新交易日 {data_date}（注入行情）；运行中池 {running_total} 个，待执行 {} 个",

@@ -870,7 +870,7 @@ fn process_day(
     }
     if !executed_signal.is_empty() || !new_signal.is_empty() {
         logs.push(format!(
-            "{ds} 收盘净值 {:.4}（权益 {:.2}，现金 {:.2}），沪深300 基准 {:.4}",
+            "{ds} 收盘净值 {:.4}（权益 {:.2}，现金 {:.2}），510300 基准 {:.4}（沪深300ETF 收盘价归一）",
             nav, equity, cash, bench_nav
         ));
     }

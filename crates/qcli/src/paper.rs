@@ -248,6 +248,7 @@ fn strategy_desc(c: &PoolConfig) -> String {
 
 fn print_summary(s: &PoolSummary) {
     let p = &s.pool;
+    let bench = if p.config.is_etf3() { "510300" } else { "沪深300" };
     println!(
         "[{}] {} · {}",
         p.pool_id,
@@ -256,13 +257,14 @@ fn print_summary(s: &PoolSummary) {
     );
     println!("  策略 {}", strategy_desc(&p.config));
     println!(
-        "  初始资金 {:.2} | 现金 {:.2} | 总资产 {:.2} | 净值 {:.4} | 收益率 {:+.2}% | 今日盈亏 {:+.2} | 较沪深300 {:+.2}%",
+        "  初始资金 {:.2} | 现金 {:.2} | 总资产 {:.2} | 净值 {:.4} | 收益率 {:+.2}% | 今日盈亏 {:+.2} | 较{} {:+.2}%",
         p.config.initial_capital,
         p.cash,
         s.total_equity,
         s.nav,
         s.total_return * 100.0,
         s.today_pnl,
+        bench,
         s.excess_return * 100.0
     );
     println!(
@@ -580,12 +582,14 @@ fn cmd_show(args: &[String]) -> Result<()> {
 
     print_summary(&d.summary);
     let c = &d.summary.pool.config;
+    let bench = if c.is_etf3() { "510300（沪深300ETF 收盘价归一）" } else { "000300.SH" };
     println!(
-        "  参数 起始 {} | 初始资金 {:.2} | 最小上市天数 {} | Regime {} | 基准 000300.SH",
+        "  参数 起始 {} | 初始资金 {:.2} | 最小上市天数 {} | Regime {} | 基准 {}",
         c.start_date,
         c.initial_capital,
         c.min_list_days,
-        qpaper::overlay_label(&c.regime_overlay)
+        qpaper::overlay_label(&c.regime_overlay),
+        bench
     );
 
     if nav_n > 0 && !d.nav.is_empty() {
