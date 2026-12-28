@@ -19,6 +19,7 @@ mod paper;
 mod intraday;
 mod calendar;
 mod daily;
+mod board;
 mod ths;
 mod wq;
 mod rt;
@@ -113,6 +114,8 @@ pub struct App {
     pub calendar: crate::calendar::CalendarState,
     /// 每日总结页状态（tab = 13）。
     pub daily: crate::daily::DailyState,
+    /// 实时盘面页状态（tab = 14）。
+    pub board: crate::board::BoardState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -221,6 +224,7 @@ impl App {
             idt: crate::intraday::IntradayUiState::new(cc.egui_ctx.clone()),
             calendar: crate::calendar::CalendarState::new(cc.egui_ctx.clone()),
             daily: crate::daily::DailyState::new(cc.egui_ctx.clone()),
+            board: crate::board::BoardState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -272,6 +276,7 @@ impl App {
                     app.wq.start_query();
                 }
                 8 => {}
+                14 => app.board.start_refresh(),
                 10 => {}
                 2 | 3 | 9 | 12 | 13 => {}
                 _ => app.start_bt(),
@@ -304,6 +309,7 @@ impl App {
             11 => self.idt.ready_for_shot(),
             12 => self.calendar.ready_for_shot(),
             13 => self.daily.ready_for_shot(),
+            14 => self.board.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -1067,6 +1073,7 @@ impl App {
             (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
             (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
             (13, NavIcon::Daily, "每日总结", self.daily.nav_badge()),
+            (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
             (
                 10,
@@ -1148,6 +1155,7 @@ impl App {
             11 => ("盘中预测", self.idt.topbar_summary()),
             12 => ("日历", self.calendar.topbar_summary()),
             13 => ("每日总结", self.daily.topbar_summary()),
+            14 => ("实时盘面", self.board.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1824,6 +1832,7 @@ impl eframe::App for App {
                                 11 => self.idt.ui(ui, &self.root),
                                 12 => self.calendar.ui(ui, &self.root),
                                 13 => self.daily.ui(ui),
+                                14 => self.board.ui(ui),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1933,7 +1942,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(13);
+            tab = args[i + 1].parse().unwrap_or(0).min(14);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
