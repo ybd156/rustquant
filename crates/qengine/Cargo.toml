@@ -13,3 +13,9 @@ serde = { version = "1", features = ["derive"] }
 # float_roundtrip：JSON 反序列化 f64 必须逐位还原（默认快速路径会差 1 ULP，
 # 导致账本 summary 读回后与重算值不相等，每次运行都误判为「有新变化」而写新版本）
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+# 仅用于 db_parity 回归测试构造合成 Parquet 数据（版本与 qdata 依赖一致，不新增下载）
+arrow-array = "54"
+arrow-schema = "54"
+parquet = { version = "54", features = ["arrow"] }

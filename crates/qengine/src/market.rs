@@ -645,13 +645,22 @@ impl MarketData {
             }
         }
 
-        // 2) 涨跌停价
+        // 2) 涨跌停价（与 DB 路径 `limits_range` 对齐：只保留 [start, end] 窗口内、
+        //    已载入标的的行，并跳过涨跌停价全空的占位行——DB 同步 SQL 以
+        //    `limit_up IS NOT NULL OR limit_down IS NOT NULL` 过滤，`to_limit` 再把
+        //    NaN/≤0 归一为 None）
         for year in start_year..=end_year {
             let file = format!("reference/price_limits/{year}.parquet");
             if !store.has(&file) {
                 continue;
             }
             for (sym, d, lim) in store.read_price_limits_year(year)? {
+                if d < start || d > end {
+                    continue;
+                }
+                if lim.up.is_none() && lim.down.is_none() {
+                    continue;
+                }
                 if let Some(id) = md.symbol_id.get(&sym) {
                     md.limits.insert((*id, d), lim);
                 }
@@ -668,13 +677,16 @@ impl MarketData {
             v.sort_by_key(|x| x.0);
         }
 
-        // 4) 每日总市值
+        // 4) 每日总市值（与 DB 路径 `mv_range` 对齐：只保留 [start, end] 窗口内的行）
         for year in start_year..=end_year {
             let file = format!("reference/share_capital_daily/{year}.parquet");
             if !store.has(&file) {
                 continue;
             }
             for (sym, d, mv) in store.read_total_mv_year(year)? {
+                if d < start || d > end {
+                    continue;
+                }
                 if let Some(id) = md.symbol_id.get(&sym) {
                     md.mv.insert((*id, d), mv);
                 }
