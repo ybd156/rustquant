@@ -88,6 +88,7 @@ fn usage() {
   rustquant walkforward [--data-root PATH] [--train-years 3] [--test-years 1]
                        [--step-years 1] [--start-year 2014] [--top 10]
                        [--compact true|false] [--board main|all] [--min-amount 50000000]
+                       [--include-ext true|false] [--policy equal|ewma-excess|ewma-ic]
                        [--out walkforward.json] [--ledger-dir PATH] [--fresh true|false]
                        [--pool-id walkforward] [--pool-name NAME] [--initial-capital 1000000]
                        预测账本：每个调仓日追加预测（top N+得分+参数+数据截止日），到期自动结算
@@ -95,7 +96,9 @@ fn usage() {
                        每折仅用训练窗口选参（改进）后原样跑未见过的测试窗口；账本按数据版本追加
                        新版本 ledger_vNNNN.json，旧版本与历史预测/评分永不改写。账本按 pool_id
                        区分资金池（pool + pool_nav/orders/fills 只追加）；行情只从 DuckDB 库载入，
-                       不回落 Parquet 直读。
+                       不回落 Parquet 直读。--include-ext 把 B_all5 多因子与可转债低价轮动纳入候选
+                       网格与自学习臂；自学习闭环按已结算预测（超额/IC，严格 lag2）更新各臂权重，
+                       默认 --policy equal（等权先验），ewma-excess / ewma-ic 为 shadow 候选。
   rustquant serve      [--data-root PATH] [--port 8787]
   rustquant paper      [list | create | run | show | start | stop | archive | restore | reset | edit | delete]
                        虚拟资金池：每个策略实例一个独立资金池（策略/参数/初始资金/起始日期/状态），
@@ -1394,9 +1397,10 @@ fn cmd_cb(args: &[String]) -> Result<()> {
 
 fn cmd_walkforward(args: &[String]) -> Result<()> {
     use qengine::walkforward::{
-        advance, build_grid, ledger_changed, ledger_dir_for, ledger_to_json,
+        advance_with, build_grid, ledger_changed, ledger_dir_for, ledger_to_json,
         load_latest_ledger, save_new_version, DataVersion, WfConfig,
     };
+    use qengine::selflearn::WeightPolicy;
 
     let root = data_root(args)?;
     let train_years = opt_usize(args, "--train-years", 3)?.max(1) as i32;
@@ -1423,6 +1427,12 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
         pool_id: opt_or(args, "--pool-id", "walkforward"),
         pool_name: opt_or(args, "--pool-name", "滚动验证·预测账本"),
         initial_capital: opt_f64(args, "--initial-capital", 1_000_000.0)?,
+        include_ext: opt_or(args, "--include-ext", "true") != "false",
+        policy: {
+            let s = opt_or(args, "--policy", "equal");
+            WeightPolicy::parse(&s)
+                .ok_or_else(|| anyhow!("未知 --policy: {s}（可用: equal | ewma-excess | ewma-ic）"))?
+        },
     };
 
     let store = Store::new(root.clone());
@@ -1471,7 +1481,9 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
         ledger_dir.display()
     );
     let t1 = Instant::now();
-    let mut ledger = advance(&md, &cfg, existing.clone(), &dv, |msg| println!("  · {msg}"));
+    let mut ledger = advance_with(&md, &cfg, existing.clone(), &dv, Some(&store), |msg| {
+        println!("  · {msg}")
+    });
     println!("推进用时 {:.2}s", t1.elapsed().as_secs_f64());
 
     let changed = match &existing {
@@ -1591,6 +1603,110 @@ fn cmd_walkforward(args: &[String]) -> Result<()> {
                 None => "无法比较",
             }
         );
+    }
+    // ---- 自学习闭环（t23）：权重快照 / 学习组合 / 逐臂表现 ----
+    let ls = &ledger.learn_summary;
+    println!("========== 自学习闭环（policy = {}） ==========", ledger.policy.label());
+    if ls.n_arms == 0 {
+        println!("  无自学习臂");
+    } else {
+        println!(
+            "臂 {} 个  臂预测 {} 条（已结算 {} / 待验证 {}）  学习组合预测 {} 条（已结算 {} / 待验证 {}）  权重快照 {} 次  区间 {} ~ {}",
+            ls.n_arms,
+            ls.n_predictions,
+            ls.n_settled,
+            ls.n_pending,
+            ls.n_composite,
+            ls.n_composite_settled,
+            ls.n_composite_pending,
+            ls.n_weight_updates,
+            ls.oos_start.clone().unwrap_or_default(),
+            ls.oos_end.clone().unwrap_or_default()
+        );
+        println!(
+            "口径：学习组合 = 10 个核心股票臂横截面 z 按当期权重合成 → top20（10 日调仓，T+1 开盘成交）；等权基线 = 同一合成口径各核心臂等权；权重只用卖出日 ≤ 信号日的已结算预测（lag2）。"
+        );
+        println!(
+            "学习组合 总收益 {:.2}%  年化 {:.2}%  Sharpe {:.2}  回撤 {:.2}%  Calmar {:.2}",
+            ls.total_return * 100.0,
+            ls.cagr * 100.0,
+            ls.sharpe,
+            ls.max_drawdown * 100.0,
+            ls.calmar
+        );
+        println!(
+            "等权基线 总收益 {:.2}%  年化 {:.2}%  Sharpe {:.2}  回撤 {:.2}%  |  基准(沪深300) 总收益 {:.2}%  超额 {:.2}%",
+            ls.equal_total_return * 100.0,
+            ls.equal_cagr * 100.0,
+            ls.equal_sharpe,
+            ls.equal_max_drawdown * 100.0,
+            ls.bench_total_return * 100.0,
+            ls.excess_total * 100.0
+        );
+        println!(
+            "平均命中率 {:.1}%  平均IC {}  胜基准比例 {:.1}%  最近权重快照 {}",
+            ls.avg_hit_rate * 100.0,
+            ls.avg_ic
+                .map(|x| format!("{:.3}", x))
+                .unwrap_or_else(|| "-".into()),
+            ls.beat_rate * 100.0,
+            ls.latest_weights_as_of
+        );
+        println!("逐臂:");
+        for a in &ls.arm_stats {
+            println!(
+                "  {:<22} 预测{} 结算{} 收益 {:>8.2}% 超额 {:>7.2}% Sharpe {:>6.2} 命中率 {:>5.1}% IC {} 权重 {}",
+                a.arm_id,
+                a.n_predictions,
+                a.n_settled,
+                a.total_return * 100.0,
+                a.avg_excess * 100.0,
+                a.sharpe,
+                a.avg_hit_rate * 100.0,
+                a.avg_ic
+                    .map(|x| format!("{:.3}", x))
+                    .unwrap_or_else(|| "-".into()),
+                a.weight
+                    .map(|w| format!("{:.3}", w))
+                    .unwrap_or_else(|| "-".into())
+            );
+        }
+        if !ls.fold_stats.is_empty() {
+            println!("逐折（学习组合）:");
+            for f in &ls.fold_stats {
+                println!(
+                    "  折{} {}~{} 收益 {:>8.2}% 超额 {:>7.2}% 等权 {:>8.2}% Sharpe {:>6.2} 回撤 {:>6.2}% 命中率 {:>5.1}% IC {} 结算{} {}",
+                    f.fold_id,
+                    f.test_start,
+                    f.test_end,
+                    f.total_return * 100.0,
+                    f.excess * 100.0,
+                    f.equal_return * 100.0,
+                    f.sharpe,
+                    f.max_drawdown * 100.0,
+                    f.hit_rate * 100.0,
+                    f.ic.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "-".into()),
+                    f.n_settled,
+                    if f.beat_bench { "胜基准" } else { "跑输基准" }
+                );
+            }
+        }
+        if !ls.yearly.is_empty() {
+            println!("逐年度（学习组合）:");
+            for y in &ls.yearly {
+                println!(
+                    "  {} 学习 {:>8.2}% 等权 {:>8.2}% 基准 {:>8.2}% 超额 {:>7.2}% 命中率 {:>5.1}% IC {} (n={})",
+                    y.year,
+                    y.ret * 100.0,
+                    y.equal_ret * 100.0,
+                    y.bench_ret * 100.0,
+                    y.excess * 100.0,
+                    y.hit_rate * 100.0,
+                    y.ic.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "-".into()),
+                    y.n
+                );
+            }
+        }
     }
     Ok(())
 }
