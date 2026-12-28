@@ -403,6 +403,19 @@ pub fn load_ext(
             k += 1;
         }
     }
+    load_ext_dates(md, store, start, end, &needed)
+}
+
+/// 同 [`load_ext`]，但由调用方显式给出需要截面数据的信号日集合 `needed`
+/// （walk-forward 多折/多臂的调仓日相位各不相同，统一在一次加载里覆盖）。
+pub fn load_ext_dates(
+    md: &MarketData,
+    store: &Store,
+    start: Date,
+    end: Date,
+    needed: &HashSet<Date>,
+) -> Result<ExtData> {
+    let all_dates: Vec<Date> = md.day_symbols.keys().copied().collect();
 
     // ---------- 日历口径滚动因子（对齐 Python 参考：全市场宽表 rolling） ----------
     // amount20 = rolling_mean(amount, 20, min_periods=20)（缺 bar 即 NaN，需连续 20 个交易日都有 bar）；
@@ -531,10 +544,10 @@ impl BAll5Selector {
     pub fn new(ext: ExtData, factors: Vec<Factor>) -> Self {
         Self { ext, factors }
     }
-}
 
-impl Selector for BAll5Selector {
-    fn select_in(
+    /// 信号日 `date` 收盘后的多因子打分名单（按合成分数降序，截断 top_k）。
+    /// 返回 `(股票 id, 合成分数)`；权重由 [`Selector::select_in`] 换算为等权 `1/n`。
+    pub fn select_scored_in(
         &mut self,
         md: &MarketData,
         date: Date,
@@ -704,6 +717,19 @@ impl Selector for BAll5Selector {
                 .then_with(|| md.symbols[a.0 as usize].cmp(&md.symbols[b.0 as usize]))
         });
         cands.truncate(p.top_k);
+        cands
+    }
+}
+
+impl Selector for BAll5Selector {
+    fn select_in(
+        &mut self,
+        md: &MarketData,
+        date: Date,
+        p: &SelectParams,
+        universe: Option<&HashSet<u32>>,
+    ) -> Vec<(u32, f64)> {
+        let cands = self.select_scored_in(md, date, p, universe);
         if cands.is_empty() {
             return Vec::new();
         }
@@ -767,6 +793,21 @@ pub struct CbResult {
 /// * 每日收盘按最近有效价（`last_px`，前向填充）估值，停牌/退市不会把市值归零。
 pub fn run_cb(store: &Store, cfg: &CbConfig) -> Result<CbResult> {
     let bars = qdata::ext::read_cb_daily(store)?;
+    let idx: Vec<(Date, f64)> = store
+        .read_index_daily(DEFAULT_INDEX_CODE)?
+        .into_iter()
+        .filter(|b| b.date <= cfg.end)
+        .map(|b| (b.date, b.close))
+        .collect();
+    run_cb_bars(&bars, &idx, cfg)
+}
+
+/// 同 [`run_cb`]，但直接使用已载入的可转债日线与指数序列（供自学习闭环多折复用，避免反复读库）。
+pub fn run_cb_bars(
+    bars: &[qdata::ext::CbBar],
+    index_series: &[(Date, f64)],
+    cfg: &CbConfig,
+) -> Result<CbResult> {
     if bars.is_empty() {
         return Err(anyhow!("cb_daily_panel 为空"));
     }
@@ -791,7 +832,7 @@ pub fn run_cb(store: &Store, cfg: &CbConfig) -> Result<CbResult> {
     let mut open = vec![f64::NAN; nd * ns];
     let mut close = vec![f64::NAN; nd * ns];
     let mut vol = vec![0.0f64; nd * ns];
-    for b in &bars {
+    for b in bars {
         let Some(&di) = date_idx.get(&b.date) else {
             continue;
         };
@@ -903,13 +944,7 @@ pub fn run_cb(store: &Store, cfg: &CbConfig) -> Result<CbResult> {
     let base = eq[0];
     let equity: Vec<f64> = eq.iter().map(|v| v / base).collect();
     let cb_dates: Vec<Date> = dates[i0..=i1].to_vec();
-    let idx: Vec<(Date, f64)> = store
-        .read_index_daily(DEFAULT_INDEX_CODE)?
-        .into_iter()
-        .filter(|b| b.date <= cfg.end)
-        .map(|b| (b.date, b.close))
-        .collect();
-    let bench = align_index_series(&idx, &cb_dates);
+    let bench = align_index_series(index_series, &cb_dates);
     let curve: Vec<(Date, f64)> = cb_dates
         .iter()
         .copied()
@@ -945,6 +980,35 @@ pub fn run_cb(store: &Store, cfg: &CbConfig) -> Result<CbResult> {
         final_positions,
         yearly,
     })
+}
+
+/// 信号日 `date` 收盘后的可转债低价轮动名单（与 [`run_cb`] 同一口径：按当日收盘价升序、
+/// 收盘价在 `[min_price, max_price]` 且当日成交量 > 0，取前 `top_n` 只）。
+/// 返回 `(转债代码, score)`，`score = −收盘价`（越便宜分越高，供 IC 计算）。
+pub fn cb_select_at(
+    bars: &[qdata::ext::CbBar],
+    date: Date,
+    cfg: &CbConfig,
+) -> Vec<(String, f64)> {
+    let mut cand: Vec<(String, f64)> = bars
+        .iter()
+        .filter(|b| {
+            b.date == date
+                && b.close.is_finite()
+                && b.close > 0.0
+                && b.volume > 0.0
+                && b.close >= cfg.min_price
+                && b.close <= cfg.max_price
+        })
+        .map(|b| (b.code.clone(), b.close))
+        .collect();
+    cand.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    cand.truncate(cfg.top_n.max(1));
+    cand.into_iter().map(|(c, px)| (c, -px)).collect()
 }
 
 // ==================== 基准对齐 / 年度收益 / 基准对比 ====================

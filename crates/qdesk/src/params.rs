@@ -14,7 +14,7 @@ use qengine::{
     StrategyKind,
 };
 use qengine::walkforward::{
-    advance, ledger_changed, ledger_dir_for, load_latest_ledger, save_new_version,
+    advance_with, ledger_changed, ledger_dir_for, load_latest_ledger, save_new_version,
     DataVersion, Ledger, WfConfig,
 };
 
@@ -1024,7 +1024,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
     let ledger_dir = ledger_dir_for(&cfg.pool_id);
     let existing = load_latest_ledger(&ledger_dir).map(|(_, l)| l);
     let t0 = Instant::now();
-    let mut ledger = advance(&md, &cfg, existing.clone(), &dv, |msg| {
+    let mut ledger = advance_with(&md, &cfg, existing.clone(), &dv, Some(store), |msg| {
         logs.push((0, msg.to_string()))
     });
     let secs = t0.elapsed().as_secs_f64();

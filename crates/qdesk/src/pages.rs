@@ -1693,7 +1693,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(
-                            "① 预测：每折只用训练窗口内（截至训练期末收盘）的数据评估全部候选参数，选出训练期最优参数，并在测试窗口每个调仓日收盘后给出 top N 名单与得分。② 验证：按 T+1 开盘买入、下一调仓日开盘卖出（涨跌停不可买、停牌不成交）计算真实收益，统计命中率（top N 中正收益占比）、Spearman IC（预测得分与实际收益的秩相关）与相对沪深300超额。③ 改进：下一折用滚动更新的训练数据重新选参数，并与上一折参数在同一测试窗口的表现对比（换参数是否改进）。",
+                            "① 预测：每折只用训练窗口内（截至训练期末收盘）的数据评估全部候选参数，选出训练期最优参数，并在测试窗口每个调仓日收盘后给出 top N 名单与得分。② 验证：按 T+1 开盘买入、下一调仓日开盘卖出（涨跌停不可买、停牌不成交）计算真实收益，统计命中率（top N 中正收益占比）、Spearman IC（预测得分与实际收益的秩相关）与相对沪深300超额。③ 改进：下一折用滚动更新的训练数据重新选参数，并与上一折参数在同一测试窗口的表现对比（换参数是否改进）。④ 自学习：多臂并行预测，权重只引用卖出日 ≤ 信号日的已结算预测（lag2 硬规则，冷启动等权），按已结算超额/IC 更新各臂权重后加权组合下一期预测，并与等权基线对比检验学习是否真的改进。",
                         )
                         .size(FS_SMALL)
                         .color(MUTED),
@@ -1884,7 +1884,7 @@ impl App {
                                     }
                                     ui.end_row();
                                     for f in &s.fold_stats {
-                                        ui.label(mono(format!("{}", f.fold_id + 1), 12.0, MUTED));
+                                        ui.label(mono(format!("{}", f.fold_id), 12.0, MUTED));
                                         ui.label(
                                             RichText::new(format!(
                                                 "{} ~ {}",
@@ -2026,7 +2026,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    pill(ui, &format!("第 {} 折", e.fold_id + 1), ACCENT);
+                                    pill(ui, &format!("第 {} 折", e.fold_id), ACCENT);
                                     ui.label(
                                         RichText::new(format!("选中 {}", e.selected.label()))
                                             .size(FS_SMALL)
@@ -2093,6 +2093,231 @@ impl App {
             });
             ui.add_space(10.0);
 
+            // ---- 自学习闭环（t23）：权重演化 / 学习组合 / 逐臂与逐折表现 ----
+            let ls = &l.learn_summary;
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, "自学习闭环（已结算预测 → 权重更新 → 下一期组合）");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(
+                            format!(
+                                "policy {} · 权重快照 {} 次 · 最近更新 {}",
+                                l.policy.label(),
+                                l.weights.len(),
+                                if ls.latest_weights_as_of.is_empty() {
+                                    "-"
+                                } else {
+                                    ls.latest_weights_as_of.as_str()
+                                }
+                            ),
+                            FS_MICRO,
+                            FAINT,
+                        ));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "权重只引用卖出日 ≤ 信号日 T 的已结算预测（lag2 硬规则）；可用结算 < min_obs 时冷启动为等权；默认 policy = Equal（等权先验，「学不动」先验），EwmaExcess / EwmaIc 为 shadow 候选、需过晋升门。学习组合 = 10 个核心股票臂的横截面 z 分数按当期权重合成共识信号 → top 20（10 日调仓，T+1 开盘成交）；等权基线 = 同一合成口径各核心臂等权——两者之差才是「学习」带来的改进。逐臂预测结算只用于权重学习。",
+                    )
+                    .size(FS_MICRO)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                if ls.n_arms == 0 || ls.n_predictions == 0 || ls.n_composite == 0 {
+                    dashed_hint(
+                        ui,
+                        "暂无自学习臂的预测：首次运行账本后自动生成（核心 10 臂；B_all5 多因子与可转债低价轮动随扩展候选纳入）。",
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 22.0;
+                        metric_cell(ui, "学习组合总收益", &fmt_pct(ls.total_return), sign_color(ls.total_return));
+                        metric_cell(ui, "年化", &fmt_pct(ls.cagr), sign_color(ls.cagr));
+                        metric_cell(ui, "Sharpe", &fmt_num(ls.sharpe, 2), sign_color(ls.sharpe));
+                        metric_cell(ui, "最大回撤", &fmt_pct_plain(ls.max_drawdown), MUTED);
+                        metric_cell(ui, "Calmar", &fmt_num(ls.calmar, 2), sign_color(ls.calmar));
+                        metric_cell(ui, "超额(相对沪深300)", &fmt_pct(ls.excess_total), sign_color(ls.excess_total));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 22.0;
+                        metric_cell(ui, "等权基线总收益", &fmt_pct(ls.equal_total_return), sign_color(ls.equal_total_return));
+                        metric_cell(ui, "等权年化", &fmt_pct(ls.equal_cagr), sign_color(ls.equal_cagr));
+                        metric_cell(ui, "等权 Sharpe", &fmt_num(ls.equal_sharpe, 2), sign_color(ls.equal_sharpe));
+                        metric_cell(ui, "等权最大回撤", &fmt_pct_plain(ls.equal_max_drawdown), MUTED);
+                        metric_cell(ui, "基准总收益", &fmt_pct(ls.bench_total_return), sign_color(ls.bench_total_return));
+                        metric_cell(ui, "平均命中率", &fmt_pct_plain(ls.avg_hit_rate), if ls.avg_hit_rate >= 0.5 { UP } else { TEXT });
+                        metric_cell(ui, "平均 IC", &opt(ls.avg_ic, 3), ls.avg_ic.map(sign_color).unwrap_or(TEXT));
+                        metric_cell(ui, "胜基准比例", &fmt_pct_plain(ls.beat_rate), if ls.beat_rate >= 0.5 { UP } else { TEXT });
+                        metric_cell(ui, "臂 · 预测", &format!("{} · {}", ls.n_arms, ls.n_predictions), TEXT);
+                        metric_cell(ui, "已结算 / 待验证", &format!("{} / {}", ls.n_settled, ls.n_pending), TEXT);
+                        metric_cell(ui, "学习组合 · 预测", &format!("{} · 已结算 {}", ls.n_composite, ls.n_composite_settled), TEXT);
+                    });
+                    ui.add_space(6.0);
+                    ui.label(mono(
+                        format!(
+                            "学习组合区间 {} ~ {} · 起点净值 1.00 · 与「滚动验证」主组合（逐折换参数）独立并行记账，互不改写",
+                            ls.oos_start.clone().unwrap_or_else(|| "-".into()),
+                            ls.oos_end.clone().unwrap_or_else(|| "-".into())
+                        ),
+                        FS_MICRO,
+                        FAINT,
+                    ));
+
+                    // 权重演化
+                    if !l.weights.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("权重演化（权重变化的快照；旧快照随账本版本保留）").size(FS_SMALL).color(TEXT).strong());
+                        ui.add_space(4.0);
+                        let start = l.weights.len().saturating_sub(8);
+                        for snap in &l.weights[start..] {
+                            let mut ws = snap.weights.clone();
+                            ws.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+                            let line = ws
+                                .iter()
+                                .map(|(a, w)| format!("{a} {:.3}", w))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(mono(&snap.as_of, 12.0, MUTED));
+                                if snap.changed {
+                                    pill(ui, "已更新", ACCENT);
+                                } else {
+                                    pill_plain(ui, "沿用上一快照");
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "可用结算 {} · {}",
+                                        snap.n_usable, snap.note
+                                    ))
+                                    .size(FS_MICRO)
+                                    .color(FAINT),
+                                );
+                            });
+                            ui.label(RichText::new(line).size(FS_MICRO).color(TEXT));
+                            ui.add_space(3.0);
+                        }
+                        if l.weights.len() > 8 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "展示最近 8 次快照（共 {} 次）；完整历史见账本文件。",
+                                    l.weights.len()
+                                ))
+                                .size(FS_MICRO)
+                                .color(FAINT),
+                            );
+                        }
+                    }
+
+                    // 逐臂表现
+                    if !ls.arm_stats.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("逐臂表现（已结算预测链式净值 + 当前权重）").size(FS_SMALL).color(TEXT).strong());
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("wf_learn_arms_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("wf_learn_arms_grid")
+                                    .num_columns(11)
+                                    .striped(true)
+                                    .spacing([14.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for h in [
+                                            "臂", "类型", "预测", "结算", "总收益", "平均超额",
+                                            "Sharpe", "命中率", "平均IC", "胜基准", "当前权重",
+                                        ] {
+                                            ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                                        }
+                                        ui.end_row();
+                                        for a in &ls.arm_stats {
+                                            ui.label(RichText::new(&a.arm_id).size(FS_SMALL).color(TEXT));
+                                            ui.label(RichText::new(&a.kind).size(FS_MICRO).color(FAINT));
+                                            ui.label(mono(format!("{}", a.n_predictions), 12.0, MUTED));
+                                            ui.label(mono(format!("{}", a.n_settled), 12.0, MUTED));
+                                            ui.label(mono(fmt_pct(a.total_return), 12.0, sign_color(a.total_return)).strong());
+                                            ui.label(mono(fmt_pct(a.avg_excess), 12.0, sign_color(a.avg_excess)));
+                                            ui.label(mono(fmt_num(a.sharpe, 2), 12.0, sign_color(a.sharpe)));
+                                            ui.label(mono(fmt_pct_plain(a.avg_hit_rate), 12.0, if a.avg_hit_rate >= 0.5 { UP } else { MUTED }));
+                                            ui.label(mono(opt(a.avg_ic, 3), 12.0, a.avg_ic.map(sign_color).unwrap_or(MUTED)));
+                                            ui.label(mono(fmt_pct_plain(a.beat_rate), 12.0, MUTED));
+                                            ui.label(mono(a.weight.map(|w| format!("{:.3}", w)).unwrap_or_else(|| "-".into()), 12.0, TEXT));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+
+                    // 逐折（学习组合）
+                    if !ls.fold_stats.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("逐折：学习组合 vs 等权基线 vs 沪深300").size(FS_SMALL).color(TEXT).strong());
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("wf_learn_folds_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("wf_learn_folds_grid")
+                                    .num_columns(11)
+                                    .striped(true)
+                                    .spacing([14.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for h in [
+                                            "折", "测试期", "学习收益", "等权收益", "超额", "Sharpe",
+                                            "回撤", "命中率", "IC", "胜基准", "结算",
+                                        ] {
+                                            ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                                        }
+                                        ui.end_row();
+                                        for f in &ls.fold_stats {
+                                            ui.label(mono(format!("{}", f.fold_id), 12.0, MUTED));
+                                            ui.label(RichText::new(format!("{} ~ {}", f.test_start, f.test_end)).size(FS_SMALL).color(MUTED));
+                                            ui.label(mono(fmt_pct(f.total_return), 12.0, sign_color(f.total_return)).strong());
+                                            ui.label(mono(fmt_pct(f.equal_return), 12.0, sign_color(f.equal_return)));
+                                            ui.label(mono(fmt_pct(f.excess), 12.0, sign_color(f.excess)).strong());
+                                            ui.label(mono(fmt_num(f.sharpe, 2), 12.0, sign_color(f.sharpe)));
+                                            ui.label(mono(fmt_pct_plain(f.max_drawdown), 12.0, MUTED));
+                                            ui.label(mono(fmt_pct_plain(f.hit_rate), 12.0, if f.hit_rate >= 0.5 { UP } else { MUTED }));
+                                            ui.label(mono(opt(f.ic, 3), 12.0, f.ic.map(sign_color).unwrap_or(MUTED)));
+                                            ui.label(RichText::new(if f.beat_bench { "是" } else { "否" }).size(FS_SMALL).color(if f.beat_bench { UP } else { DOWN }));
+                                            ui.label(mono(format!("{}", f.n_settled), 12.0, MUTED));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+
+                    // 逐年度（学习组合）
+                    if !ls.yearly.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("逐年度：学习组合 / 等权基线 / 沪深300").size(FS_SMALL).color(TEXT).strong());
+                        ui.add_space(4.0);
+                        egui::Grid::new("wf_learn_yearly_grid")
+                            .num_columns(8)
+                            .striped(true)
+                            .spacing([18.0, 5.0])
+                            .show(ui, |ui| {
+                                for h in ["年度", "学习收益", "等权收益", "沪深300", "超额", "命中率", "IC", "结算"] {
+                                    ui.label(RichText::new(h).size(FS_MICRO).color(MUTED));
+                                }
+                                ui.end_row();
+                                for y in &ls.yearly {
+                                    ui.label(mono(format!("{}", y.year), 12.0, TEXT));
+                                    ui.label(mono(fmt_pct(y.ret), 12.0, sign_color(y.ret)).strong());
+                                    ui.label(mono(fmt_pct(y.equal_ret), 12.0, sign_color(y.equal_ret)));
+                                    ui.label(mono(fmt_pct(y.bench_ret), 12.0, sign_color(y.bench_ret)));
+                                    ui.label(mono(fmt_pct(y.excess), 12.0, sign_color(y.excess)).strong());
+                                    ui.label(mono(fmt_pct_plain(y.hit_rate), 12.0, if y.hit_rate >= 0.5 { UP } else { MUTED }));
+                                    ui.label(mono(opt(y.ic, 3), 12.0, y.ic.map(sign_color).unwrap_or(MUTED)));
+                                    ui.label(mono(format!("{}", y.n), 12.0, MUTED));
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
             // ---- 预测账本：当时给出的名单 + 后续验证 ----
             card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -2138,7 +2363,7 @@ impl App {
                                         } else {
                                             pill_plain(ui, "待验证");
                                         }
-                                        ui.label(mono(format!("{}", p.fold_id + 1), 12.0, MUTED));
+                                        ui.label(mono(format!("{}", p.fold_id), 12.0, MUTED));
                                         ui.label(
                                             RichText::new(p.params.label())
                                                 .size(FS_SMALL)
