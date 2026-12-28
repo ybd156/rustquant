@@ -16,6 +16,7 @@ mod pages;
 mod params;
 mod paper;
 mod intraday;
+mod calendar;
 mod ths;
 mod wq;
 mod rt;
@@ -104,6 +105,8 @@ pub struct App {
     pub paper: crate::paper::PaperState,
     /// 盘中预测页状态（tab = 11）。
     pub idt: crate::intraday::IntradayUiState,
+    /// 日历页状态（tab = 12）。
+    pub calendar: crate::calendar::CalendarState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -209,6 +212,7 @@ impl App {
             rt: crate::rt::RtState::new(cc.egui_ctx.clone()),
             paper: crate::paper::PaperState::new(),
             idt: crate::intraday::IntradayUiState::new(cc.egui_ctx.clone()),
+            calendar: crate::calendar::CalendarState::new(cc.egui_ctx.clone()),
         };
         let root_s = app.root.clone();
         app.log(0, format!("应用启动 · 数据目录 {}", root_s));
@@ -281,6 +285,7 @@ impl App {
             8 => self.rt.ready_for_shot(),
             10 => self.paper.loaded && !self.paper.busy,
             11 => self.idt.ready_for_shot(),
+            12 => self.calendar.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -985,6 +990,7 @@ impl App {
             (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
             (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
             (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
+            (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
             (
                 10,
@@ -1064,6 +1070,7 @@ impl App {
                 },
             ),
             11 => ("盘中预测", self.idt.topbar_summary()),
+            12 => ("日历", self.calendar.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1738,6 +1745,7 @@ impl eframe::App for App {
                                 8 => self.rt.ui(ui, &rt_signals),
                                 10 => self.paper_view(ui),
                                 11 => self.idt.ui(ui, &self.root),
+                                12 => self.calendar.ui(ui, &self.root),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -1847,7 +1855,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(11);
+            tab = args[i + 1].parse().unwrap_or(0).min(12);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
