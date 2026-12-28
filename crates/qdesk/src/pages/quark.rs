@@ -865,8 +865,7 @@ fn run_login(cfg: &QuarkCfg, tx: &Sender<QMsg>, ctx: &egui::Context) -> Result<L
 // ==================== 每日自动同步调度 ====================
 
 fn scheduler_loop(ctx: egui::Context) {
-    // 启动几秒后先探测一次登录状态（后台线程，不阻塞界面）。
-    std::thread::sleep(Duration::from_secs(3));
+    // 启动即探测一次登录状态（后台线程，不阻塞界面；get-user-info 约 0.5 秒）。
     {
         let cfg = { state().lock().unwrap().cfg.clone() };
         let probe = probe_login(&cfg);
