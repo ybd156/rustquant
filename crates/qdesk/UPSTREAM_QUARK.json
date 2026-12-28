@@ -2,13 +2,13 @@
   "a_stock_quark": {
     "repo": "insogao/a-stock-quark",
     "share_url": "https://pan.quark.cn/s/363de4ac7e04?pwd=D7f8",
-    "commit": "f939f3d66ff6d39710fb4b894b8879f7d1b1f389",
-    "commit_date": "2026-12-27T17:57:51Z",
-    "commit_message": "Add quant paper library page; note ETF IOPV and suffix gaps in Level-2",
-    "checked_at": "2026-12-28T00:30:22Z",
-    "data_latest_date": "2026-12-25",
-    "data_manifest_version": "v2.20261227.133734",
-    "data_updated_at": "2026-12-27T13:37:34+08:00",
+    "commit": "5c0ca0494d30a65b01c1f08ff213792f8c01c143",
+    "commit_date": "2026-12-28T10:07:24Z",
+    "commit_message": "data: update to 2026-12-28",
+    "checked_at": "2026-12-28T10:22:47Z",
+    "data_latest_date": "2026-12-28",
+    "data_manifest_version": "v2.20261228.180438",
+    "data_updated_at": "2026-12-28T18:04:38+08:00",
     "files": {
       "sync_datahub.py": {
         "sha256": "419942b75adb4b893e022bec797ec0df6fc5e3c48caa9069c175dce04f5355e9",
@@ -23,10 +23,10 @@
         "size": 330
       },
       "README.md": {
-        "sha256": "4f641a7703c0e28aaeadf46f41b123444653ff1952f0d321a07d37312a980752",
+        "sha256": "d16f53fe5d67271ac1d09f439097d00cc8d150728727f43bbfaabd4fb4b224bc",
         "size": 25652
       }
     }
   },
-  "updated_at": "2026-12-28T00:30:22Z"
+  "updated_at": "2026-12-28T10:22:47Z"
 }
