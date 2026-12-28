@@ -3,7 +3,8 @@
 //! 与股票池的区别：数据来自独立的 ETF 日线分片库（`<db_dir>/etf_daily.duckdb`，表 `data`），
 //! 不走股票 `MarketData`；不选股，按 250 个交易日（≈1 年）定期再平衡；ETF 免印花税、免过户费、
 //! 100 份整数倍、T+1、佣金/最低佣金/滑点按池参数。依据：`docs/small-capital-1w-etf.md` P3
-//! （13.10% 年化 / 29.2% 最大回撤 / 0.87 Sharpe），以及 `scripts/etf_research/t65_common.py` 的
+//! （t76 后复权口径：11.51% 年化 / 22.8% 最大回撤 / 0.89 Sharpe / DSR 0.549 / 真实净超额 t 1.35；
+//! 旧 qfq 口径 13.10% / 29.2% / 0.87 已废弃，见 `docs/t76-reconciliation.md`），以及 `scripts/etf_research/t65_common.py` 的
 //! 成交口径（调仓信号日收盘生成、次日开盘价 ± 滑点成交）。
 //!
 //! 另提供「执行助手」`plan()`：给定投入资金与当前持仓，按最新收盘价生成再平衡清单（股数取
