@@ -267,13 +267,13 @@ impl MarketData {
             ));
         }
         let db_path = store.db_dir();
-        let db_only = Self::is_db_only_store(store);
+        let db_only = is_db_only_store(store);
         // 备用源日线指纹（t85）：`ext_data/spare_daily` 变化时快照自动失效重建。
         let spare_fp = qrealtime::daily::spare_fingerprint(&store.root);
         // 分片库每次同步会写 `sync_state`（raw_version|core_sig|synced_at）：
         // 把它并入快照 key，数据更新后旧快照自动失效；读取小文件即可，不打开 DuckDB、不碰锁。
         let make_key = |db_path: &std::path::Path| -> String {
-            let ver_key = Self::snapshot_identity(store, db_path, &spare_fp);
+            let ver_key = snapshot_identity(store, db_path, &spare_fp);
             crate::snapshot::snapshot_key(db_path, &ver_key, start, end, index_codes)
         };
         let key = make_key(&db_path);
