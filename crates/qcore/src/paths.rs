@@ -9,9 +9,59 @@ use std::path::{Component, Path, PathBuf};
 /// 数据根目录候选相对路径（相对某个基准目录）。
 pub const DATA_ROOT_CANDIDATES: &[&str] = &["行情/quant_data_v2", "quant_data_v2"];
 
-/// 判断目录是否为 quant_data_v2 数据根。
+/// DB-only 标记文件名：`<data_root>/.db_only`。
+///
+/// 原始行情 parquet（`quant_data_v2`）归档/删除后，只要数据根目录里保留这个
+/// 极小标记文件，分片库（DuckDB）就是运行时唯一真源。标记内容为 JSON：
+/// `{"schema":"rustquant.db_only.v1","raw_version":"v2.20261228.180438","note":"..."}`，
+/// 其中 `raw_version` 可选（与分片库 `sync_state` 首段一致）。
+pub const DB_ONLY_MARKER: &str = ".db_only";
+
+/// 数据根下的 DB-only 标记文件路径。
+pub fn db_only_marker_path(p: &Path) -> PathBuf {
+    p.join(DB_ONLY_MARKER)
+}
+
+/// 目录是否带 DB-only 标记（`.db_only` 为普通文件）。
+pub fn is_db_only_root(p: &Path) -> bool {
+    db_only_marker_path(p).is_file()
+}
+
+/// 生成 DB-only 标记文件内容（JSON 示例；`raw_version` 可选）。
+pub fn db_only_marker_content(raw_version: Option<&str>) -> String {
+    fn esc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let mut fields = vec![
+        "\"schema\":\"rustquant.db_only.v1\"".to_string(),
+    ];
+    if let Some(v) = raw_version.filter(|s| !s.trim().is_empty()) {
+        fields.push(format!("\"raw_version\":\"{}\"", esc(v.trim())));
+    }
+    fields.push(format!(
+        "\"note\":\"{}\"",
+        esc("原始 parquet 已归档/删除；分片库（DuckDB）为运行时唯一真源")
+    ));
+    format!("{{{}}}", fields.join(","))
+}
+
+/// 判断目录是否为合法数据根：
+/// - 传统原始数据根：`manifest.json` 文件 + `stock/` 目录；或
+/// - DB-only 数据根：存在 `<p>/.db_only` 文件（即使 `manifest.json` / `stock/` 均已删除）。
 pub fn is_data_root(p: &Path) -> bool {
-    p.join("manifest.json").is_file() && p.join("stock").is_dir()
+    (p.join("manifest.json").is_file() && p.join("stock").is_dir()) || is_db_only_root(p)
 }
 
 /// 词法规范化路径：去掉 `.`，折叠 `..`（不访问文件系统）。
@@ -225,6 +275,61 @@ mod tests {
         fs::create_dir_all(d.join("stock")).unwrap();
         assert!(is_data_root(&d));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn is_data_root_accepts_db_only_marker() {
+        let d = tmp_dir("dbonly");
+        // 只有 .db_only 标记、没有任何原始目录/清单也算合法数据根
+        assert!(!is_data_root(&d));
+        fs::write(
+            db_only_marker_path(&d),
+            db_only_marker_content(Some("v2.20261228.180438")),
+        )
+        .unwrap();
+        assert!(is_db_only_root(&d));
+        assert!(is_data_root(&d));
+        // 标记内容是 JSON 文本：raw_version 可省略
+        let with_ver = db_only_marker_content(Some("v2.20261228.180438"));
+        assert!(with_ver.contains("\"schema\":\"rustquant.db_only.v1\""));
+        assert!(with_ver.contains("\"raw_version\":\"v2.20261228.180438\""));
+        let without_ver = db_only_marker_content(None);
+        assert!(without_ver.contains("\"schema\":\"rustquant.db_only.v1\""));
+        assert!(!without_ver.contains("raw_version"));
+        // 目录（而非文件）不能当标记
+        let d2 = tmp_dir("dbonly_dir");
+        fs::create_dir_all(db_only_marker_path(&d2)).unwrap();
+        assert!(!is_data_root(&d2));
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn resolve_data_root_accepts_db_only_explicit_dir() {
+        let d = tmp_dir("resolve_dbonly");
+        fs::write(db_only_marker_path(&d), db_only_marker_content(None)).unwrap();
+        let r = resolve_data_root(Some(&d.to_string_lossy()));
+        assert!(r.found, "DB-only marker dir should resolve as found");
+        assert_eq!(r.source, "--data-root");
+        // 既无 manifest+stock 也无 .db_only → 仍未找到
+        let empty = tmp_dir("resolve_empty");
+        let r2 = resolve_data_root(Some(&empty.to_string_lossy()));
+        assert!(!r2.found);
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn find_data_root_walks_up_to_db_only_marker() {
+        let ws = tmp_dir("ws_dbonly");
+        let root = ws.join("行情").join("quant_data_v2");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(db_only_marker_path(&root), db_only_marker_content(None)).unwrap();
+        let deep = ws.join("rustquant").join("bin");
+        fs::create_dir_all(&deep).unwrap();
+        let found = find_data_root_up(&deep, 5).unwrap();
+        assert_eq!(found, normalize_path(&root));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

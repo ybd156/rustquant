@@ -8,6 +8,43 @@ use anyhow::{anyhow, Result};
 use qcore::{Date, Limit};
 use qdata::Store;
 
+/// 是否处于 DB-only 模式：数据根带 `.db_only` 标记，或原始清单与 `stock/` 目录均缺失。
+/// DB-only 下分片库是唯一真源：不尝试从原始 parquet 同步/回退，快照失效后直接从库重建。
+pub fn is_db_only_store(store: &Store) -> bool {
+    qcore::paths::is_db_only_root(&store.root)
+        || (!store.root.join("manifest.json").is_file() && !store.root.join("stock").is_dir())
+}
+
+/// 快照 key 的数据版本部分：只依赖分片库自身（sync_state / meta.duckdb）与备用源指纹，
+/// 不读取任何原始行情文件（manifest.json、stock/1d、ext_data 之外的原始文件）的 mtime/size，
+/// 因此原始数据删除后 key 保持稳定、快照失效后可从 DB-only 重建。
+pub fn snapshot_identity(store: &Store, db_path: &std::path::Path, spare_fp: &str) -> String {
+    let version = store
+        .manifest_version()
+        .unwrap_or_else(|_| "unknown".to_string());
+    let meta_fp = std::fs::read_to_string(db_path.join("sync_state"))
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        // 文件缺失时直接从分片库 meta 读同步指纹（raw_version|core_sig|synced_at）。
+        .or_else(|| qdata::db::Db::read_sync_state(db_path))
+        .or_else(|| {
+            std::fs::metadata(db_path.join("meta.duckdb"))
+                .ok()
+                .and_then(|m| {
+                    m.modified().ok().map(|t| {
+                        let ns = t
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        format!("mtime:{ns}:{}", m.len())
+                    })
+                })
+        })
+        .unwrap_or_else(|| "none".to_string());
+    format!("{version}|meta={meta_fp}|spare={spare_fp}")
+}
+
 /// 轻量 FNV-1a 哈希器：用于 (u32, Date) 键的大表（涨跌停/市值），
 /// 比 std 默认 SipHash 快数倍，显著缩短 DB/快照载入时间。
 #[derive(Default, Clone, Copy)]
@@ -229,39 +266,17 @@ impl MarketData {
                 },
             ));
         }
-        let db_path = qdata::db::default_db_path();
-        let version = store
-            .manifest_version()
-            .unwrap_or_else(|_| "unknown".to_string());
+        let db_path = store.db_dir();
+        let db_only = Self::is_db_only_store(store);
         // 备用源日线指纹（t85）：`ext_data/spare_daily` 变化时快照自动失效重建。
         let spare_fp = qrealtime::daily::spare_fingerprint(&store.root);
         // 分片库每次同步会写 `sync_state`（raw_version|core_sig|synced_at）：
         // 把它并入快照 key，数据更新后旧快照自动失效；读取小文件即可，不打开 DuckDB、不碰锁。
-        let make_key = |db_path: &std::path::Path, version: &str| -> String {
-            let meta_fp = std::fs::read_to_string(db_path.join("sync_state"))
-                .map(|s| s.trim().to_string())
-                .ok()
-                .filter(|s| !s.is_empty())
-                // 文件缺失时直接从分片库 meta 读同步指纹（raw_version|core_sig|synced_at）。
-                .or_else(|| qdata::db::Db::read_sync_state(db_path))
-                .or_else(|| {
-                    std::fs::metadata(db_path.join("meta.duckdb"))
-                        .ok()
-                        .and_then(|m| {
-                            m.modified().ok().map(|t| {
-                                let ns = t
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                format!("mtime:{ns}:{}", m.len())
-                            })
-                        })
-                })
-                .unwrap_or_else(|| "none".to_string());
-            let ver_key = format!("{version}|meta={meta_fp}|spare={spare_fp}");
+        let make_key = |db_path: &std::path::Path| -> String {
+            let ver_key = Self::snapshot_identity(store, db_path, &spare_fp);
             crate::snapshot::snapshot_key(db_path, &ver_key, start, end, index_codes)
         };
-        let key = make_key(&db_path, &version);
+        let key = make_key(&db_path);
         let snap_path = crate::snapshot::snapshot_path(&db_path, &key);
 
         // 1) 快照优先
@@ -288,7 +303,16 @@ impl MarketData {
         }
 
         // 2) DuckDB 只读载入
-        match Self::load_from_db_path(store, &db_path, start, end, index_codes) {
+        // DB-only：库是唯一真源，直接只读打开（不触发从原始 parquet 的同步，避免源文件缺失时误重建）。
+        let db_load = if db_only {
+            match qdata::db::Db::open_readonly(&db_path) {
+                Ok(db) => Self::load_from_db(&db, start, end, index_codes),
+                Err(e) => Err(e),
+            }
+        } else {
+            Self::load_from_db_path(store, &db_path, start, end, index_codes)
+        };
+        match db_load {
             Ok(mut md) => {
                 md.apply_spare_overlay(&store.root, start, end);
                 let load_secs = t0.elapsed().as_secs_f64();
@@ -296,7 +320,7 @@ impl MarketData {
                 let ts = Instant::now();
                 // 本次载入可能刚完成一次同步并更新了 `sync_state`：用最新状态重算 key，
                 // 否则会把快照写在旧 key 下，下次启动仍会 miss 并重复载入 DuckDB。
-                let save_key = make_key(&db_path, &version);
+                let save_key = make_key(&db_path);
                 let save_path = crate::snapshot::snapshot_path(&db_path, &save_key);
                 if let Err(e) = crate::snapshot::save(&save_path, &save_key, &md) {
                     eprintln!("[qdata] 写入快照失败（不影响本次载入）: {e:#}");
@@ -319,6 +343,12 @@ impl MarketData {
                 ))
             }
             Err(e) => {
+                if db_only {
+                    return Err(anyhow!(
+                        "DB-only 模式：分片库不可用且不回退原始 parquet（{}）: {e:#}",
+                        db_path.display()
+                    ));
+                }
                 if !allow_parquet {
                     return Err(anyhow!(
                         "快照与 DuckDB 库均不可用（引擎任务不回退 Parquet 直读）: {e:#}"
@@ -1051,5 +1081,120 @@ mod overlay_tests {
         assert!((s.adj_close[1] - 12.2).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_spare_overlay_is_silent_noop_when_spare_dir_missing() {
+        // DB-only 标记目录没有 ext_data/spare_daily：叠加应为空操作，不报错、不改动行情。
+        let root = temp_root("missing_spare");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            qcore::paths::db_only_marker_path(&root),
+            qcore::paths::db_only_marker_content(None),
+        )
+        .unwrap();
+        let d = qcore::parse_date("2026-12-29").unwrap();
+        let mut md = MarketData {
+            symbols: vec!["000001.XSHE".into()],
+            symbol_id: HashMap::from([("000001.XSHE".to_string(), 0u32)]),
+            series: vec![Some(Series {
+                dates: vec![d],
+                open: vec![1.0],
+                high: vec![1.0],
+                low: vec![1.0],
+                close: vec![1.0],
+                volume: vec![1.0],
+                amount: vec![1.0],
+                ..Default::default()
+            })],
+            day_symbols: BTreeMap::from([(d, vec![0u32])]),
+            limits: FastMap::default(),
+            st: HashMap::new(),
+            mv: FastMap::default(),
+            list_dates: HashMap::new(),
+            adj: HashMap::new(),
+            index: HashMap::new(),
+        };
+        md.apply_spare_overlay(&root, d, d);
+        let s = md.series[0].as_ref().unwrap();
+        assert_eq!(s.dates, vec![d]);
+        assert_eq!(s.close, vec![1.0]);
+        assert_eq!(md.day_symbols.get(&d).unwrap(), &vec![0u32]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn db_only_store_detection() {
+        let raw = temp_root("raw_layout");
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir_all(raw.join("stock")).unwrap();
+        std::fs::write(raw.join("manifest.json"), "{}").unwrap();
+        assert!(!is_db_only_store(&Store::new(&raw)));
+
+        let marker = temp_root("marker_layout");
+        let _ = std::fs::remove_dir_all(&marker);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(
+            qcore::paths::db_only_marker_path(&marker),
+            qcore::paths::db_only_marker_content(Some("v2.1")),
+        )
+        .unwrap();
+        assert!(is_db_only_store(&Store::new(&marker)));
+
+        // 原始根被删（空目录）也按 DB-only 处理
+        let empty = temp_root("empty_layout");
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(is_db_only_store(&Store::new(&empty)));
+        let _ = std::fs::remove_dir_all(&raw);
+        let _ = std::fs::remove_dir_all(&marker);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn snapshot_identity_is_stable_after_raw_files_removed() {
+        let raw = temp_root("snap_raw");
+        let db = temp_root("snap_db");
+        let _ = std::fs::remove_dir_all(&raw);
+        let _ = std::fs::remove_dir_all(&db);
+        std::fs::create_dir_all(raw.join("stock")).unwrap();
+        std::fs::write(
+            raw.join("manifest.json"),
+            "{\"manifest_version\":\"v2.20261229.180000\"}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(db.join("meta.duckdb"), b"dummy").unwrap();
+        std::fs::write(
+            db.join("sync_state"),
+            "v2.20261229.180000|abc123|2026-12-29T18:00:00+08:00",
+        )
+        .unwrap();
+        let store = Store::new(&raw).with_db_path(&db);
+        let before = snapshot_identity(&store, &db, "");
+        assert!(before.contains("v2.20261229.180000"), "before = {before}");
+
+        // 删除原始 manifest 与 stock/，只留 .db_only：快照版本 key 不变（不依赖原始文件 mtime/size）
+        std::fs::remove_dir_all(raw.join("stock")).unwrap();
+        std::fs::remove_file(raw.join("manifest.json")).unwrap();
+        std::fs::write(
+            qcore::paths::db_only_marker_path(&raw),
+            qcore::paths::db_only_marker_content(Some("v2.20261229.180000")),
+        )
+        .unwrap();
+        let after = snapshot_identity(&store, &db, "");
+        assert_eq!(before, after);
+
+        // 备用源指纹变化会改变 key（触发重建）；空指纹保持稳定
+        assert_ne!(after, snapshot_identity(&store, &db, "daily_20261229.parquet:10:1"));
+
+        // 原始根完全不存在（只剩 DB）时仍从 sync_state 得到版本，key 稳定
+        let gone = temp_root("snap_gone");
+        let _ = std::fs::remove_dir_all(&gone);
+        let store_gone = Store::new(&gone).with_db_path(&db);
+        assert_eq!(after, snapshot_identity(&store_gone, &db, ""));
+        let _ = std::fs::remove_dir_all(&raw);
+        let _ = std::fs::remove_dir_all(&db);
     }
 }
