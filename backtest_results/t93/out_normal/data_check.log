@@ -1,0 +1,16 @@
+数据根目录: /root/workspaces/量化学习/行情/quant_data_v2
+manifest_version: v2.20261228.180438
+读取路径: 分片数据库 DB 优先（/root/workspaces/量化学习/rustquant-t93/backtest_results/t93/tmpdb_normal/db）
+日线年份: [2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026]
+交易日历: 9040 天 (1990-12-19 .. 2027-12-31)
+2026 日线: 1333552 行，读取 0.47s
+  首行 2026-01-05 000001.XSHE close=11.50 | 末行 2026-12-28 920319.XBSE close=56.50
+证券主表: 5963 只
+ST 区间: 2843 条
+2026 涨跌停: 1333096 条
+2026 市值: 1320589 条
+指数 000300.SH: 5340 天 (2005-01-04 .. 2026-12-28)
+分片数据库: /root/workspaces/量化学习/rustquant-t93/backtest_results/t93/tmpdb_normal/db (1699 个分片, 93279.9 MB, 最大分片 99.8 MB, schema v2, 有 6 个源文件变更，运行 `rustquant data sync` 更新)
+  表行数: adj=58526 attention_hot=100 attention_pop=100 bse_code_map=337 cb_adjust_logs=149 cb_daily=805203 cb_terms=1074 cb_valuation=805203 chip=9766842 daily=14438909 etf_daily=115726 fin_quarterly=415907 gaps=984 index_1m=4766016 index_daily=42364 lhb_detail=206611 lhb_org=89955 lhb_seat=2039754 limits=14357176 moneyflow=1460872 mv=14240590 name_history=9611 news_announcements=4249185 news_cctv=31793 news_flash=7328350 news_headlines=2512049 northbound=5160 northbound_hold=3953 share_capital=394914 share_unlock=5372532 shareholder_trades=356093 st=2843 stock_1m=3523970006 suspensions=228 sw_member_2014=6175 sw_member_2021=7766
+数据检查完成 ✓
+EXIT=0

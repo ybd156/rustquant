@@ -1,0 +1,11 @@
+[normal] shot tab00_backtest EXIT=0
+[normal] shot tab01_screen EXIT=0
+[normal] shot tab02_data EXIT=0
+[normal] shot tab02_data_scroll EXIT=0
+/root/workspaces/量化学习/rustquant-t93/backtest_results/t93/run_shots.sh: line 24: 1255355 Segmentation fault         timeout 180 /root/workspaces/量化学习/rustquant-t93/target/release/rustquant-desktop --tab $tab --scroll $scroll --screenshot $OUTDIR/$name.png > $log 2>&1
+[normal] shot tab02_data_ext EXIT=139
+[normal] shot tab10_paper EXIT=0
+[normal] shot tab13_daily EXIT=0
+[normal] shot tab15_factor EXIT=0
+[normal] shot tab16_kline EXIT=0
+[normal] shot tab18_review EXIT=0

@@ -1,0 +1,497 @@
+warning: function `parquet_list_union` is never used
+   --> crates/qdata/src/db.rs:850:4
+    |
+850 | fn parquet_list_union(paths: &[PathBuf]) -> String {
+    |    ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `meta_path` is never used
+    --> crates/qdata/src/db.rs:1102:8
+     |
+1060 | impl Db {
+     | ------- method in this implementation
+...
+1102 |     fn meta_path(&self) -> PathBuf {
+     |        ^^^^^^^^^
+
+warning: `qdata` (lib) generated 2 warnings
+warning: method `f64` is never used
+   --> crates/qengine/src/snapshot.rs:339:8
+    |
+323 | impl Rd {
+    | ------- method in this implementation
+...
+339 |     fn f64(&mut self) -> Result<f64> {
+    |        ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `opt_fin` is never used
+  --> crates/qengine/src/walkforward.rs:55:4
+   |
+55 | fn opt_fin(x: f64) -> Option<f64> {
+   |    ^^^^^^^
+
+warning: `qengine` (lib) generated 2 warnings
+warning: value assigned to `pages` is never read
+  --> crates/qupstream/src/ext/north.rs:65:25
+   |
+65 |         let mut pages = 0u32;
+   |                         ^^^^ this value is reassigned later and never used
+...
+70 |             pages = to_int(result.get("pages")).unwrap_or(0).max(0) as u32;
+   |             -------------------------------------------------------------- `pages` is overwritten here before the previous value is read
+   |
+   = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/qupstream/src/ext/mod.rs:870:17
+    |
+870 |         let mut take = |i: &mut usize, name: &str| -> Result<String, String> {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/qupstream/src/upstream.rs:778:17
+    |
+778 |         let mut next = |i: &mut usize| -> Result<String, String> {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: function `or_empty_opt` is never used
+   --> crates/qupstream/src/ext/mod.rs:353:15
+    |
+353 | pub(crate) fn or_empty_opt(r: &Value, key: &str) -> Option<String> {
+    |               ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `close_work_db` is never used
+   --> crates/qupstream/src/ext/mod.rs:509:15
+    |
+509 | pub(crate) fn close_work_db(conn: duckdb::Connection, work: &Path) {
+    |               ^^^^^^^^^^^^^
+
+warning: struct `JsonlBuckets` is never constructed
+   --> crates/qupstream/src/ext/mod.rs:608:19
+    |
+608 | pub(crate) struct JsonlBuckets {
+    |                   ^^^^^^^^^^^^
+
+warning: associated items `new`, `path`, and `write` are never used
+   --> crates/qupstream/src/ext/mod.rs:615:12
+    |
+614 | impl JsonlBuckets {
+    | ----------------- associated items in this implementation
+615 |     pub fn new(tmp_dir: &Path, prefix: &str) -> Result<Self, String> {
+    |            ^^^
+...
+624 |     pub fn path(&self, key: &str) -> PathBuf {
+    |            ^^^^
+...
+628 |     pub fn write(&mut self, key: &str, obj: &Value) -> Result<(), String> {
+    |            ^^^^^
+
+   Compiling qpaper v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qpaper)
+   Compiling qcli v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qcli)
+warning: `qupstream` (lib) generated 7 warnings (run `cargo fix --lib -p qupstream` to apply 2 suggestions)
+warning: function `default_true` is never used
+ --> crates/qths/src/models.rs:7:4
+  |
+7 | fn default_true() -> bool {
+  |    ^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling qengine v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qengine)
+   Compiling qdata v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qdata)
+warning: `qths` (lib) generated 1 warning
+   Compiling qdesk v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qdesk)
+   Compiling qcore v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qcore)
+warning: variable `quotes_new` is assigned to, but never used
+   --> crates/qdesk/src/auto_analysis.rs:699:9
+    |
+699 |     let mut quotes_new = 0usize;
+    |         ^^^^^^^^^^^^^^
+    |
+    = note: consider using `_quotes_new` instead
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `quotes_new` is never read
+   --> crates/qdesk/src/auto_analysis.rs:738:30
+    |
+738 |                     Ok(n) => quotes_new = n,
+    |                              ^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `news` is never read
+   --> crates/qdesk/src/auto_analysis.rs:727:35
+    |
+727 |     let mut news: Vec<NewsItem> = Vec::new();
+    |                                   ^^^^^^^^^^ this value is reassigned later and never used
+...
+757 |             news = store
+    |             ---- `news` is overwritten here before the previous value is read
+
+warning: value assigned to `policies` is never read
+   --> crates/qdesk/src/auto_analysis.rs:728:41
+    |
+728 |     let mut policies: Vec<PolicyItem> = Vec::new();
+    |                                         ^^^^^^^^^^ this value is reassigned later and never used
+...
+760 |             policies = store
+    |             -------- `policies` is overwritten here before the previous value is read
+
+warning: value assigned to `quotes` is never read
+   --> crates/qdesk/src/auto_analysis.rs:729:34
+    |
+729 |     let mut quotes: Vec<Quote> = Vec::new();
+    |                                  ^^^^^^^^^^ this value is reassigned later and never used
+...
+754 |             quotes = store
+    |             ------ `quotes` is overwritten here before the previous value is read
+
+warning: value assigned to `prediction_note` is never read
+   --> crates/qdesk/src/auto_analysis.rs:786:31
+    |
+786 |     let mut prediction_note = String::new();
+    |                               ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+829 |         prediction_note = "未启用分钟级预测".to_string();
+    |         --------------- `prediction_note` is overwritten here before the previous value is read
+
+warning: unused variable: `signals`
+    --> crates/qdesk/src/auto_analysis.rs:1215:9
+     |
+1215 |         signals: &[SignalRow],
+     |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_signals`
+
+warning: type `BOutcome` is more private than the item `ScreenBState::mf`
+  --> crates/qdesk/src/screen_b.rs:83:5
+   |
+83 |     pub mf: Option<BOutcome>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ field `ScreenBState::mf` is reachable at visibility `pub`
+   |
+note: but type `BOutcome` is only usable at visibility `pub(self)`
+  --> crates/qdesk/src/screen_b.rs:46:1
+   |
+46 | struct BOutcome {
+   | ^^^^^^^^^^^^^^^
+   = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `BOutcome` is more private than the item `ScreenBState::cb`
+  --> crates/qdesk/src/screen_b.rs:84:5
+   |
+84 |     pub cb: Option<BOutcome>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ field `ScreenBState::cb` is reachable at visibility `pub`
+   |
+note: but type `BOutcome` is only usable at visibility `pub(self)`
+  --> crates/qdesk/src/screen_b.rs:46:1
+   |
+46 | struct BOutcome {
+   | ^^^^^^^^^^^^^^^
+
+warning: field `0` is never read
+   --> crates/qdesk/src/pages/quark.rs:296:15
+    |
+296 |     LoggedOut(String),
+    |     --------- ^^^^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+296 -     LoggedOut(String),
+296 +     LoggedOut(()),
+    |
+
+warning: field `not_selected` is never read
+   --> crates/qdesk/src/pages/quark.rs:398:5
+    |
+392 | struct SyncSummary {
+    |        ----------- field in this struct
+...
+398 |     not_selected: usize,
+    |     ^^^^^^^^^^^^
+    |
+    = note: `SyncSummary` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: variant `Checking` is never constructed
+   --> crates/qdesk/src/pages/quark.rs:444:5
+    |
+442 | enum LoginStatus {
+    |      ----------- variant in this enum
+443 |     Unknown,
+444 |     Checking,
+    |     ^^^^^^^^
+    |
+    = note: `LoginStatus` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: field `started` is never read
+   --> crates/qdesk/src/pages/ext.rs:238:5
+    |
+219 | struct ExtState {
+    |        -------- field in this struct
+...
+238 |     started: Instant,
+    |     ^^^^^^^
+
+warning: constant `TAB` is never used
+  --> crates/qdesk/src/screen_b.rs:29:11
+   |
+29 | pub const TAB: usize = 15;
+   |           ^^^
+
+warning: `qdata` (lib test) generated 2 warnings (2 duplicates)
+warning: `qengine` (lib test) generated 2 warnings (2 duplicates)
+warning: `qdesk` (bin "rustquant-desktop" test) generated 14 warnings (run `cargo fix --bin "rustquant-desktop" -p qdesk --tests` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 2m 32s
+     Running unittests src/main.rs (target/release/build/qcli/a656b81b44a7e5ed/out/rustquant-a656b81b44a7e5ed)
+
+running 2 tests
+test paper::tests::is_help_request_matrix ... ok
+test paper::tests::help_forms_never_create_pool ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running unittests src/lib.rs (target/release/build/qcore/07615f61da251f9c/out/qcore-07615f61da251f9c)
+
+running 12 tests
+test date::tests::roundtrip ... ok
+test fee::tests::fee_floor_and_rates ... ok
+test date::tests::epoch_and_weekday ... ok
+test metrics::tests::metrics_basic ... ok
+test paths::tests::normalize_collapses_dots ... ok
+test portfolio::tests::t_plus_1_and_cash ... ok
+test paths::tests::find_data_root_walks_up_to_db_only_marker ... ok
+test paths::tests::is_data_root_requires_manifest_and_stock ... ok
+test paths::tests::is_data_root_accepts_db_only_marker ... ok
+test paths::tests::find_workspace_up_detects_cargo_layout ... ok
+test paths::tests::resolve_data_root_accepts_db_only_explicit_dir ... ok
+test paths::tests::find_data_root_walks_up_from_nested_dir ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/qdata/ee20c2b837c36bbb/out/qdata-ee20c2b837c36bbb)
+
+running 26 tests
+test db::tests::fresh_readonly_retry_handles_transient_locks_and_missing_db ... ok
+test db::tests::lock_err_text_matches_duckdb_and_windows_messages ... ok
+test db::tests::p0_source_shard_names ... ok
+test db::tests::retry_gives_up_after_delay_budget ... ok
+test db::tests::retry_does_not_retry_non_lock_errors ... ok
+test db::tests::retry_succeeds_after_transient_lock_conflicts ... ok
+test db::tests::sql_fp_rebuild_rules_cover_change_and_bootstrap ... ok
+test db::tests::ymd_roundtrip_matches_engine_date ... ok
+test ext::tests::date_text_forms_are_normalized ... ok
+test db::tests::store_manifest_version_falls_back_to_sync_state ... ok
+test ext::tests::fmt_count_reads_chinese_units ... ok
+test db::tests::shard_sql_fp_ignores_data_root_and_tracks_template ... ok
+test ext::tests::scan_empty_root_reports_all_sources_missing ... ok
+test db::tests::sync_refuses_to_wipe_shards_when_raw_files_missing ... ok
+test ext::tests::scan_tolerates_corrupt_file_and_reports_error ... ok
+test db::tests::db_only_sync_is_noop_and_keeps_shards ... ok
+test db::tests::store_manifest_version_falls_back_to_db_meta ... ok
+test db::tests::cb_daily_shard_sql_injects_code_from_filename ... ok
+test db::tests::etf_shard_sql_uses_union_by_name_for_drifted_files ... ok
+test db::tests::mv_shard_sql_tolerates_missing_turnover_rate_f ... ok
+test db::tests::raw_source_change_makes_db_stale_and_partial_sync_not_complete ... ok
+test ext::tests::master_meta_table_used_in_db_only_when_shards_has_no_master_row ... ok
+test ext::tests::scan_reads_all_six_sources ... ok
+test db::tests::db_only_legacy_library_without_complete_key_is_fresh ... ok
+test db::tests::db_only_fresh_uses_meta_and_complete_marker ... ok
+test ext::tests::scan_ext_freshness_db_only_reads_from_shards ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+
+     Running unittests src/main.rs (target/release/build/qdesk/12f39c9e9f877272/out/rustquant_desktop-12f39c9e9f877272)
+
+running 28 tests
+test auto_analysis::tests::config_roundtrip_preserves_other_sections ... ok
+test auto_analysis::tests::should_auto_run_schedule ... ok
+test auto_analysis::tests::analyze_news_uses_classifier ... ok
+test auto_analysis::tests::analyze_policy_links_watch_and_signal ... ok
+test auto_analysis::tests::signals_combine_prediction_analysis_and_watchlist ... ok
+test auto_analysis::tests::summary_prefers_key_sentence_and_keeps_order ... ok
+test board::tests::breadth_and_limit_adapt ... ok
+test board::tests::breadth_note_switches_with_pool_source ... ok
+test board::tests::bucket_labels_disambiguate_limit_buckets ... ok
+test board::tests::short_err_squashes_transport_noise ... ok
+test daily::tests::empty_index_selects_zero ... ok
+test daily::tests::falls_back_to_latest_when_selected_removed ... ok
+test daily::tests::follows_new_latest_when_previously_on_latest ... ok
+test daily::tests::keeps_user_selected_old_report_by_key ... ok
+test pages::daily_sync::tests::default_cfg_enables_auto_sync ... ok
+test pages::ext::tests::auto_trigger_respects_guards_and_order ... ok
+test pages::ext::tests::freshness_state_compares_against_last_trading_day ... ok
+test pages::ext::tests::what_values_are_normalized ... ok
+test pages::quark::tests::lag_message_is_silent_when_local_is_up_to_date_or_unknown ... ok
+test pages::quark::tests::lag_message_warns_when_local_is_behind_upstream ... ok
+test review::tests::json_accessors_handle_missing_and_wrong_type ... ok
+test review::tests::pct_and_num_format_missing_as_dash ... ok
+test wq::tests::money_volume_price_columns_are_compact ... ok
+test pages::quark::tests::manifest_fallback_reads_db_sync_state_when_manifest_missing ... ok
+test wq::tests::non_numeric_and_unit_values_pass_through ... ok
+test wq::tests::pct_ratio_columns_become_signed_percent ... ok
+test wq::tests::ratio_and_plain_values_are_tamed ... ok
+test pages::ext::tests::run_ext_sync_rejects_invalid_data_root_without_network ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/qengine/f7f54433d4d6c4fb/out/qengine-f7f54433d4d6c4fb)
+
+running 43 tests
+test backtest::tests::exposure_none_equals_all_ones ... ok
+test backtest::tests::exposure_toggle_by_date_only_acts_on_rebalance_days ... ok
+test backtest::tests::exposure_zero_clears_targets_and_half_halves_weights ... ok
+test intraday::tests::apply_tick_updates_live_fields ... ok
+test intraday::tests::compute_factors_basic ... ok
+test intraday::tests::compute_factors_partial_day_tail_share ... ok
+test intraday::tests::cross_section_low_vol_preferred ... ok
+test intraday::tests::degraded_confidence_lower_than_full ... ok
+test intraday::tests::backtest_st_skipped ... ok
+test intraday::tests::factors_from_tick_degraded ... ok
+test intraday::tests::real_data_smoke ... ignored, 需要本机 quant_data_v2 分钟线数据（约 38GB），CI 不跑
+test intraday::tests::backtest_t_plus_1_fees_and_minute_execution ... ok
+test intraday::tests::time_helpers_beijing ... ok
+test intraday::tests::backtest_limit_up_blocked_and_limit_down_delayed ... ok
+test market::overlay_tests::apply_spare_overlay_is_silent_noop_when_spare_dir_missing ... ok
+test selflearn::tests::cold_start_never_puts_all_weight_on_one_arm ... ok
+test selflearn::tests::inertia_keeps_previous_weights_when_change_below_tol ... ok
+test selflearn::tests::equal_policy_is_exactly_equal_weight ... ok
+test market::overlay_tests::db_only_store_detection ... ok
+test selflearn::tests::lag_rule_excludes_settlements_sold_after_signal_date ... ok
+test selflearn::tests::ewma_favours_better_arm_and_respects_clip_and_shrink ... ok
+test market::overlay_tests::snapshot_identity_is_stable_after_raw_files_removed ... ok
+test selflearn::tests::policy_parse_and_labels ... ok
+test selflearn::tests::learn_arms_are_sorted_and_extendable ... ok
+test strategy::tests::store_symbol_mapping ... ok
+test strategy_b::tests::align_index_forward_fills_and_normalizes ... ok
+test selflearn::tests::update_is_deterministic ... ok
+test strategy_b::tests::compare_bench_identity ... ok
+test strategy_b::tests::fin_pit_filters_and_fieldwise_ffill ... ok
+test strategy_b::tests::parse_factors_default_and_errors ... ok
+test strategy_b::tests::rolling_amount20_is_per_symbol_calendar_window ... ok
+test strategy_b::tests::yearly_returns_splits_by_year ... ok
+test walkforward::tests::json_float_roundtrip_is_bit_exact ... ok
+test strategy_b::tests::rolling_lowvol250_needs_250_own_returns ... ok
+test walkforward::tests::learn_summary_equal_policy_equals_equal_weight_baseline ... ok
+test walkforward::tests::oos_curve_dedups_fold_boundary_overlap_and_reports_net ... ok
+test walkforward::tests::period_metrics_annualizes_by_calendar_days ... ok
+test walkforward::tests::period_metrics_long_span_cagr_is_not_inflated ... ok
+test walkforward::tests::ledger_json_roundtrip_equals_and_is_not_changed ... ok
+test walkforward::tests::settle_excludes_unbuyable_pick_and_defers_limit_down_sell ... ok
+test walkforward::tests::z_ranks_uses_average_ties ... ok
+test intraday::tests::minute_files_and_missing_data ... ok
+test market::overlay_tests::apply_spare_overlay_inserts_new_day_and_overrides_ohlcv ... ok
+
+test result: ok. 42 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/adj_anchor.rs (target/release/build/qengine/d163036c4311fe3c/out/adj_anchor-d163036c4311fe3c)
+
+running 2 tests
+test adj_anchor_does_not_depend_on_window_end ... ok
+test no_adj_events_means_raw_prices ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/db_parity.rs (target/release/build/qengine/2e14e3d2e2903288/out/db_parity-2e14e3d2e2903288)
+
+running 2 tests
+test db_matches_parquet ... ok
+test synthetic::synthetic_store_paths_match ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s
+
+     Running unittests src/lib.rs (target/release/build/qpaper/d43f814c410357f5/out/qpaper-d43f814c410357f5)
+
+running 9 tests
+test model::tests::default_config_valid ... ok
+test model::tests::validate_rejects_bad_inputs ... ok
+test regime::tests::label_and_choices ... ok
+test tests::default_start_date_parses ... ok
+test regime::tests::filter_matches_research_golden ... ok
+test regime::tests::filter_requires_coverage_from_2011 ... ok
+test regime::tests::overlay_semantics_zero_half_off ... ok
+test tests::locked_fields_after_run_and_reset ... ok
+test tests::pool_crud_and_persistence ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/daily_auto.rs (target/release/build/qpaper/815bf7626b9d0b51/out/daily_auto-815bf7626b9d0b51)
+
+running 4 tests
+test screen_with_md_generates_wf_b_all5_and_cb_low_candidates ... ok
+test candidates_insert_is_append_only_and_idempotent ... ok
+test auto_switch_off_blocks_execution_and_persists ... ok
+test daily_tick_runs_once_per_trading_day_and_persists_across_restart ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+     Running tests/engine_sim.rs (target/release/build/qpaper/cbc692b55dd99b44/out/engine_sim-cbc692b55dd99b44)
+
+running 5 tests
+test limit_up_blocks_buy_and_limit_down_blocks_sell ... ok
+test stopped_and_archived_pools_do_not_run_and_archive_keeps_history ... ok
+test regime_overlay_default_off_fallback_and_persisted_fields ... ok
+test buys_fill_at_next_open_t_plus_1_and_second_run_is_idempotent ... ok
+test oneshot_equals_resumed_run_with_adj_events ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/retry_lock.rs (target/release/build/qpaper/8eebe26ac6c216a0/out/retry_lock-8eebe26ac6c216a0)
+
+running 3 tests
+test default_backoff_is_bounded ... ok
+test lock_error_detection_matches_duckdb_messages ... ok
+test retry_waits_only_for_lock_errors_and_stops_on_success ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/t75_etf3.rs (target/release/build/qpaper/37186d09907cc50b/out/t75_etf3-37186d09907cc50b)
+
+running 4 tests
+test etf3_template_and_model_validation ... ok
+test plan_list_respects_lot_and_cash ... ok
+test split_multiplies_shares_and_keeps_nav ... ok
+test engine_rebalances_annually_and_is_idempotent ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.73s
+
+   Doc-tests qcore
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qdata
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qengine
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qpaper
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+real	2m42.980s
+user	37m24.117s
+sys	1m52.717s
+CARGO_TEST_EXIT=0

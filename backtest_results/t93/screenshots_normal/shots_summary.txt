@@ -1,0 +1,11 @@
+[normal] shot tab00_backtest EXIT=0
+[normal] shot tab01_screen EXIT=0
+[normal] shot tab02_data EXIT=0
+[normal] shot tab02_data_scroll EXIT=0
+[normal] shot tab02_data_ext EXIT=139
+[normal] shot tab10_paper EXIT=0
+[normal] shot tab13_daily EXIT=0
+[normal] shot tab15_factor EXIT=0
+[normal] shot tab16_kline EXIT=0
+[normal] shot tab18_review EXIT=0
+DONE

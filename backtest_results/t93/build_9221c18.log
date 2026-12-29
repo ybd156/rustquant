@@ -1,0 +1,265 @@
+   Compiling qdata v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qdata)
+warning: value assigned to `pages` is never read
+  --> crates/qupstream/src/ext/north.rs:65:25
+   |
+65 |         let mut pages = 0u32;
+   |                         ^^^^ this value is reassigned later and never used
+...
+70 |             pages = to_int(result.get("pages")).unwrap_or(0).max(0) as u32;
+   |             -------------------------------------------------------------- `pages` is overwritten here before the previous value is read
+   |
+   = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/qupstream/src/ext/mod.rs:870:17
+    |
+870 |         let mut take = |i: &mut usize, name: &str| -> Result<String, String> {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/qupstream/src/upstream.rs:778:17
+    |
+778 |         let mut next = |i: &mut usize| -> Result<String, String> {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: function `or_empty_opt` is never used
+   --> crates/qupstream/src/ext/mod.rs:353:15
+    |
+353 | pub(crate) fn or_empty_opt(r: &Value, key: &str) -> Option<String> {
+    |               ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `close_work_db` is never used
+   --> crates/qupstream/src/ext/mod.rs:509:15
+    |
+509 | pub(crate) fn close_work_db(conn: duckdb::Connection, work: &Path) {
+    |               ^^^^^^^^^^^^^
+
+warning: struct `JsonlBuckets` is never constructed
+   --> crates/qupstream/src/ext/mod.rs:608:19
+    |
+608 | pub(crate) struct JsonlBuckets {
+    |                   ^^^^^^^^^^^^
+
+warning: associated items `new`, `path`, and `write` are never used
+   --> crates/qupstream/src/ext/mod.rs:615:12
+    |
+614 | impl JsonlBuckets {
+    | ----------------- associated items in this implementation
+615 |     pub fn new(tmp_dir: &Path, prefix: &str) -> Result<Self, String> {
+    |            ^^^
+...
+624 |     pub fn path(&self, key: &str) -> PathBuf {
+    |            ^^^^
+...
+628 |     pub fn write(&mut self, key: &str, obj: &Value) -> Result<(), String> {
+    |            ^^^^^
+
+warning: `qupstream` (lib) generated 7 warnings (run `cargo fix --lib -p qupstream` to apply 2 suggestions)
+warning: function `default_true` is never used
+ --> crates/qths/src/models.rs:7:4
+  |
+7 | fn default_true() -> bool {
+  |    ^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> crates/qupstream/src/main.rs:45:17
+   |
+45 |         let mut take = |i: &mut usize| -> Result<String, String> {
+   |             ----^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `qths` (lib) generated 1 warning
+warning: `qupstream` (bin "qupstream") generated 1 warning (run `cargo fix --bin "qupstream" -p qupstream` to apply 1 suggestion)
+warning: function `parquet_list_union` is never used
+   --> crates/qdata/src/db.rs:850:4
+    |
+850 | fn parquet_list_union(paths: &[PathBuf]) -> String {
+    |    ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `meta_path` is never used
+    --> crates/qdata/src/db.rs:1102:8
+     |
+1060 | impl Db {
+     | ------- method in this implementation
+...
+1102 |     fn meta_path(&self) -> PathBuf {
+     |        ^^^^^^^^^
+
+   Compiling qengine v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qengine)
+warning: `qdata` (lib) generated 2 warnings
+warning: method `f64` is never used
+   --> crates/qengine/src/snapshot.rs:339:8
+    |
+323 | impl Rd {
+    | ------- method in this implementation
+...
+339 |     fn f64(&mut self) -> Result<f64> {
+    |        ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `opt_fin` is never used
+  --> crates/qengine/src/walkforward.rs:55:4
+   |
+55 | fn opt_fin(x: f64) -> Option<f64> {
+   |    ^^^^^^^
+
+   Compiling qpaper v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qpaper)
+warning: `qengine` (lib) generated 2 warnings
+   Compiling qcli v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qcli)
+   Compiling qdesk v0.1.0 (/root/workspaces/量化学习/rustquant-t93/crates/qdesk)
+warning: variable `quotes_new` is assigned to, but never used
+   --> crates/qdesk/src/auto_analysis.rs:699:9
+    |
+699 |     let mut quotes_new = 0usize;
+    |         ^^^^^^^^^^^^^^
+    |
+    = note: consider using `_quotes_new` instead
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `quotes_new` is never read
+   --> crates/qdesk/src/auto_analysis.rs:738:30
+    |
+738 |                     Ok(n) => quotes_new = n,
+    |                              ^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `news` is never read
+   --> crates/qdesk/src/auto_analysis.rs:727:35
+    |
+727 |     let mut news: Vec<NewsItem> = Vec::new();
+    |                                   ^^^^^^^^^^ this value is reassigned later and never used
+...
+757 |             news = store
+    |             ---- `news` is overwritten here before the previous value is read
+
+warning: value assigned to `policies` is never read
+   --> crates/qdesk/src/auto_analysis.rs:728:41
+    |
+728 |     let mut policies: Vec<PolicyItem> = Vec::new();
+    |                                         ^^^^^^^^^^ this value is reassigned later and never used
+...
+760 |             policies = store
+    |             -------- `policies` is overwritten here before the previous value is read
+
+warning: value assigned to `quotes` is never read
+   --> crates/qdesk/src/auto_analysis.rs:729:34
+    |
+729 |     let mut quotes: Vec<Quote> = Vec::new();
+    |                                  ^^^^^^^^^^ this value is reassigned later and never used
+...
+754 |             quotes = store
+    |             ------ `quotes` is overwritten here before the previous value is read
+
+warning: value assigned to `prediction_note` is never read
+   --> crates/qdesk/src/auto_analysis.rs:786:31
+    |
+786 |     let mut prediction_note = String::new();
+    |                               ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+829 |         prediction_note = "未启用分钟级预测".to_string();
+    |         --------------- `prediction_note` is overwritten here before the previous value is read
+
+warning: unused variable: `signals`
+    --> crates/qdesk/src/auto_analysis.rs:1215:9
+     |
+1215 |         signals: &[SignalRow],
+     |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_signals`
+
+warning: type `BOutcome` is more private than the item `ScreenBState::mf`
+  --> crates/qdesk/src/screen_b.rs:83:5
+   |
+83 |     pub mf: Option<BOutcome>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ field `ScreenBState::mf` is reachable at visibility `pub`
+   |
+note: but type `BOutcome` is only usable at visibility `pub(self)`
+  --> crates/qdesk/src/screen_b.rs:46:1
+   |
+46 | struct BOutcome {
+   | ^^^^^^^^^^^^^^^
+   = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `BOutcome` is more private than the item `ScreenBState::cb`
+  --> crates/qdesk/src/screen_b.rs:84:5
+   |
+84 |     pub cb: Option<BOutcome>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ field `ScreenBState::cb` is reachable at visibility `pub`
+   |
+note: but type `BOutcome` is only usable at visibility `pub(self)`
+  --> crates/qdesk/src/screen_b.rs:46:1
+   |
+46 | struct BOutcome {
+   | ^^^^^^^^^^^^^^^
+
+warning: field `0` is never read
+   --> crates/qdesk/src/pages/quark.rs:296:15
+    |
+296 |     LoggedOut(String),
+    |     --------- ^^^^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+296 -     LoggedOut(String),
+296 +     LoggedOut(()),
+    |
+
+warning: field `not_selected` is never read
+   --> crates/qdesk/src/pages/quark.rs:398:5
+    |
+392 | struct SyncSummary {
+    |        ----------- field in this struct
+...
+398 |     not_selected: usize,
+    |     ^^^^^^^^^^^^
+    |
+    = note: `SyncSummary` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: variant `Checking` is never constructed
+   --> crates/qdesk/src/pages/quark.rs:444:5
+    |
+442 | enum LoginStatus {
+    |      ----------- variant in this enum
+443 |     Unknown,
+444 |     Checking,
+    |     ^^^^^^^^
+    |
+    = note: `LoginStatus` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: field `started` is never read
+   --> crates/qdesk/src/pages/ext.rs:238:5
+    |
+219 | struct ExtState {
+    |        -------- field in this struct
+...
+238 |     started: Instant,
+    |     ^^^^^^^
+
+warning: constant `TAB` is never used
+  --> crates/qdesk/src/screen_b.rs:29:11
+   |
+29 | pub const TAB: usize = 15;
+   |           ^^^
+
+warning: `qdesk` (bin "rustquant-desktop") generated 14 warnings (run `cargo fix --bin "rustquant-desktop" -p qdesk` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 1m 25s
+BUILD_EXIT=0
