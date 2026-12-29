@@ -3,21 +3,14 @@
 //! - `b_all5`：Study B 多因子 `B_all5`（`ep, cfp, bp, lowvol_250, turn20_low, chip_dev, size` 各自横截面
 //!   rank(pct) → z=(r−0.5)/0.2887，非空等权平均，取 Top N）。口径对齐 `scripts/research/factors.py` 与
 //!   `study_b.py`；财务因子用 `notice_date` 次一交易日才可用（PIT），不使用未来数据。
-//! - `cb_low`：可转债低价（`ext_data/cb/cb_daily_panel.parquet`，剔除当日无成交/停牌，按收盘价升序取 Top N）。
+//! - `cb_low`：可转债低价（`qdata::ext::read_cb_daily` DB 优先，回退 `ext_data/cb/cb_daily_panel.parquet`；剔除当日无成交/停牌，按收盘价升序取 Top N）。
 //!
 //! 两个函数都只使用 `date` 当日及之前可见的数据，返回按得分降序的 `(symbol_id, score)`。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-
-use anyhow::{anyhow, Context, Result};
-use arrow_array::{
-    Array,
-    Date32Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray,
-};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use qcore::{classify_board, parse_date, ts_to_date, Date};
+use anyhow::Result;
+use qcore::{classify_board, Date};
 use qengine::market::{FastMap, MarketData, Series};
 use qengine::SelectParams;
 
@@ -296,10 +289,7 @@ pub struct CbBar {
 
 /// 用可转债日线构造独立 `MarketData`（指数序列沿用股票市场的 `index`，供择时过滤使用）。
 /// 可转债没有涨跌停价表 / ST / 市值 / 复权因子：对应表留空（`is_limit_*` 返回 false，因子恒为 1.0）。
-pub fn cb_market_from_bars(
-    bars: &[CbBar],
-    index: HashMap<String, Vec<(Date, f64)>>,
-) -> MarketData {
+pub fn cb_market_from_bars(bars: &[CbBar], index: HashMap<String, Vec<(Date, f64)>>) -> MarketData {
     // 按代码聚合
     let mut by_code: BTreeMap<String, Vec<CbBar>> = BTreeMap::new();
     for b in bars {
@@ -351,134 +341,57 @@ pub fn cb_market_from_bars(
     md
 }
 
-/// 读取 `ext_data/cb/cb_daily_panel.parquet` 中 `[from, to]` 的可转债日线。
+/// 读取 `[from, to]` 的可转债日线（`qdata::ext::read_cb_daily`：分片库 `cb_valuation` 优先，
+/// 回退 `ext_data/cb/cb_daily_panel.parquet`）。
 pub fn load_cb_bars(store: &qdata::Store, from: Date, to: Date) -> Result<Vec<CbBar>> {
-    let path = store.root.join("ext_data").join("cb").join("cb_daily_panel.parquet");
-    if !path.is_file() {
-        return Err(anyhow!("缺少 {}", path.display()));
-    }
-    let file = std::fs::File::open(&path).with_context(|| format!("无法打开 {}", path.display()))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .with_context(|| format!("无法解析 parquet {}", path.display()))?;
-    let reader = builder.build().with_context(|| format!("无法构建读取器 {}", path.display()))?;
+    Ok(cb_bars_in_range(
+        qdata::ext::read_cb_daily(store)?,
+        from,
+        to,
+    ))
+}
+
+fn cb_bars_in_range(bars: Vec<qdata::ext::CbBar>, from: Date, to: Date) -> Vec<CbBar> {
     let mut out = Vec::new();
-    for batch in reader {
-        let batch: RecordBatch = batch.with_context(|| format!("读取批次失败 {}", path.display()))?;
-        let code = cb_text_col(&batch, "code")?;
-        let date = cb_date_col(&batch, "date")?;
-        let open = cb_f64_col(&batch, "open")?;
-        let close = cb_f64_col(&batch, "close")?;
-        let volume = cb_f64_col(&batch, "volume")?;
-        for i in 0..batch.num_rows() {
-            let Some(d) = date[i] else { continue };
-            if d < from || d > to {
-                continue;
-            }
-            let c = code[i].trim();
-            if c.len() != 6 {
-                continue;
-            }
-            let mut k = [0u8; 6];
-            k.copy_from_slice(&c.as_bytes()[..6]);
-            out.push(CbBar {
-                date: d,
-                code: k,
-                open: open[i],
-                close: close[i],
-                volume: volume[i],
-            });
+    for b in bars {
+        if b.date < from || b.date > to {
+            continue;
         }
+        let c = b.code.trim();
+        if c.len() != 6 {
+            continue;
+        }
+        let mut k = [0u8; 6];
+        k.copy_from_slice(&c.as_bytes()[..6]);
+        out.push(CbBar {
+            date: b.date,
+            code: k,
+            open: b.open,
+            close: b.close,
+            volume: b.volume,
+        });
     }
-    Ok(out)
+    out
 }
 
-fn cb_text_col(batch: &RecordBatch, name: &str) -> Result<Vec<String>> {
-    let c = batch.column_by_name(name).ok_or_else(|| anyhow!("缺少列 {name}"))?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { String::new() } else { a.value(i).to_string() })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { String::new() } else { a.value(i).to_string() })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是字符串类型"))
+/// qdata 扩展读取在「分片库不可用且原始 Parquet 缺失」时返回的错误。
+fn is_missing_data(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    s.contains("缺少 ") || s.contains("No such file") || s.contains("not found")
 }
 
-fn cb_f64_col(batch: &RecordBatch, name: &str) -> Result<Vec<f64>> {
-    let c = batch.column_by_name(name).ok_or_else(|| anyhow!("缺少列 {name}"))?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<arrow_array::Float64Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<arrow_array::Int64Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) as f64 })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) as f64 })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是数值类型"))
-}
-
-fn cb_date_col(batch: &RecordBatch, name: &str) -> Result<Vec<Option<Date>>> {
-    let c = batch.column_by_name(name).ok_or_else(|| anyhow!("缺少列 {name}"))?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<TimestampNanosecondArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { Some(ts_to_date(a.value(i) / 1_000_000)) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { Some(ts_to_date(a.value(i) / 1_000)) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<TimestampMillisecondArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { Some(ts_to_date(a.value(i))) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<Date32Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { Some(a.value(i)) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
-        return Ok((0..n)
-            .map(|i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    let t = a.value(i);
-                    if t.len() >= 10 { parse_date(&t[..10]) } else { None }
-                }
-            })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是日期类型"))
-}
-
-/// 载入可转债面板并构造 `MarketData`；没有面板文件时返回 `Ok(None)`。
+/// 载入可转债面板并构造 `MarketData`；面板不可用（分片库无 `cb_valuation` 且原始文件缺失）时返回 `Ok(None)`。
 pub fn load_cb_market(
     store: &qdata::Store,
     base: &MarketData,
     from: Date,
     to: Date,
 ) -> Result<Option<MarketData>> {
-    let path = store.root.join("ext_data").join("cb").join("cb_daily_panel.parquet");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let bars = load_cb_bars(store, from, to)?;
+    let bars = match qdata::ext::read_cb_daily(store) {
+        Ok(bars) => cb_bars_in_range(bars, from, to),
+        Err(e) if is_missing_data(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     Ok(Some(cb_market_from_bars(&bars, base.index.clone())))
 }
 

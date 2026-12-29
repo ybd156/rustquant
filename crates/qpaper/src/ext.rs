@@ -1,22 +1,15 @@
-//! 扩展数据读取（B_all5 多因子 / 可转债低价需要）：直接读原始 Parquet，不进核心 DuckDB 缓存。
+//! 扩展数据读取（B_all5 多因子需要）：通过 `qdata::ext` 的 DB 优先接口读取，不再直读原始 Parquet。
 //!
-//! - `ext_data/fin/fin_quarterly.parquet`：季度财务（PIT：`notice_date` 次一交易日才可用）
-//! - `reference/share_capital_daily/<YYYY>.parquet`：`total_mv`、`turnover_rate_f`
-//! - `reference/chip_distribution_daily/<YYYY>.parquet`：`weight_avg`（筹码平均成本）
+//! - 季度财务：`qdata::ext::read_fin_quarterly`（分片库 `fin_quarterly` 优先，回退 `ext_data/fin/fin_quarterly.parquet`；PIT：`notice_date` 次一交易日才可用）
+//! - 每日市值/换手：`qdata::ext::cap_years` / `read_cap_year`（分片库 `mv` 优先，回退 `reference/share_capital_daily/<YYYY>.parquet`）
+//! - 筹码平均成本：`qdata::ext::chip_years` / `read_chip_year`（分片库 `chip` 优先，回退 `reference/chip_distribution_daily/<YYYY>.parquet`）
 //!
-//! 只做「列裁剪 + 行转结构 + 按代码索引」，因子合成在 [`crate::screen`] 里完成。
+//! 只做「按区间/标的过滤 + 按代码索引」，因子合成在 [`crate::screen`] 里完成。
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
-use arrow_array::{
-    Array, Date32Array, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
-    StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use qcore::{civil_from_days, parse_date, ts_to_date, Date};
+use anyhow::Result;
+use qcore::{civil_from_days, Date};
 use qengine::MarketData;
 
 /// 季度财务一行（`SECURITY_CODE` 6 位代码；`notice_date` 缺失的行直接丢弃）。
@@ -67,105 +60,87 @@ pub struct ExtData {
 impl ExtData {
     /// 载入 `[from, to]` 内、且属于 `md` 已有标的的扩展数据。缺失的年度文件/目录跳过（对应因子为 NaN）。
     pub fn load(store: &qdata::Store, md: &MarketData, from: Date, to: Date) -> Result<ExtData> {
-        let root = &store.root;
         let mut out = ExtData::default();
 
         // 1) 季度财务：保留 to 之前（含当天公告）的行即可
-        let fin_path = root.join("ext_data").join("fin").join("fin_quarterly.parquet");
-        if fin_path.is_file() {
-            let mut by_code: HashMap<String, Vec<FinRec>> = HashMap::new();
-            for_each_batch(&fin_path, |b| {
-                let code = text_col(b, "SECURITY_CODE")?;
-                let rd = date_col(b, "REPORTDATE")?;
-                let nd = date_col(b, "NOTICE_DATE")?;
-                let eps = f64_col(b, "BASIC_EPS")?;
-                let bps = f64_col(b, "BPS")?;
-                let np = f64_col(b, "PARENT_NETPROFIT")?;
-                for i in 0..b.num_rows() {
-                    let (Some(r), Some(n)) = (rd[i], nd[i]) else {
+        match qdata::ext::read_fin_quarterly(store) {
+            Ok(rows) => {
+                let mut by_code: HashMap<String, Vec<FinRec>> = HashMap::new();
+                for r in rows {
+                    let Some(notice_date) = r.notice_date else {
                         continue;
                     };
-                    if n > to {
+                    if notice_date > to {
                         continue;
                     }
-                    by_code.entry(code[i].trim().to_string()).or_default().push(FinRec {
-                        report_date: r,
-                        notice_date: n,
-                        eps: eps[i],
-                        bps: bps[i],
-                        netprofit: np[i],
-                    });
+                    by_code
+                        .entry(r.code.trim().to_string())
+                        .or_default()
+                        .push(FinRec {
+                            report_date: r.report_date,
+                            notice_date,
+                            eps: r.basic_eps,
+                            bps: r.bps,
+                            netprofit: r.parent_netprofit,
+                        });
                 }
-                Ok(())
-            })?;
-            for (c, mut v) in by_code {
-                v.sort_by(|a, b| {
-                    a.report_date
-                        .cmp(&b.report_date)
-                        .then(a.notice_date.cmp(&b.notice_date))
-                });
-                out.fin.insert(c, v);
+                for (c, mut v) in by_code {
+                    v.sort_by(|a, b| {
+                        a.report_date
+                            .cmp(&b.report_date)
+                            .then(a.notice_date.cmp(&b.notice_date))
+                    });
+                    out.fin.insert(c, v);
+                }
             }
+            // 分片库无该数据集且原始 Parquet 缺失：跳过（对应因子为 NaN），与旧行为一致。
+            Err(e) if is_missing_data(&e) => {}
+            Err(e) => return Err(e),
         }
 
-        // 2) 每日市值/换手、筹码平均成本：按年度文件读，只留区间内且 md 里有的标的
+        // 2) 每日市值/换手、筹码平均成本：按年度分片/文件读，只留区间内且 md 里有的标的
         let (y0, _, _) = civil_from_days(from);
         let (y1, _, _) = civil_from_days(to);
-        let cap_dir = root.join("reference").join("share_capital_daily");
-        let chip_dir = root.join("reference").join("chip_distribution_daily");
-        for y in y0..=y1 {
-            let p = cap_dir.join(format!("{y}.parquet"));
-            if p.is_file() {
-                for_each_batch(&p, |b| {
-                    let sym = text_col(b, "symbol")?;
-                    let date = date_col(b, "date")?;
-                    let mv = f64_col(b, "total_mv")?;
-                    let turn = f64_col(b, "turnover_rate_f")?;
-                    for i in 0..b.num_rows() {
-                        let Some(d) = date[i] else { continue };
-                        if d < from || d > to {
-                            continue;
-                        }
-                        let s = sym[i].trim();
-                        if !md.symbol_id.contains_key(s) {
-                            continue;
-                        }
-                        out.cap.entry(s.to_string()).or_default().push((
-                            d,
-                            CapDay {
-                                total_mv: mv[i],
-                                turnover: turn[i],
-                            },
-                        ));
-                    }
-                    Ok(())
-                })?;
+        for y in qdata::ext::cap_years(store)
+            .into_iter()
+            .filter(|y| (y0..=y1).contains(y))
+        {
+            for row in qdata::ext::read_cap_year(store, y)? {
+                if row.date < from || row.date > to {
+                    continue;
+                }
+                let s = row.symbol.trim();
+                if !md.symbol_id.contains_key(s) {
+                    continue;
+                }
+                out.cap.entry(s.to_string()).or_default().push((
+                    row.date,
+                    CapDay {
+                        total_mv: row.total_mv,
+                        turnover: row.turnover_rate_f,
+                    },
+                ));
             }
-            let p = chip_dir.join(format!("{y}.parquet"));
-            if p.is_file() {
-                for_each_batch(&p, |b| {
-                    let sym = text_col(b, "symbol")?;
-                    let date = date_col(b, "date")?;
-                    let w = f64_col(b, "weight_avg")?;
-                    for i in 0..b.num_rows() {
-                        let Some(d) = date[i] else { continue };
-                        if d < from || d > to {
-                            continue;
-                        }
-                        let s = sym[i].trim();
-                        if !md.symbol_id.contains_key(s) {
-                            continue;
-                        }
-                        if !w[i].is_finite() || w[i] <= 0.0 {
-                            continue;
-                        }
-                        out.chip
-                            .entry(s.to_string())
-                            .or_default()
-                            .push((d, w[i]));
-                    }
-                    Ok(())
-                })?;
+        }
+        for y in qdata::ext::chip_years(store)
+            .into_iter()
+            .filter(|y| (y0..=y1).contains(y))
+        {
+            for row in qdata::ext::read_chip_year(store, y)? {
+                if row.date < from || row.date > to {
+                    continue;
+                }
+                let s = row.symbol.trim();
+                if !md.symbol_id.contains_key(s) {
+                    continue;
+                }
+                if !row.weight_avg.is_finite() || row.weight_avg <= 0.0 {
+                    continue;
+                }
+                out.chip
+                    .entry(s.to_string())
+                    .or_default()
+                    .push((row.date, row.weight_avg));
             }
         }
         for v in out.cap.values_mut() {
@@ -182,9 +157,7 @@ impl ExtData {
     /// 某日市值/换手。
     pub fn cap_at(&self, sym: &str, date: Date) -> Option<CapDay> {
         let v = self.cap.get(sym)?;
-        v.binary_search_by_key(&date, |x| x.0)
-            .ok()
-            .map(|i| v[i].1)
+        v.binary_search_by_key(&date, |x| x.0).ok().map(|i| v[i].1)
     }
 
     /// 过去 n 个可用交易日的平均换手率（取 `<= date` 的最后 n 条；不足 n 条返回 None）。
@@ -246,129 +219,8 @@ impl ExtData {
     }
 }
 
-// ==================== Parquet 列读取（自包含，避免依赖 qdata 内部辅助） ====================
-
-fn for_each_batch(path: &Path, mut f: impl FnMut(&RecordBatch) -> Result<()>) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .with_context(|| format!("无法解析 parquet {}", path.display()))?;
-    let reader = builder
-        .build()
-        .with_context(|| format!("无法构建读取器 {}", path.display()))?;
-    for batch in reader {
-        let batch = batch.with_context(|| format!("读取批次失败 {}", path.display()))?;
-        f(&batch)?;
-    }
-    Ok(())
-}
-
-fn col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a arrow_array::ArrayRef> {
-    batch
-        .column_by_name(name)
-        .ok_or_else(|| anyhow!("缺少列 {name}"))
-}
-
-fn text_col(batch: &RecordBatch, name: &str) -> Result<Vec<String>> {
-    let c = col(batch, name)?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { String::new() } else { a.value(i).to_string() })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { String::new() } else { a.value(i).to_string() })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是字符串类型: {:?}", c.data_type()))
-}
-
-fn f64_col(batch: &RecordBatch, name: &str) -> Result<Vec<f64>> {
-    let c = col(batch, name)?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<Float64Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) as f64 })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<Int64Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) as f64 })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<Int32Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) as f64 })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是数值类型: {:?}", c.data_type()))
-}
-
-fn date_col(batch: &RecordBatch, name: &str) -> Result<Vec<Option<Date>>> {
-    let c = col(batch, name)?;
-    let n = batch.num_rows();
-    if let Some(a) = c.as_any().downcast_ref::<TimestampNanosecondArray>() {
-        return Ok((0..n)
-            .map(|i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(ts_to_date(a.value(i) / 1_000_000))
-                }
-            })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-        return Ok((0..n)
-            .map(|i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(ts_to_date(a.value(i) / 1_000))
-                }
-            })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<TimestampMillisecondArray>() {
-        return Ok((0..n)
-            .map(|i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(ts_to_date(a.value(i)))
-                }
-            })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<Date32Array>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { Some(a.value(i)) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { parse_date_str(a.value(i)) })
-            .collect());
-    }
-    if let Some(a) = c.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok((0..n)
-            .map(|i| if a.is_null(i) { None } else { parse_date_str(a.value(i)) })
-            .collect());
-    }
-    Err(anyhow!("列 {name} 不是日期类型: {:?}", c.data_type()))
-}
-
-fn parse_date_str(s: &str) -> Option<Date> {
-    let t = s.trim();
-    if t.len() >= 10 {
-        parse_date(&t[..10])
-    } else {
-        None
-    }
+/// qdata 扩展读取在「分片库不可用且原始 Parquet 缺失」时返回的错误。
+fn is_missing_data(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    s.contains("缺少 ") || s.contains("No such file") || s.contains("not found")
 }
