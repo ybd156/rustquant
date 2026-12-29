@@ -164,8 +164,34 @@ fn list_years(dir: &Path) -> Vec<i32> {
     years
 }
 
+/// DB 优先：分片库存在且与原始数据一致时返回只读连接（不一致/缺失/被锁时 `None`，调用方回退 Parquet）。
+fn db_fresh(store: &Store) -> Option<crate::db::Db> {
+    crate::db::Db::open_fresh_readonly(&store.db_dir(), store)
+}
+
+fn fin_from_db(r: crate::db::FinQuarterRow) -> FinQuarter {
+    FinQuarter {
+        code: r.code,
+        report_date: r.report_date,
+        notice_date: r.notice_date,
+        basic_eps: r.basic_eps,
+        bps: r.bps,
+        parent_netprofit: r.parent_netprofit,
+    }
+}
+
 /// `ext_data/fin/fin_quarterly.parquet`：季度财务全量（缺 notice_date 的行保留，由调用方过滤）。
+/// DB 优先（`fin_quarterly` 分片），回退 Parquet。
 pub fn read_fin_quarterly(store: &Store) -> Result<Vec<FinQuarter>> {
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("fin_quarterly") {
+            if let Ok(rows) = db.read_fin_quarterly() {
+                if !rows.is_empty() {
+                    return Ok(rows.into_iter().map(fin_from_db).collect());
+                }
+            }
+        }
+    }
     let path = store.p("ext_data/fin/fin_quarterly.parquet");
     if !path.is_file() {
         return Err(anyhow!("缺少 {}", path.display()));
@@ -195,17 +221,49 @@ pub fn read_fin_quarterly(store: &Store) -> Result<Vec<FinQuarter>> {
 }
 
 /// 可用年份（`reference/share_capital_daily`）。
+/// DB 优先（`mv` 分片），回退 `reference/share_capital_daily` 目录。
 pub fn cap_years(store: &Store) -> Vec<i32> {
+    if let Some(db) = db_fresh(store) {
+        let ys = db.shard_years("mv");
+        if !ys.is_empty() {
+            return ys;
+        }
+    }
     list_years(&store.p("reference/share_capital_daily"))
 }
 
 /// 可用年份（`reference/chip_distribution_daily`）。
+/// DB 优先（`chip` 分片），回退 `reference/chip_distribution_daily` 目录。
 pub fn chip_years(store: &Store) -> Vec<i32> {
+    if let Some(db) = db_fresh(store) {
+        let ys = db.shard_years("chip");
+        if !ys.is_empty() {
+            return ys;
+        }
+    }
     list_years(&store.p("reference/chip_distribution_daily"))
 }
 
 /// `reference/share_capital_daily/<YYYY>.parquet`：symbol, date, total_mv, turnover_rate_f。
+/// DB 优先（`mv__{year}` 分片），回退 Parquet。
 pub fn read_cap_year(store: &Store, year: i32) -> Result<Vec<CapRow>> {
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("mv") {
+            if let Ok(rows) = db.read_cap_year(year) {
+                if !rows.is_empty() {
+                    return Ok(rows
+                        .into_iter()
+                        .map(|(symbol, date, total_mv, turnover_rate_f)| CapRow {
+                            symbol,
+                            date,
+                            total_mv,
+                            turnover_rate_f,
+                        })
+                        .collect());
+                }
+            }
+        }
+    }
     let path = store.p(&format!("reference/share_capital_daily/{year}.parquet"));
     if !path.is_file() {
         return Err(anyhow!("缺少 {}", path.display()));
@@ -231,7 +289,24 @@ pub fn read_cap_year(store: &Store, year: i32) -> Result<Vec<CapRow>> {
 }
 
 /// `reference/chip_distribution_daily/<YYYY>.parquet`：symbol, date, weight_avg。
+/// DB 优先（`chip__{year}` 分片），回退 Parquet。
 pub fn read_chip_year(store: &Store, year: i32) -> Result<Vec<ChipRow>> {
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("chip") {
+            if let Ok(rows) = db.read_chip_year(year) {
+                if !rows.is_empty() {
+                    return Ok(rows
+                        .into_iter()
+                        .map(|(symbol, date, weight_avg)| ChipRow {
+                            symbol,
+                            date,
+                            weight_avg,
+                        })
+                        .collect());
+                }
+            }
+        }
+    }
     let path = store.p(&format!("reference/chip_distribution_daily/{year}.parquet"));
     if !path.is_file() {
         return Err(anyhow!("缺少 {}", path.display()));
@@ -255,7 +330,26 @@ pub fn read_chip_year(store: &Store, year: i32) -> Result<Vec<ChipRow>> {
 }
 
 /// `ext_data/cb/cb_daily_panel.parquet`：可转债日线（date 为纳秒时间戳）。
+/// DB 优先（`cb_valuation` 分片），回退 Parquet。
 pub fn read_cb_daily(store: &Store) -> Result<Vec<CbBar>> {
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("cb_valuation") {
+            if let Ok(rows) = db.read_cb_daily() {
+                if !rows.is_empty() {
+                    return Ok(rows
+                        .into_iter()
+                        .map(|r| CbBar {
+                            date: r.date,
+                            code: r.code,
+                            open: r.open,
+                            close: r.close,
+                            volume: r.volume,
+                        })
+                        .collect());
+                }
+            }
+        }
+    }
     let path = store.p("ext_data/cb/cb_daily_panel.parquet");
     if !path.is_file() {
         return Err(anyhow!("缺少 {}", path.display()));
@@ -991,6 +1085,45 @@ pub fn read_stock_profile(store: &Store, symbol: &str) -> Option<StockProfile> {
     if sym.is_empty() {
         return None;
     }
+    // DB 优先：`master` 分片 + `sw_member_2021` 分片。
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("master") {
+            if let Ok(rows) = db.read_master_rows() {
+                if let Some(m) = rows
+                    .into_iter()
+                    .find(|r| r.symbol.trim().eq_ignore_ascii_case(&sym))
+                {
+                    let mut p = StockProfile {
+                        symbol: m.symbol.trim().to_string(),
+                        name: m.name_latest.trim().to_string(),
+                        industry: String::new(),
+                        board: m.board.trim().to_string(),
+                        list_date: m.list_date,
+                    };
+                    if db.has_dataset("sw_member_2021") {
+                        if let Ok(sw) = db.read_sw_members() {
+                            let mut best: Option<(Date, String)> = None;
+                            for r in sw {
+                                if r.out_date.is_some()
+                                    || !r.symbol.trim().eq_ignore_ascii_case(&sym)
+                                {
+                                    continue;
+                                }
+                                let d = r.in_date.unwrap_or(Date::MIN);
+                                if best.as_ref().map(|x| d >= x.0).unwrap_or(true) {
+                                    best = Some((d, r.l1_name.trim().to_string()));
+                                }
+                            }
+                            if let Some((_, ind)) = best {
+                                p.industry = ind;
+                            }
+                        }
+                    }
+                    return Some(p);
+                }
+            }
+        }
+    }
     let mut out: Option<StockProfile> = None;
     let master = store.p("reference/securities_master.parquet");
     if master.is_file() {
@@ -1052,6 +1185,30 @@ pub fn read_stock_daily(store: &Store, symbol: &str) -> Result<Vec<qcore::Bar>> 
     if sym.is_empty() {
         return Err(anyhow!("请输入股票代码"));
     }
+    // DB 优先：`daily` 分片按 sym 过滤。
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("daily") {
+            if let Ok(rows) = db.read_stock_daily(&sym) {
+                let bars: Vec<qcore::Bar> = rows
+                    .into_iter()
+                    .filter(|r| r.open.is_finite() && r.close.is_finite() && r.close > 0.0)
+                    .map(|r| qcore::Bar {
+                        date: r.date,
+                        symbol: sym.clone(),
+                        open: r.open,
+                        high: r.high,
+                        low: r.low,
+                        close: r.close,
+                        volume: r.volume,
+                        amount: r.amount,
+                    })
+                    .collect();
+                if !bars.is_empty() {
+                    return Ok(bars);
+                }
+            }
+        }
+    }
     let mut out: Vec<qcore::Bar> = Vec::new();
     let mut last_err: Option<String> = None;
     for y in store.daily_years() {
@@ -1112,6 +1269,27 @@ pub fn read_stock_daily(store: &Store, symbol: &str) -> Result<Vec<qcore::Bar>> 
 /// 返回按日期升序的 `(date, total_mv 元, turnover_rate_f %)`；缺失的年份直接跳过。
 pub fn read_stock_cap(store: &Store, symbol: &str, years: &[i32]) -> Vec<(Date, f64, f64)> {
     let sym = normalize_symbol(symbol);
+    // DB 优先：`mv` 分片按 sym 过滤。
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("mv") && !sym.is_empty() {
+            let mut out: Vec<(Date, f64, f64)> = Vec::new();
+            let mut ok = true;
+            for &y in years {
+                match db.read_cap_symbol_year(&sym, y) {
+                    Ok(rows) => out.extend(rows),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !out.is_empty() {
+                out.sort_by_key(|x| x.0);
+                out.dedup_by(|a, b| a.0 == b.0);
+                return out;
+            }
+        }
+    }
     let mut out: Vec<(Date, f64, f64)> = Vec::new();
     for &y in years {
         let path = store.p(&format!("reference/share_capital_daily/{y}.parquet"));
@@ -1143,6 +1321,20 @@ pub fn read_stock_cap(store: &Store, symbol: &str, years: &[i32]) -> Vec<(Date, 
 /// 读取单只股票的季度财务（`ext_data/fin/fin_quarterly.parquet`，按 6 位代码过滤，按报告期升序）。
 /// 与 `read_fin_quarterly` 字段一致，只是投影 + 过滤，避免把全市场 41 万行读进内存。
 pub fn read_stock_fin(store: &Store, code: &str) -> Result<Vec<FinQuarter>> {
+    // DB 优先：`fin_quarterly` 分片按 SECURITY_CODE 过滤。
+    if let Some(db) = db_fresh(store) {
+        if db.has_dataset("fin_quarterly") {
+            if let Ok(rows) = db.read_fin_symbol(code) {
+                if !rows.is_empty() {
+                    let mut out: Vec<FinQuarter> =
+                        rows.into_iter().map(fin_from_db).collect();
+                    out.sort_by_key(|q| q.report_date);
+                    out.dedup_by(|a, b| a.report_date == b.report_date);
+                    return Ok(out);
+                }
+            }
+        }
+    }
     let path = store.p("ext_data/fin/fin_quarterly.parquet");
     if !path.is_file() {
         return Err(anyhow!("缺少 {}", path.display()));

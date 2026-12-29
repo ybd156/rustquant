@@ -242,6 +242,8 @@ impl MarketData {
                 .map(|s| s.trim().to_string())
                 .ok()
                 .filter(|s| !s.is_empty())
+                // 文件缺失时直接从分片库 meta 读同步指纹（raw_version|core_sig|synced_at）。
+                .or_else(|| qdata::db::Db::read_sync_state(db_path))
                 .or_else(|| {
                     std::fs::metadata(db_path.join("meta.duckdb"))
                         .ok()

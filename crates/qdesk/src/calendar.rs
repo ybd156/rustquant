@@ -248,10 +248,11 @@ impl CalendarState {
                 }
                 let store = qdata::Store {
                     root: PathBuf::from(&root),
+                    db_path: None,
                 };
                 store
                     .read_calendar()
-                    .map_err(|e| format!("读取 reference/trade_calendar.parquet 失败: {e:#}"))
+                    .map_err(|e| format!("读取交易日历失败（分片库 calendar 优先，回退 reference/trade_calendar.parquet）: {e:#}"))
             })();
             let _ = tx.send(CalMsg::Trading(res));
             ctx.request_repaint();

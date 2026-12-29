@@ -782,8 +782,19 @@ pub fn predict_latest(
 // 分钟线读取（DuckDB 只读扫描 parquet）
 // ---------------------------------------------------------------------------
 
-/// 是否具备分钟线数据目录。
+/// DB 优先：分片库存在且与原始数据一致时返回只读连接（不一致/缺失/被锁时 `None`，调用方回退 Parquet）。
+fn db_fresh(root: &Path) -> Option<qdata::db::Db> {
+    let store = Store::new(root);
+    qdata::db::Db::open_fresh_readonly(&qdata::db::default_db_path(), &store)
+}
+
+/// 是否具备分钟线数据：DB 优先（`stock_1m` 分片），回退 `stock/1m` 目录。
 pub fn has_minute_data(root: &Path) -> bool {
+    if let Some(db) = db_fresh(root) {
+        if db.has_dataset("stock_1m") {
+            return true;
+        }
+    }
     root.join("stock").join("1m").is_dir()
 }
 
@@ -826,12 +837,41 @@ pub fn minute_files(root: &Path, start: Date, end: Date) -> Vec<PathBuf> {
 
 /// 读取 [start, end] 的分钟线，返回按 (symbol, date) 分组、时间升序的序列。
 /// `symbols` 为 `Some` 时只读取这些标的（`600000.XSHG` 形式）。
+/// DB 优先（`stock_1m` 分片，按 ts 范围 + symbols 过滤），DB 不可用或该区间无数据时回退 `stock/1m` Parquet。
 pub fn load_minute_days(
     root: &Path,
     start: Date,
     end: Date,
     symbols: Option<&[String]>,
 ) -> Result<Vec<MinuteSeries>> {
+    if let Some(db) = db_fresh(root) {
+        if db.has_dataset("stock_1m") {
+            let start_ms = ts_of(start, 0);
+            let end_ms = ts_of(end + 1, 0);
+            if let Ok(rows) = db.read_minute_rows("stock_1m", start_ms, end_ms, symbols) {
+                if !rows.is_empty() {
+                    let mut map: BTreeMap<(String, Date), Vec<MinuteBar>> = BTreeMap::new();
+                    for r in rows {
+                        let date = date_of_ts_ms(r.ts);
+                        map.entry((r.symbol, date)).or_default().push(MinuteBar {
+                            ts: r.ts,
+                            open: r.open,
+                            high: r.high,
+                            low: r.low,
+                            close: r.close,
+                            volume: r.volume,
+                            amount: r.amount,
+                        });
+                    }
+                    let mut out = Vec::with_capacity(map.len());
+                    for ((symbol, date), bars) in map {
+                        out.push(MinuteSeries { symbol, date, bars });
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+    }
     let files = minute_files(root, start, end);
     if files.is_empty() {
         bail!(

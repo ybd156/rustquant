@@ -570,9 +570,29 @@ fn opt_usize(args: &[String], name: &str, default: usize) -> Result<usize> {
 fn cmd_data_check(args: &[String]) -> Result<()> {
     let root = data_root(args)?;
     println!("数据根目录: {}", root.display());
-    let store = Store::new(root);
+    // 分片库目录：`--db` → 默认 `.cache/db`。Store 的 DB 优先读取与下方状态检查都使用这个目录。
+    let db_path = opt(args, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(qdata::db::default_db_path);
+    let store = Store::new(root).with_db_path(db_path.clone());
     let ver = store.manifest_version()?;
     println!("manifest_version: {ver}");
+    // 读取路径：DB 优先（分片库存在且与原始数据一致），否则回退 Parquet 直读。
+    let fresh_db = qdata::db::Db::open_fresh_readonly(&db_path, &store);
+    println!(
+        "读取路径: {}",
+        if fresh_db.is_some() {
+            format!("分片数据库 DB 优先（{}）", db_path.display())
+        } else if qdata::db::exists(&db_path) {
+            format!(
+                "Parquet 回退（分片库 {} 过期或元数据不一致，运行 `rustquant data sync` 更新）",
+                db_path.display()
+            )
+        } else {
+            format!("Parquet 直读（分片库 {} 未创建）", db_path.display())
+        }
+    );
+    drop(fresh_db);
 
     let years = store.daily_years();
     println!("日线年份: {:?}", years);
@@ -630,9 +650,6 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
         );
     }
     // 本地分片 DuckDB 库状态
-    let db_path = opt(args, "--db")
-        .map(PathBuf::from)
-        .unwrap_or_else(qdata::db::default_db_path);
     if qdata::db::exists(&db_path) {
         match qdata::db::Db::open_readonly(&db_path).and_then(|db| db.status(&store)) {
             Ok(st) => {

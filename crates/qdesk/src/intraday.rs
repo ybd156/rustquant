@@ -151,7 +151,7 @@ impl IntradayUiState {
 
     pub fn topbar_summary(&self) -> String {
         if self.unavailable {
-            return "未检测到分钟线数据（stock/1m）".to_string();
+            return "未检测到分钟线数据（分片库 stock_1m 与 stock/1m parquet 均不可用）".to_string();
         }
         if let Some(s) = &self.snap {
             let secs = self
@@ -424,7 +424,7 @@ impl IntradayUiState {
                     ui.spinner();
                     ui.label(
                         RichText::new(
-                            "读取分钟线（stock/1m parquet）+ 日线前收盘，计算低波动/低振幅/急跌承接/尾盘量能等 7 因子并横截面排序…",
+                            "读取分钟线（分片库 stock_1m 优先，回退 stock/1m parquet）+ 日线前收盘，计算低波动/低振幅/急跌承接/尾盘量能等 7 因子并横截面排序…",
                         )
                         .size(FS_SMALL)
                         .color(MUTED),
@@ -449,7 +449,7 @@ impl IntradayUiState {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "缺少分钟线目录：{}\\stock\\1m（需要包含 stock/1m 下的 parquet 分钟线）",
+                    "缺少分钟线数据：分片库无 stock_1m 分片，且 {} 下未找到 stock/1m 的 parquet 分钟线（请先运行 rustquant data sync 构建分片库，或同步分钟线数据）",
                     root
                 ))
                 .size(FS_SMALL)

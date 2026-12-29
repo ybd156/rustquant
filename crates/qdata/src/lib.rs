@@ -26,6 +26,8 @@ pub mod ext;
 
 pub struct Store {
     pub root: PathBuf,
+    /// 分片库目录覆盖（默认 `db::default_db_path()`；供 `qcli data-check --db` 等指定库目录时使用）。
+    pub db_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,7 +249,23 @@ pub fn normalize_adj_symbol(symbol: &str) -> Option<String> {
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            db_path: None,
+        }
+    }
+
+    /// 指定分片库目录（DB 优先读取与同步指纹都使用该目录）。
+    pub fn with_db_path(mut self, db_path: impl Into<PathBuf>) -> Self {
+        self.db_path = Some(db_path.into());
+        self
+    }
+
+    /// 实际使用的分片库目录：`db_path` 覆盖优先，否则 `db::default_db_path()`。
+    pub fn db_dir(&self) -> PathBuf {
+        self.db_path
+            .clone()
+            .unwrap_or_else(db::default_db_path)
     }
 
     fn p(&self, rel: &str) -> PathBuf {
@@ -259,10 +277,26 @@ impl Store {
         self.p(rel).is_file()
     }
 
-    /// 从 manifest.json 轻量提取 manifest_version。
+    /// 从 manifest.json 轻量提取 manifest_version；manifest.json 缺失时回退分片库 meta 记录的 raw_version。
     pub fn manifest_version(&self) -> Result<String> {
         let path = self.p("manifest.json");
-        let text = std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(fp) = db::Db::read_sync_state(&self.db_dir()) {
+                    if let Some(raw) = fp.split('|').next() {
+                        if !raw.is_empty() {
+                            return Ok(raw.to_string());
+                        }
+                    }
+                }
+                return Err(e).with_context(|| format!("读取 {}", path.display()));
+            }
+        };
+        Self::parse_manifest_version(&text)
+    }
+
+    fn parse_manifest_version(text: &str) -> Result<String> {
         let key = "\"manifest_version\"";
         let pos = text
             .find(key)
@@ -276,8 +310,19 @@ impl Store {
         Ok(after2[..q2].to_string())
     }
 
-    /// 列出 stock/1d 下可用的年份。
+    /// DB 优先：分片库存在且与原始数据一致时返回只读连接（不一致/缺失/被锁时 `None`，调用方回退 Parquet）。
+    fn db_fresh(&self) -> Option<db::Db> {
+        db::Db::open_fresh_readonly(&self.db_dir(), self)
+    }
+
+    /// 列出可用的日线年份：DB 优先（`shards` 表 daily 分片 part_key），回退 `stock/1d` 目录。
     pub fn daily_years(&self) -> Vec<i32> {
+        if let Some(db) = self.db_fresh() {
+            let ys = db.shard_years("daily");
+            if !ys.is_empty() {
+                return ys;
+            }
+        }
         let dir = self.p("stock/1d");
         let mut years = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -294,8 +339,21 @@ impl Store {
         years
     }
 
-    /// 交易日历（is_open=true 的日期，升序）。
+    /// 交易日历（is_open=true 的日期，升序）。DB 优先，回退 `reference/trade_calendar.parquet`。
     pub fn read_calendar(&self) -> Result<Vec<Date>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("calendar") {
+                if let Ok(v) = db.read_calendar() {
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_calendar_parquet()
+    }
+
+    fn read_calendar_parquet(&self) -> Result<Vec<Date>> {
         let path = self.p("reference/trade_calendar.parquet");
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -315,8 +373,35 @@ impl Store {
         Ok(out)
     }
 
-    /// 读取某一年的日线（列式，供引擎逐批构建内存序列）。
+    /// 读取某一年的日线（列式，供引擎逐批构建内存序列）。DB 优先（`daily` 分片），回退 `stock/1d/<year>.parquet`。
     pub fn read_daily_columns_year(&self, year: i32) -> Result<DailyYear> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("daily") {
+                if let (Ok(d), Ok(map)) = (db.read_daily_year(year), db.symbol_map()) {
+                    if !d.date.is_empty() {
+                        let symbols = d
+                            .sym
+                            .iter()
+                            .map(|s| map.get(s).cloned().unwrap_or_default())
+                            .collect();
+                        return Ok(DailyYear {
+                            dates: d.date,
+                            symbols,
+                            open: d.open,
+                            high: d.high,
+                            low: d.low,
+                            close: d.close,
+                            volume: d.volume,
+                            amount: d.amount,
+                        });
+                    }
+                }
+            }
+        }
+        self.read_daily_columns_year_parquet(year)
+    }
+
+    fn read_daily_columns_year_parquet(&self, year: i32) -> Result<DailyYear> {
         let path = self.p(&format!("stock/1d/{year}.parquet"));
         let mut out = DailyYear::default();
         for_each_batch(&path, |b| {
@@ -363,6 +448,22 @@ impl Store {
     }
 
     pub fn read_index_daily(&self, code: &str) -> Result<Vec<IndexBar>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("index_daily") {
+                if let Ok(v) = db.read_index_daily(code) {
+                    if !v.is_empty() {
+                        return Ok(v
+                            .into_iter()
+                            .map(|(date, close)| IndexBar { date, close })
+                            .collect());
+                    }
+                }
+            }
+        }
+        self.read_index_daily_parquet(code)
+    }
+
+    fn read_index_daily_parquet(&self, code: &str) -> Result<Vec<IndexBar>> {
         let path = self.p(&format!("index/1d/{code}.parquet"));
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -383,6 +484,19 @@ impl Store {
     }
 
     pub fn read_price_limits_year(&self, year: i32) -> Result<Vec<(String, Date, Limit)>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("limits") {
+                if let Ok(v) = db.read_price_limits_year(year) {
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_price_limits_year_parquet(year)
+    }
+
+    fn read_price_limits_year_parquet(&self, year: i32) -> Result<Vec<(String, Date, Limit)>> {
         let path = self.p(&format!("reference/price_limits/{year}.parquet"));
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -411,6 +525,19 @@ impl Store {
     }
 
     pub fn read_total_mv_year(&self, year: i32) -> Result<Vec<(String, Date, f64)>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("mv") {
+                if let Ok(v) = db.read_total_mv_year(year) {
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_total_mv_year_parquet(year)
+    }
+
+    fn read_total_mv_year_parquet(&self, year: i32) -> Result<Vec<(String, Date, f64)>> {
         let path = self.p(&format!("reference/share_capital_daily/{year}.parquet"));
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -431,6 +558,19 @@ impl Store {
 
     /// ST 区间：(symbol, start, end)，end 为 999999 表示至今。
     pub fn read_st_history(&self) -> Result<Vec<(String, Date, Date)>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("st") {
+                if let Ok(v) = db.read_st_history() {
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_st_history_parquet()
+    }
+
+    fn read_st_history_parquet(&self) -> Result<Vec<(String, Date, Date)>> {
         let path = self.p("reference/st_history.parquet");
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -449,6 +589,26 @@ impl Store {
     }
 
     pub fn read_securities_master(&self) -> Result<Vec<SecurityInfo>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("master") {
+                if let Ok(rows) = db.read_master_rows() {
+                    if !rows.is_empty() {
+                        return Ok(rows
+                            .into_iter()
+                            .map(|r| SecurityInfo {
+                                symbol: r.symbol,
+                                list_date: r.list_date,
+                                delist_date: r.delist_date,
+                            })
+                            .collect());
+                    }
+                }
+            }
+        }
+        self.read_securities_master_parquet()
+    }
+
+    fn read_securities_master_parquet(&self) -> Result<Vec<SecurityInfo>> {
         let path = self.p("reference/securities_master.parquet");
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
@@ -478,6 +638,19 @@ impl Store {
     }
 
     pub fn read_adj_factors_year(&self, year: i32) -> Result<Vec<(String, Date, f64)>> {
+        if let Some(db) = self.db_fresh() {
+            if db.has_dataset("adj") {
+                if let Ok(v) = db.read_adj_factors_year(year) {
+                    if !v.is_empty() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_adj_factors_year_parquet(year)
+    }
+
+    fn read_adj_factors_year_parquet(&self, year: i32) -> Result<Vec<(String, Date, f64)>> {
         let path = self.p(&format!("stock/adj_factor/{year}.parquet"));
         let mut out = Vec::new();
         for_each_batch(&path, |b| {
