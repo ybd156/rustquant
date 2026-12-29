@@ -1,0 +1,207 @@
+# DB-only 模式：分片库作为运行时唯一真源
+
+> 适用基线：`feat/db-only-merge` `9221c18`（合入 t90 `e26d953`+`cfccbf1`+`667a16e`、t91 `0e4060a`+`79071b7`、t92 `c2057d6`）
+> 相关文档：`docs/verify-t93.md`（t4 独立验证报告）、`README.md` 要点「DB 优先读取」「DB-only 模式」
+
+## 1. 是什么
+
+t89 把运行时读取路径改成「分片库优先、原始 Parquet 回退」；t90–t92 在此基础上补上 **DB-only（DB 自足）模式**：
+分片库（DuckDB 分片 + `meta.duckdb`）成为**运行时唯一真源**，原始 `行情/quant_data_v2`（`stock/`、`reference/`、`index/`、`ext_data/` 等）
+可以归档或删除，只需在数据根保留一个极小的 `.db_only` 标记文件即可运行数据体检、回测、选股、滚动验证、多因子/可转债、虚拟资金池与桌面端各数据页。
+
+DB-only 是**只读运行态**，不是采集/同步的替代：增量 `data sync`、`qupstream ext` 采集、夸克网盘同步仍面向原始文件（见 §5）。
+
+## 2. 如何启用
+
+### 2.1 数据根 `.db_only` 标记（推荐）
+
+在数据根（`<data_root>`，即原 `quant_data_v2` 目录）放一个名为 `.db_only` 的普通文件，内容为 JSON：
+
+```json
+{"schema":"rustquant.db_only.v1","raw_version":"v2.20261228.180438","note":"原始 parquet 已归档/删除；分片库（DuckDB）为运行时唯一真源"}
+```
+
+- `schema`：固定 `rustquant.db_only.v1`；
+- `raw_version`：建议填分片库 `sync_state` 文件的首段（`raw_version|core_sig|synced_at`）或 `meta.duckdb` 的 `meta.raw_version`；可省略，仅作说明；
+- `note`：说明文字，可省略。
+
+生成示例（`<db>` 为分片库目录，默认 `<workspace>/.cache/db`，可用 `RUSTQUANT_DB` 覆盖）：
+
+```bash
+printf '{"schema":"rustquant.db_only.v1","raw_version":"%s","note":"原始 parquet 已归档；分片库为唯一真源"}\n' \
+  "$(cut -d'|' -f1 "<db>/sync_state")" > "<data_root>/.db_only"
+```
+
+或直接手写：
+
+```bash
+printf '{"schema":"rustquant.db_only.v1","raw_version":"v2.20261228.180438","note":"原始 parquet 已归档/删除；分片库（DuckDB）为运行时唯一真源"}\n' \
+  > "<data_root>/.db_only"
+```
+
+`qcore::paths` 提供 `DB_ONLY_MARKER`、`db_only_marker_path()`、`is_db_only_root()`、`db_only_marker_content(raw_version)` 生成同格式内容。
+
+### 2.2 其它触发方式
+
+`qdata::Store::is_db_only()`（`crates/qdata/src/lib.rs:310`）在以下任一条件成立时为真：
+
+1. 数据根目录不存在；
+2. 数据根下存在 `.db_only` 文件（即 §2.1）；
+3. 分片库目录（`Store::db_dir()`，默认 `.cache/db` 或 `RUSTQUANT_DB`）下存在 `.db_only` 文件；
+4. `manifest.json` 与 `stock/` 目录均不存在（原始清单与核心目录都被删除时自动判定）。
+
+只要原始文件仍在（`manifest.json` 或 `stock/` 任一存在）且没有 `.db_only` 标记，就仍走原有的「原始文件指纹 → 增量同步」行为，不受影响。
+
+### 2.3 数据根识别（qcore）
+
+- `is_data_root(p)`（`crates/qcore/src/paths.rs:63`）：`(manifest.json 是文件 && stock/ 是目录) || is_db_only_root(p)`。
+  因此只有 `.db_only` 的空目录也是合法数据根。
+- `resolve_data_root(explicit)` 与 `find_data_root_up()`：参数 `--data-root`、环境变量 `RUSTQUANT_DATA_ROOT`、工作目录/程序目录向上查找时，
+  指向仅含 `.db_only` 的目录同样返回 `found=true`；`workspace_root()` 与 `default_db_path()` 不受标记影响。
+- `rustquant` CLI 的 `data_root()`（`crates/qcli/src/main.rs:541`）同样接受仅含 `.db_only` 的目录。
+
+## 3. 运行态行为
+
+### 3.1 新鲜度判定（`Db::db_only_fresh`，`crates/qdata/src/db.rs:1160`）
+
+DB-only 下 `is_fresh` / `needs_sync_fast` 不读取任何原始 Parquet，只信任库内 `meta.duckdb`：
+
+| 检查项 | 要求 |
+|---|---|
+| `schema_version` | 等于 `SCHEMA_VERSION`（当前 `"2"`，`db.rs:25`） |
+| `complete` 键 | 全量 `sync()` 成功后才写 `"1"`；`"0"`（同步中/仅部分同步/失败）或其他值**不信任**；**键缺失**仅兼容 t90 之前的旧库（旧库从未写过该键），仍需其余条件全部满足才视为完整 |
+| `raw_version` | 非空，且等于 `Store::manifest_version()` |
+| `synced_at` | 非空 |
+| `shard_sql_fp` | 已登记且覆盖核心数据集的全部非 master 分片（`core_sql_fp_registered_complete`） |
+
+- `Store::manifest_version()`（`crates/qdata/src/lib.rs:281`）回退顺序：`manifest.json` → `sync_state` 首段 → 库内 `meta.raw_version`；三者都缺失才报错。
+- DB-only 下 `data sync` 是幂等 no-op（不扫描原始文件、不改动/删除分片库）；库不存在时报错并提示恢复原始数据或指定正确的 `--db`/`--data-root`。
+- `data-check` 在 DB-only 下输出「读取路径: 分片数据库（DB 自足 · 无原始文件）」，且库缺失/不完整时明确报错，而不是静默回退 Parquet。
+
+### 3.2 只读打开与锁重试
+
+- `Db::open_readonly(dir)`：不创建、不初始化、不持有写锁；`open_fresh_readonly(dir, store)`（`db.rs:2520`）在判定新鲜后返回只读连接。
+- 只读打开带短退避重试 `FRESH_READONLY_RETRY_DELAYS_MS = [150, 300, 450, 700]` ms（`db.rs:958`），
+  被写锁占用时 `open_fresh_readonly` 返回 `None`；桌面端沿用 t89 的 2 秒后台重试提示条。
+
+### 3.3 行情载入与快照（qengine）
+
+`crates/qengine/src/market.rs`：
+
+- 载入顺序不变：二进制快照 → 分片库 → Parquet 直读（`load_impl`）。DB-only 判定 `is_db_only_store(store)`（`:13`）：
+  数据根带 `.db_only`，或 `manifest.json` 与 `stock/` 均缺失（数据根不存在也落入后者）。
+- 快照 key 的数据版本部分 `snapshot_identity(store, db_path, spare_fp)`（`:21`）只依赖分片库自身（`manifest_version()`、
+  `sync_state` 文件或 `Db::read_sync_state(db_path)` 读取的同步指纹，缺失时读 `meta.duckdb`）与备用源指纹 `spare_fingerprint(root)`，
+  **不再依赖已删除原始文件的 mtime/size**：原始数据删除后 key 保持稳定，快照失效（删除/损坏/版本变化）后可重建。
+- DB-only 下第 2 步直接 `Db::open_readonly(&db_path)` + `load_from_db`，不触发从原始 Parquet 的同步，也不回退 Parquet；
+  分片库不可用时返回错误「DB-only 模式：分片库不可用且不回退原始 parquet（…）」。
+- t85 备用日线叠加 `apply_spare_overlay`：`ext_data/spare_daily` 缺失时静默跳过（空操作、不报错）；DB-only 下与普通模式读取规律一致。
+- `MarketData::load_snapshot_or_db`（`:238`，`allow_parquet=false`）用于滚动验证、多因子/可转债、虚拟资金池、桌面端选股/回测等，
+  只从快照/分片库载入，不回退慢速 Parquet 直读。
+
+### 3.4 扩展数据与各页面（qdata::ext / qdesk / qpaper）
+
+- `qdata::ext` 各读取函数 DB 优先、原始 Parquet 回退；DB-only 下不回退原始文件，缺失数据集返回空/缺失占位。
+- `scan_ext_freshness(root)`（`crates/qdata/src/ext.rs:452`）签名不变，内部转调 `scan_ext_freshness_for(&Store::new(root))`（`:457`）；
+  DB 优先：分片库新鲜时直接从分片表聚合（`cb_valuation`/`cb_terms`/`lhb_detail`/`moneyflow`/`northbound`/`attention_pop`）；
+  DB-only 且库缺该数据集时返回占位结果（`latest_date=None`、`note="未采集（分片库无 <dataset> 数据集）"`、`error=None`），不报错；
+  `--db` 显式路径用 `scan_ext_freshness_for(store)`。
+- 数据管理页「扩展数据源新鲜度」卡片仍调用 `scan_ext_freshness(&root)`，字段与文案兼容；交易日判断 `is_trading_day` 用 `Store::read_calendar()`。
+- 夸克网盘卡片（`crates/qdesk/src/pages/quark.rs:630`）：`manifest.json` 缺失时从分片库 `sync_state` / `meta`（`sync_fingerprint`）回退版本与同步时间，不再显示误报缺失。
+- 日线新鲜度卡片（`crates/qdesk/src/pages/daily_sync.rs:47`）：本地最新交易日、交易日历改为 DB 优先（`db_local_daily_last`/`db_trade_calendar`/`check_freshness_db_first`），
+  DB-only 下不读原始 `stock/1d`，不误报。
+- kline / calendar / params / 个股详情 / 选股扫描 / 回测：经 `Store::read_*`、`qdata::ext::read_stock_*` 等 DB 优先接口取数；
+  qdesk 源码不再用 `Store::has()` 或 `root.join(...).exists()` 判断原始数据是否可用。
+- qpaper：`ExtData::load` 经 `qdata::ext`（`read_fin_quarterly`/`cap_years`/`read_cap_year`/`chip_years`/`read_chip_year`/`read_cb_daily`）DB 优先；
+  `screen` 的 `lowvol`/`cb_low` 等经 `MarketData::load_snapshot_or_db` 与 DB 优先扩展数据运行。
+
+## 4. 实测结果
+
+### 4.1 编译与单测
+
+基线 `9221c18` 上：
+
+```
+cargo test --release -p qdata -p qcore -p qengine -p qdesk -p qpaper -p qcli
+→ 139 passed; 0 failed; 1 ignored
+```
+
+（captain 在合并分支 `feat/db-only-merge` 实测；本机工具链为 WSL 原生 cargo 1.101.0 + `_scratch` sysroot。）
+
+### 4.2 DB-only 沙箱（仅 `.db_only` 空目录 + 真实 92G 分片库）
+
+captain 在 `9221c18` 上的运行记录：
+
+- `data-check` **EXIT=0**：读取路径「分片数据库（DB 自足 · 无原始文件）」；
+  - 日线 2026：1,333,552 行；证券主表 5,963；ST 2,843；涨跌停 1,333,096；市值 1,320,589；
+  - 指数 `000300.SH` 5,340 天；分片 1,699 个 / 93,279.9 MB / 已同步。
+- 以下命令全部 `rc=0`：
+  - `data ext`（扩展数据源新鲜度，DB 优先聚合）
+  - `screen lowvol`
+  - `backtest lowvol`（2026H1，收益 -16.06%）
+  - `multifactor B_all5`（2025-01..2026-06，收益 +7.34%）
+  - `cb` 低价轮动（+8.36%）
+
+> 独立验证（t4，verifier）见 `docs/verify-t93.md`；该报告由 verifier 独立产出，最终数值以该文件为准。
+> 上述 4.1/4.2 为 captain 在合并基线 `9221c18` 上的实测记录。
+
+## 5. 仍需原始文件的场景
+
+| 场景 | 为什么仍需原始文件 |
+|---|---|
+| 增量 `data sync`（`rustquant data sync`） | 扫描原始 Parquet 计算 (size, mtime) 指纹与 `core_source_sig` 并入库；DB-only 下为 no-op，不会产生新数据 |
+| 扩展数据采集 `qupstream ext`（`--what cb/lhb/moneyflow/north/attention/...`） | 采集结果写入 `<data_root>/ext_data/*.parquet`；DB-only 只读运行态不含采集 |
+| 夸克网盘自动更新（`qupstream sync-datahub`） | 下载/替换原始目录文件并写 `manifest.json`；随后触发 `data sync` 把新数据同步进分片库 |
+| 腾讯备用日线（t85 日线卡片） | 拉取后写 `<data_root>/ext_data/spare_daily/daily_YYYYMMDD.parquet` 与 `_meta.json` |
+| 新增/更新原始数据后重建分片库 | 需恢复原始文件后运行 `data sync`（全量 `sync` 成功才写 `complete=1`） |
+| 非 DB-only 模式下的新鲜度校验与回退读取 | 原始文件存在时仍按 `manifest.json`/`core_source_sig` 判新鲜，过期/被锁时回退 Parquet（同 t89 清单） |
+
+DB-only 模式下二进制快照失效后的重建**不再**依赖原始文件：快照 key 只依赖分片库与备用源指纹，直接从分片库重建（t91）。
+
+## 6. 归档/删除原始数据的建议步骤与回滚
+
+### 6.1 建议步骤
+
+1. **先备份**：
+   - 保留原始 `行情/quant_data_v2`（或整体归档到备份盘/冷存储）；
+   - 给真实分片库（默认 `<workspace>/.cache/db`，约 92 GB）做完整副本，例如 `cp -a .cache/db .cache/db.bak-YYYYMMDD`，或至少确认可整体拷贝恢复。
+2. **确认分片库完整**（原始文件仍在时）：运行 `rustquant data-check` 与 `rustquant data sync`（如需要），确认核心数据集已同步、
+   分片库 meta 中 `complete=1`、`shard_sql_fp` 覆盖核心分片；记录 `data-check` 行数基线。
+3. **放标记**：在数据根写入 `<data_root>/.db_only`（§2.1）。此时原始文件仍在也可先放标记——标记优先，运行时立即走 DB-only 判定。
+4. **验证 DB-only**：用只含 `.db_only` 的空目录（`RUSTQUANT_DATA_ROOT=<空标记目录>`）+ `RUSTQUANT_DB=<库副本>` 先跑一遍：
+   - `rustquant data-check`（应 EXIT=0，读取路径显示「分片数据库（DB 自足 · 无原始文件）」）；
+   - `rustquant data ext`、`rustquant screen --strategy lowvol`、`rustquant backtest --strategy lowvol --start 2026-01-01 --end 2026-06-30`；
+   - `rustquant multifactor --start 2025-01-01 --end 2026-06-30`、`rustquant cb --start 2018-01-04 --end 2026-06-30`；
+   - `rustquant paper list`（及虚拟资金池运行）与桌面端数据管理/复盘/个股详情页。
+   确认输出与步骤 2 基线一致后再动真实原始目录。
+5. **归档/删除原始数据**：确认无误后归档（推荐）或删除原始 Parquet；只保留 `<data_root>/.db_only`（`manifest.json` 可一并归档，
+   夸克卡片与 `manifest_version` 会从库内回退）。
+
+### 6.2 回滚
+
+- **原始数据仍在/已归档**：删除 `<data_root>/.db_only` 并恢复原始文件（`manifest.json`、`stock/`、`reference/`、`index/`、`ext_data/` 等）即回到普通模式；
+  分片库无需重建，`data-check` 会重新按原始文件指纹判新鲜（如源文件变化则运行 `rustquant data sync` 增量同步）。
+- **原始数据已删除**：仅删除 `.db_only` 不够——`manifest.json` 与 `stock/` 均缺失时仍会自动判定 DB-only。
+  需从备份恢复原始数据后再删除标记；或直接保留 DB-only 运行。
+- **分片库损坏/误删**：用步骤 1 的完整副本恢复 `<workspace>/.cache/db`（或 `RUSTQUANT_DB` 指向的目录）；库与原始文件相互独立，可分别恢复。
+
+## 7. 代码索引
+
+| 位置 | 内容 |
+|---|---|
+| `crates/qcore/src/paths.rs:18-64` | `.db_only` 标记常量/路径/判定/内容生成，`is_data_root` 接受标记目录 |
+| `crates/qcore/src/paths.rs:120` | `resolve_data_root`（参数/环境变量/向上查找均接受标记目录） |
+| `crates/qdata/src/lib.rs:281` | `Store::manifest_version`（manifest → sync_state → meta.raw_version） |
+| `crates/qdata/src/lib.rs:310` | `Store::is_db_only` |
+| `crates/qdata/src/db.rs:25` | `SCHEMA_VERSION = "2"` |
+| `crates/qdata/src/db.rs:958` | `FRESH_READONLY_RETRY_DELAYS_MS = [150, 300, 450, 700]` |
+| `crates/qdata/src/db.rs:1124` | `needs_sync_fast`（DB-only 转 `db_only_fresh`） |
+| `crates/qdata/src/db.rs:1160` | `db_only_fresh`（meta 信任条件 + `complete` 键语义） |
+| `crates/qdata/src/db.rs:2520` | `open_fresh_readonly`（只读打开 + 锁重试 + `is_fresh`） |
+| `crates/qdata/src/ext.rs:452/457` | `scan_ext_freshness` / `scan_ext_freshness_for`（DB 优先，DB-only 缺失占位） |
+| `crates/qengine/src/market.rs:13/21` | `is_db_only_store` / `snapshot_identity` |
+| `crates/qengine/src/market.rs:238/247` | `load_snapshot_or_db` / `load_impl`（快照 → DB → Parquet；DB-only 不回退） |
+| `crates/qdesk/src/pages/quark.rs:630` | 本地数据版本/时间：manifest 缺失时回退分片库 `sync_state`/`meta` |
+| `crates/qdesk/src/pages/daily_sync.rs:47` | 日线新鲜度检查 DB 优先 |
+| `crates/qcli/src/main.rs:541/579` | CLI 数据根接受 `.db_only`；`data-check` DB 自足模式输出与报错 |
+| `crates/qdesk/src/params.rs:505` | `ensure_data`（滚动验证等使用 `load_snapshot_or_db`，不回退 Parquet） |
