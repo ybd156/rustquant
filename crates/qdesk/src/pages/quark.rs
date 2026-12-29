@@ -627,22 +627,40 @@ impl QuarkState {
         });
     }
 
-    /// 读取 `<root>/manifest.json` 的版本号与生成时间（按文件 mtime 缓存，避免每帧解析大 JSON）。
+    /// 读取本地数据版本号与生成时间：优先 `<root>/manifest.json`；DB-only（manifest 已删除）时
+    /// 回退分片库 `sync_state` / `meta`（`raw_version|core_sig|synced_at`），不再误报缺失。
+    /// 按 manifest（或 sync_state / meta.duckdb）mtime 缓存，避免每帧解析大 JSON / 打开 DuckDB。
     fn refresh_local_manifest(&mut self, root: &Path) {
         let path = root.join("manifest.json");
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let manifest_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let path_text = path.to_string_lossy().into_owned();
+        let store = qdata::Store::new(root.to_path_buf());
+        let db_dir = store.db_dir();
+        let db_mtime = std::fs::metadata(db_dir.join("sync_state"))
+            .and_then(|m| m.modified())
+            .ok()
+            .or_else(|| {
+                std::fs::metadata(db_dir.join("meta.duckdb"))
+                    .and_then(|m| m.modified())
+                    .ok()
+            });
+        let cache_key = if manifest_mtime.is_some() {
+            path_text.clone()
+        } else {
+            format!("db:{}", db_dir.display())
+        };
+        let mtime = manifest_mtime.or(db_mtime);
         if mtime.is_none() {
-            self.local_manifest_path = path_text;
+            self.local_manifest_path = cache_key;
             self.local_manifest_mtime = None;
             self.local_manifest_version.clear();
             self.local_manifest_built_at.clear();
             return;
         }
-        if self.local_manifest_path == path_text && self.local_manifest_mtime == mtime {
+        if self.local_manifest_path == cache_key && self.local_manifest_mtime == mtime {
             return;
         }
-        self.local_manifest_path = path_text;
+        self.local_manifest_path = cache_key;
         self.local_manifest_mtime = mtime;
         self.local_manifest_version.clear();
         self.local_manifest_built_at.clear();
@@ -658,6 +676,14 @@ impl QuarkState {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+            }
+        }
+        // manifest.json 缺失（DB-only）或解析失败：从分片库 sync_state / meta 回退版本与同步时间。
+        if self.local_manifest_version.is_empty() {
+            let (ver, at) = manifest_fallback_from_db_dir(&db_dir);
+            self.local_manifest_version = ver;
+            if self.local_manifest_built_at.is_empty() {
+                self.local_manifest_built_at = at;
             }
         }
     }
@@ -692,6 +718,25 @@ impl QuarkState {
 }
 
 static QUARK: OnceLock<Mutex<QuarkState>> = OnceLock::new();
+
+/// manifest.json 缺失时的 DB 回退：从分片库目录读取 `sync_state`
+/// （`raw_version|core_sig|synced_at`），文件缺失时只读打开 `meta.duckdb` 取 `sync_fingerprint`。
+/// 返回 `(版本号, 生成/同步时间)`；库未建立时返回空串（界面显示 "-"，不 panic）。
+fn manifest_fallback_from_db_dir(db_dir: &Path) -> (String, String) {
+    let state = qdata::db::Db::read_sync_state(db_dir).or_else(|| {
+        qdata::db::Db::open_readonly(db_dir)
+            .ok()
+            .and_then(|db| db.sync_fingerprint())
+    });
+    let Some(s) = state else {
+        return (String::new(), String::new());
+    };
+    let mut it = s.split('|');
+    let version = it.next().unwrap_or("").trim().to_string();
+    let _core_sig = it.next();
+    let built_at = it.next().unwrap_or("").trim().to_string();
+    (version, built_at)
+}
 
 fn state() -> &'static Mutex<QuarkState> {
     QUARK.get().expect("quark state not started")
@@ -1321,5 +1366,39 @@ mod tests {
         assert!(lag_message(Some(behind), None).is_none());
         let bad = status("not-a-date", "v");
         assert!(lag_message(Some(behind), Some(&bad)).is_none());
+    }
+
+    #[test]
+    fn manifest_fallback_reads_db_sync_state_when_manifest_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rq_quark_dbonly_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 空库目录：返回空串（不报错、不 panic）
+        assert_eq!(manifest_fallback_from_db_dir(&dir), (String::new(), String::new()));
+        // 仅有 .db_only 标记的数据根 + sync_state：版本/时间从库状态回退
+        std::fs::write(
+            qcore::paths::db_only_marker_path(&dir),
+            qcore::paths::db_only_marker_content(Some("v2.20261229.180000")),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sync_state"),
+            "v2.20261229.180000|abc123|2026-12-29T18:10:00+08:00\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_fallback_from_db_dir(&dir),
+            (
+                "v2.20261229.180000".to_string(),
+                "2026-12-29T18:10:00+08:00".to_string()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

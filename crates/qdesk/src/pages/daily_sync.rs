@@ -26,6 +26,85 @@ use qrealtime::{HttpClient, HttpConfig};
 use super::kv;
 use crate::theme::*;
 
+// ==================== DB 优先的新鲜度检查 ====================
+
+/// DB 优先的本地日线最新交易日：从分片库 `daily` 分片取最近两年窗口的 `max(date)`。
+/// 库未建立/无日线分片/读取失败时返回 `None`（调用方回退 qrealtime 的原始 parquet 结果）。
+fn db_local_daily_last(root: &Path) -> Option<String> {
+    let store = qdata::Store::new(root.to_path_buf());
+    let db_path = store.db_dir();
+    let db = qdata::db::Db::open_readonly(&db_path).ok()?;
+    if !db.has_dataset("daily") {
+        return None;
+    }
+    let today = qcore::parse_date(&super::quark::today_str())?;
+    // 回看两年窗口（覆盖周末/长假/数据略滞后）；daily_range 按 date BETWEEN 过滤，开销很小。
+    let d = db.daily_range(today - 730, today + 2).ok()?;
+    let last = d.date.iter().copied().max()?;
+    Some(qcore::format_date(last))
+}
+
+/// 交易日历 DB 优先（`Store::read_calendar`：分片库 `calendar` → 原始 parquet），
+/// 转成 `qrealtime::TradeDay`（只保留交易日，`is_open=true`）。
+fn db_trade_calendar(root: &Path) -> Option<Vec<qrealtime::TradeDay>> {
+    let store = qdata::Store::new(root.to_path_buf());
+    let days = store.read_calendar().ok()?;
+    if days.is_empty() {
+        return None;
+    }
+    Some(
+        days.into_iter()
+            .map(|d| qrealtime::TradeDay {
+                date: qcore::format_date(d),
+                is_open: true,
+                ..Default::default()
+            })
+            .collect(),
+    )
+}
+
+/// 日线新鲜度检查（DB 优先）：本地最新交易日与交易日历先取分片库，库不可用时保留
+/// `qrealtime::daily::check_freshness` 的原始 parquet 口径；DB-only 下不再误报
+/// 「未找到本地 stock/1d 日线」/「读取交易日历失败」。
+fn check_freshness_db_first(root: &Path, now_ts: i64) -> DailyFreshness {
+    let mut f = check_freshness(root, now_ts);
+    let local_db = db_local_daily_last(root);
+    let cal_db = db_trade_calendar(root);
+    if local_db.is_none() && cal_db.is_none() {
+        return f;
+    }
+    if let Some(local) = &local_db {
+        f.local_last_date = Some(local.clone());
+    }
+    let local_ref = f.local_last_date.clone();
+    if let Some(cal) = cal_db.as_deref() {
+        let (expected, lag, state) =
+            qrealtime::daily::freshness_from(local_ref.as_deref(), cal, now_ts);
+        f.expected_last_date = expected;
+        f.lag_trading_days = lag;
+        f.state = state;
+        f.note = match state {
+            FreshnessState::Fresh => "本地日线已包含预期最新交易日".into(),
+            FreshnessState::Lag => {
+                format!("本地日线落后 {lag} 个交易日，可一键补齐（腾讯快照/K线）")
+            }
+            FreshnessState::Unknown => {
+                if f.local_last_date.is_none() {
+                    "分片库与原始 stock/1d 均未找到日线".into()
+                } else {
+                    "缺少交易日历或当前日期不在日历范围内".into()
+                }
+            }
+        };
+    } else if local_db.is_some()
+        && f.state == FreshnessState::Unknown
+        && f.note.contains("stock/1d")
+    {
+        f.note = "分片库有日线，但交易日历不可用，无法判断是否最新".into();
+    }
+    f
+}
+
 /// 界面日志保留的最大行数。
 const LOG_MAX: usize = 200;
 /// 自动检查间隔（秒）。
@@ -233,7 +312,7 @@ impl DailySyncState {
         self.scan_busy = true;
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let f = check_freshness(&root, qrealtime::time::now_unix());
+            let f = check_freshness_db_first(&root, qrealtime::time::now_unix());
             let _ = tx.send(Msg::Freshness(f));
             ctx.request_repaint();
         });
