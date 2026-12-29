@@ -1,0 +1,6 @@
+已创建资金池 pool-001（etf3-t93）
+  策略 etf3(lookback=60, top=3, rebalance=250, 股票池=全市场(all), 最小日均成交额=0万, 含ST, 佣金0.0003/最低5元/印花税0/过户费0/滑点5bp)
+  初始资金 1000000.00 | 起始 2020-01-02 | 状态 运行中
+  账本数据库: /root/workspaces/量化学习/rustquant-t93/backtest_results/t93/paper_dbonly/paper.duckdb
+下一步: rustquant paper run --pool pool-001
+EXIT=0

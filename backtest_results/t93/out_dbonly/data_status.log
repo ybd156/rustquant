@@ -1,0 +1,44 @@
+分片库目录: /root/workspaces/量化学习/rustquant-t93/backtest_results/t93/tmpdb/db
+分片文件 1699 个 | 库大小 93279.9 MB | 最大分片 99.8 MB（上限 100 MB）
+schema v2 | 原始数据版本 v2.20261228.180438 | 上次同步时间戳 1798510547
+源文件 2624 个，未同步变更 0 个 → 已最新
+  adj                   58526 行
+  attention_hot           100 行
+  attention_pop           100 行
+  bse_code_map            337 行
+  calendar               9040 行
+  cb_adjust_logs          149 行
+  cb_daily             805203 行
+  cb_terms               1074 行
+  cb_valuation         805203 行
+  chip                9766842 行
+  daily              14438909 行
+  etf_daily            115726 行
+  fin_quarterly        415907 行
+  gaps                    984 行
+  index_1m            4766016 行
+  index_daily           42364 行
+  lhb_detail           206611 行
+  lhb_org               89955 行
+  lhb_seat            2039754 行
+  limits             14357176 行
+  master                 5963 行
+  moneyflow           1460872 行
+  mv                 14240590 行
+  name_history           9611 行
+  news_announcements    4249185 行
+  news_cctv             31793 行
+  news_flash          7328350 行
+  news_headlines      2512049 行
+  northbound             5160 行
+  northbound_hold        3953 行
+  share_capital        394914 行
+  share_unlock        5372532 行
+  shareholder_trades     356093 行
+  st                     2843 行
+  stock_1m         3523970006 行
+  suspensions             228 行
+  sw_member_2014         6175 行
+  sw_member_2021         7766 行
+  symbols               12059 行
+EXIT=0

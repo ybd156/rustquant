@@ -1,0 +1,6 @@
+已创建资金池 pool-003（cblow-t93）
+  策略 cb_low(lookback=250, top=10, rebalance=10, 股票池=全市场(main), 最小日均成交额=5000万, 佣金0.0003/最低5元/印花税0.0005/过户费0.00001/滑点5bp)
+  初始资金 1000000.00 | 起始 2024-01-02 | 状态 运行中
+  账本数据库: /root/workspaces/量化学习/rustquant-t93/backtest_results/t93/paper_normal/paper.duckdb
+下一步: rustquant paper run --pool pool-003
+EXIT=0
