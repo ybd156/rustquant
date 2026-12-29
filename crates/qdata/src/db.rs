@@ -938,6 +938,44 @@ fn open_with_retry_delays<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -
     }
 }
 
+/// 同 [`open_with_retry_delays`]，但重试过程静默（不向 stderr 打印），用于高频只读读取路径。
+fn open_with_retry_delays_quiet<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut retries = 0usize;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_lock_err(&e) && retries < delays.len() => {
+                let ms = delays[retries];
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 只读读取路径（`open_fresh_readonly`）遇短暂写锁占用时的退避表：总等待 1.6s。
+const FRESH_READONLY_RETRY_DELAYS_MS: [u64; 4] = [150, 300, 450, 700];
+
+/// 把数据库返回的日期文本规整为 `YYYY-MM-DD`（兼容 `YYYY-MM-DD...` 与 `YYYYMMDD`）。
+fn norm_date_key(s: &str) -> Option<String> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+    {
+        return Some(s[..10].to_string());
+    }
+    if b.len() == 8 && b.iter().all(|c| c.is_ascii_digit()) {
+        return Some(format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..8]));
+    }
+    None
+}
+
 fn count_rows(path: &Path) -> Result<i64> {
     let conn = open_ro(path)?;
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM data", [], |r| r.get(0))?;
@@ -1084,6 +1122,10 @@ impl Db {
 
     /// 快速判断核心库是否需要同步：只比较库内记录的版本与 manifest 版本，不扫描源文件。
     pub fn needs_sync_fast(&self, store: &Store) -> bool {
+        // DB 自足模式（无原始文件）：没有可同步的源文件，库内 meta 完整即视为最新。
+        if store.is_db_only() {
+            return !self.db_only_fresh(store);
+        }
         if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
             return true;
         }
@@ -1105,6 +1147,62 @@ impl Db {
         }
         // 核心数据集的 shard_sql 模板指纹变化（分片 SQL 修正）也要触发一次同步重建
         self.core_sql_fp_changed(store)
+    }
+
+    /// DB 自足模式的新鲜度判定：完全不读取原始 Parquet，只信任库内 meta：
+    /// - `schema_version == SCHEMA_VERSION`；
+    /// - 完整同步标记 `complete == "1"`（仅全量 `sync` 成功后才写入）；
+    /// - `raw_version` 非空且与 `Store::manifest_version()`（manifest.json → sync_state → 库内 meta）一致；
+    /// - `synced_at` 非空；
+    /// - `shard_sql_fp` 已登记且覆盖核心数据集的全部非 master 分片。
+    fn db_only_fresh(&self, store: &Store) -> bool {
+        if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
+            return false;
+        }
+        if self.get_meta("complete").ok().flatten().as_deref() != Some("1") {
+            return false;
+        }
+        let raw = match self.get_meta("raw_version").ok().flatten() {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => return false,
+        };
+        match store.manifest_version() {
+            Ok(cur) if cur == raw => {}
+            _ => return false,
+        }
+        match self.get_meta("synced_at").ok().flatten() {
+            Some(v) if !v.trim().is_empty() => {}
+            _ => return false,
+        }
+        self.core_sql_fp_registered_complete()
+    }
+
+    /// DB 自足模式下检查 `shard_sql_fp` 已登记：至少一条记录，且核心数据集（除不生成分片 SQL 的
+    /// `master`）中每个已存在的分片都有登记的 SQL 指纹。旧库缺表/缺行返回 false。
+    fn core_sql_fp_registered_complete(&self) -> bool {
+        let n: i64 = match self
+            .meta
+            .query_row("SELECT COUNT(*) FROM shard_sql_fp", [], |r| r.get(0))
+        {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n <= 0 {
+            return false;
+        }
+        let core_list = CORE_DATASETS
+            .iter()
+            .map(|d| format!("'{}'", d))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT logical FROM shards WHERE dataset IN ({core_list}) AND dataset <> 'master') s \
+             WHERE NOT EXISTS (SELECT 1 FROM shard_sql_fp f WHERE f.logical = s.logical)"
+        );
+        match self.meta.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+            Ok(missing) => missing == 0,
+            Err(_) => false,
+        }
     }
 
     /// 核心数据集的 `shard_sql` 模板指纹是否与已登记的不同。
@@ -1236,6 +1334,16 @@ impl Db {
         mut progress: impl FnMut(&str),
     ) -> Result<SyncReport> {
         let t0 = std::time::Instant::now();
+        // DB 自足模式没有原始文件可读：不改动分片库（否则会把现有分片误判为「已消失」而删除）。
+        if store.is_db_only() {
+            bail!(
+                "数据根处于 DB 自足模式（无原始 Parquet，{}），无法从原始文件同步；分片库保持不变",
+                store.root.display()
+            );
+        }
+        // 同步开始先撤销完整标记：全量同步全部成功后才重新写入 complete=1；
+        // 部分数据集同步（sync_datasets）或中途失败均保持非完整状态。
+        self.set_meta("complete", "0")?;
         let allow = |ds: &str| filter.map(|f| f.contains(&ds)).unwrap_or(true);
         let files: Vec<SrcFile> = if filter == Some(CORE_DATASETS) {
             collect_core_source_files(store)
@@ -1245,6 +1353,20 @@ impl Db {
                 .filter(|f| allow(f.ds.name()))
                 .collect()
         };
+        // 安全阀：原始源文件一个都找不到但库里已有分片时拒绝同步，避免把「原始文件缺失/被归档」
+        // 误判成「源文件全部消失」而清空分片库。
+        if files.is_empty() {
+            let existing_shards: i64 = self
+                .meta
+                .query_row("SELECT COUNT(*) FROM shards", [], |r| r.get(0))
+                .unwrap_or(0);
+            if existing_shards > 0 {
+                bail!(
+                    "未找到任何原始源文件（数据根 {} 可能已归档或原始文件缺失），拒绝清空现有分片库",
+                    store.root.display()
+                );
+            }
+        }
 
         let mut groups: BTreeMap<String, Vec<&SrcFile>> = BTreeMap::new();
         for f in &files {
@@ -1422,6 +1544,10 @@ impl Db {
         self.set_meta("core_sig", &core_sig)?;
         let synced_at = now_secs().to_string();
         self.set_meta("synced_at", &synced_at)?;
+        // 完整同步标记：只有全量 sync（覆盖全部核心 + 扩展数据集）成功后才写。
+        if filter.is_none() {
+            self.set_meta("complete", "1")?;
+        }
         let _ = self.meta.execute_batch("CHECKPOINT;");
         // 独立的轻量状态文件：供快照 key 在不打开 DuckDB 的情况下判断数据版本是否变化。
         let raw_ver = self
@@ -1459,7 +1585,10 @@ impl Db {
 
     fn status_impl(&self, store: &Store, filter: Option<&[&str]>) -> Result<DbStatus> {
         let allow = |ds: &str| filter.map(|f| f.contains(&ds)).unwrap_or(true);
-        let files: Vec<SrcFile> = if filter == Some(CORE_DATASETS) {
+        let db_only = store.is_db_only();
+        let files: Vec<SrcFile> = if db_only {
+            Vec::new()
+        } else if filter == Some(CORE_DATASETS) {
             collect_core_source_files(store)
         } else {
             collect_source_files(store)
@@ -1485,13 +1614,20 @@ impl Db {
                 }
             }
         }
-        let current: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let removed = known.keys().filter(|p| !current.contains(p.as_str())).count();
-        let changed = files
-            .iter()
-            .filter(|f| known.get(&f.rel) != Some(&(f.size, f.mtime)))
-            .count()
-            + removed;
+        let (changed, total_files, synced) = if db_only {
+            // DB 自足模式没有原始文件可扫描：以库内 meta / 分片登记判定是否最新。
+            let total = known.len();
+            (0usize, total, self.is_fresh(store))
+        } else {
+            let current: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+            let removed = known.keys().filter(|p| !current.contains(p.as_str())).count();
+            let changed = files
+                .iter()
+                .filter(|f| known.get(&f.rel) != Some(&(f.size, f.mtime)))
+                .count()
+                + removed;
+            (changed, files.len(), changed == 0)
+        };
 
         let (shard_files, bytes, max_shard) = self.dir_stats();
 
@@ -1529,9 +1665,9 @@ impl Db {
             shard_files,
             max_shard_bytes: max_shard,
             schema_version: self.get_meta("schema_version")?,
-            synced: changed == 0,
+            synced,
             changed_files: changed,
-            total_files: files.len(),
+            total_files,
             raw_version: self.get_meta("raw_version")?,
             synced_at: self.get_meta("synced_at")?,
             rows,
@@ -1962,6 +2098,147 @@ impl Db {
         Ok(out)
     }
 
+    /// 按日期列聚合某数据集全部分片：返回 `(YYYY-MM-DD -> 行数, 成功读取分片数, 错误列表)`。
+    /// 列名大小写不敏感；`require_non_null` 给定时只统计该列非空的行。
+    /// 供扩展数据新鲜度（`qdata::ext::scan_ext_freshness`）在 DB 自足模式下读取，不触碰原始 Parquet。
+    pub fn dataset_date_tally(
+        &self,
+        dataset: &str,
+        date_col: &str,
+        require_non_null: Option<&str>,
+    ) -> Result<(BTreeMap<String, u64>, usize, Vec<String>)> {
+        let mut out: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ok = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for (_logical, part, _key) in self.shard_parts(dataset)? {
+            let path = self.dir.join(format!("{part}.duckdb"));
+            let conn = match open_ro(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    errs.push(format!("{part}: {e:#}"));
+                    continue;
+                }
+            };
+            let cols: Vec<String> = {
+                let mut stmt = match conn.prepare("SELECT name FROM pragma_table_info('data')") {
+                    Ok(s) => s,
+                    Err(e) => {
+                        errs.push(format!("{part}: {e}"));
+                        continue;
+                    }
+                };
+                let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errs.push(format!("{part}: {e}"));
+                        continue;
+                    }
+                };
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            let find_col = |name: &str| -> Option<String> {
+                cols.iter()
+                    .find(|c| c.eq_ignore_ascii_case(name))
+                    .cloned()
+            };
+            let Some(dcol) = find_col(date_col) else {
+                errs.push(format!("{part}: 缺少日期列 {date_col}"));
+                continue;
+            };
+            let rcol = match require_non_null {
+                Some(rc) => match find_col(rc) {
+                    Some(c) => Some(c),
+                    None => {
+                        errs.push(format!("{part}: 缺少过滤列 {rc}"));
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let mut sql = format!(
+                "SELECT CAST({} AS VARCHAR) AS d, COUNT(*)::BIGINT FROM data WHERE {} IS NOT NULL",
+                q(&dcol),
+                q(&dcol)
+            );
+            if let Some(rc) = &rcol {
+                sql.push_str(&format!(" AND {} IS NOT NULL", q(rc)));
+            }
+            sql.push_str(" GROUP BY 1");
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    errs.push(format!("{part}: {e}"));
+                    continue;
+                }
+            };
+            let rows = match stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    errs.push(format!("{part}: {e}"));
+                    continue;
+                }
+            };
+            let mut part_ok = true;
+            for r in rows {
+                match r {
+                    Ok((Some(d), n)) => {
+                        if let Some(key) = norm_date_key(&d) {
+                            *out.entry(key).or_insert(0) += n.max(0) as u64;
+                        }
+                    }
+                    Ok((None, _)) => {}
+                    Err(e) => {
+                        errs.push(format!("{part}: {e}"));
+                        part_ok = false;
+                        break;
+                    }
+                }
+            }
+            if part_ok {
+                ok += 1;
+            }
+        }
+        Ok((out, ok, errs))
+    }
+
+    /// 某数据集全部分片登记的行数合计（`shards.row_count`）。
+    pub fn dataset_rows(&self, dataset: &str) -> i64 {
+        self.meta
+            .query_row(
+                "SELECT COALESCE(SUM(row_count), 0) FROM shards WHERE dataset = ?",
+                [dataset],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+    }
+
+    /// 某数据集在 `source_files` 中登记的源文件数（用于 ext 新鲜度的 `files` 字段）。
+    pub fn dataset_source_files(&self, dataset: &str) -> usize {
+        self.meta
+            .query_row(
+                "SELECT COUNT(*) FROM source_files WHERE dataset = ?",
+                [dataset],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    /// 某数据集的分片数。
+    pub fn dataset_shards(&self, dataset: &str) -> usize {
+        self.meta
+            .query_row(
+                "SELECT COUNT(DISTINCT logical) FROM shards WHERE dataset = ?",
+                [dataset],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
     // -----------------------------------------------------------------------
     // 查询接口
     // -----------------------------------------------------------------------
@@ -2197,17 +2474,45 @@ impl Db {
             .filter(|s| !s.is_empty())
     }
 
-    /// 只读打开分片库，并确认它与当前原始数据一致（schema 版本、manifest 版本、核心源指纹、
-    /// 分片 SQL 指纹全部吻合）。不一致 / 库不存在 / 被写锁占用时返回 `None`，调用方回退原始 Parquet。
-    ///
-    /// 注意：这里只尝试一次、不做锁竞争退避重试，避免同步进行中把每个读取调用都拖慢 1.6s。
-    pub fn open_fresh_readonly(dir: &Path, store: &Store) -> Option<Db> {
+    /// 只读读取分片库 `meta` 表中的单个键（库不存在/被写锁占用/表不存在时返回 `None`）。
+    /// 只尝试一次、不做锁重试，适合 `Store::manifest_version` 这类轻量回退。
+    pub fn read_meta(dir: &Path, key: &str) -> Option<String> {
         let meta_path = dir.join(META_FILE);
         if !meta_path.is_file() {
             return None;
         }
         let cfg = Config::default().access_mode(AccessMode::ReadOnly).ok()?;
         let conn = Connection::open_with_flags(&meta_path, cfg).ok()?;
+        let mut stmt = conn.prepare("SELECT v FROM meta WHERE k = ?").ok()?;
+        let mut rows = stmt.query([key]).ok()?;
+        match rows.next().ok()? {
+            Some(row) => row.get::<_, String>(0).ok(),
+            None => None,
+        }
+    }
+
+    /// 只读读取库内记录的原始数据版本（`meta.raw_version`，非空才返回）。
+    /// 供 `Store::manifest_version` 在 `manifest.json` 与 `sync_state` 都缺失时回退。
+    pub fn read_raw_version(dir: &Path) -> Option<String> {
+        Self::read_meta(dir, "raw_version").filter(|s| !s.trim().is_empty())
+    }
+
+    /// 只读打开分片库，并确认它与当前原始数据一致（schema 版本、manifest 版本、核心源指纹、
+    /// 分片 SQL 指纹全部吻合）。不一致 / 库不存在 / 被写锁占用时返回 `None`，调用方回退原始 Parquet。
+    ///
+    /// 分片库短暂写锁占用（其它进程正在同步）时做有限退避重试（总等待 1.6s），
+    /// 正常无锁路径第一次尝试即成功、不引入额外等待；仍失败时返回 `None`（不 panic）。
+    pub fn open_fresh_readonly(dir: &Path, store: &Store) -> Option<Db> {
+        let meta_path = dir.join(META_FILE);
+        if !meta_path.is_file() {
+            return None;
+        }
+        let conn = open_with_retry_delays_quiet(&FRESH_READONLY_RETRY_DELAYS_MS, || {
+            let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+            Connection::open_with_flags(&meta_path, cfg)
+                .with_context(|| format!("无法只读打开元数据库 {}", meta_path.display()))
+        })
+        .ok()?;
         let db = Db {
             dir: dir.to_path_buf(),
             meta: conn,
@@ -2221,6 +2526,10 @@ impl Db {
 
     /// 库是否与当前原始数据一致（与 `needs_sync_fast` 同口径，只读）。
     pub fn is_fresh(&self, store: &Store) -> bool {
+        // DB 自足模式：原始文件缺失，不读取任何原始 Parquet，只信任库内 meta + 完整同步标记。
+        if store.is_db_only() {
+            return self.db_only_fresh(store);
+        }
         if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
             return false;
         }
@@ -3199,5 +3508,230 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), "{\"manifest_version\": \"v9.9\"}").unwrap();
         assert_eq!(store.manifest_version().unwrap(), "v9.9");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_manifest_version_falls_back_to_db_meta() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("raw_version", "v2.from.db").unwrap();
+        }
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        // manifest.json 与 sync_state 都缺失 → 回退 DB meta.raw_version。
+        assert!(store.is_db_only());
+        assert_eq!(store.manifest_version().unwrap(), "v2.from.db");
+        // sync_state 存在 → 优先于 DB meta。
+        std::fs::write(db_dir.join("sync_state"), "v2.from.sync|sig|1").unwrap();
+        assert_eq!(store.manifest_version().unwrap(), "v2.from.sync");
+        // manifest.json 存在 → 最优先。
+        std::fs::write(root.join("manifest.json"), "{\"manifest_version\": \"v2.from.manifest\"}").unwrap();
+        assert_eq!(store.manifest_version().unwrap(), "v2.from.manifest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_only_fresh_uses_meta_and_complete_marker() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_dbonly_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("raw_version", "v2.20261229.010101").unwrap();
+            db.set_meta("synced_at", "1767000000").unwrap();
+            db.set_meta("complete", "1").unwrap();
+            db.meta
+                .execute_batch(
+                    "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) \
+                     VALUES ('daily__2026','daily__2026','daily','2026',10,100), \
+                            ('calendar','calendar','calendar','',5,50);\
+                     INSERT INTO shard_sql_fp(logical, fp) VALUES ('daily__2026','fp1'), ('calendar','fp2');",
+                )
+                .unwrap();
+        }
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        assert!(store.is_db_only());
+        assert_eq!(store.manifest_version().unwrap(), "v2.20261229.010101");
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(db.is_fresh(&store));
+        assert!(!db.needs_sync_fast(&store));
+        assert!(Db::open_fresh_readonly(&db_dir, &store).is_some());
+        drop(db);
+        // 缺完整同步标记 → 不新鲜，且需要同步。
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("complete", "0").unwrap();
+        }
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(!db.is_fresh(&store));
+        assert!(db.needs_sync_fast(&store));
+        assert!(Db::open_fresh_readonly(&db_dir, &store).is_none());
+        drop(db);
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("complete", "1").unwrap();
+            db.meta
+                .execute_batch("DELETE FROM shard_sql_fp WHERE logical = 'calendar';")
+                .unwrap();
+        }
+        // 核心分片缺 shard_sql_fp 登记 → 不新鲜。
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(!db.is_fresh(&store));
+        drop(db);
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.meta
+                .execute_batch("INSERT INTO shard_sql_fp(logical, fp) VALUES ('calendar','fp2');")
+                .unwrap();
+        }
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(db.is_fresh(&store));
+        drop(db);
+        // manifest.json 与库内 raw_version 不一致 → 不新鲜（.db_only 标记仍在，仍走 DB 自足判定）。
+        std::fs::write(root.join("manifest.json"), "{\"manifest_version\": \"v9\"}").unwrap();
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(!db.is_fresh(&store));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_only_sync_is_noop_and_keeps_shards() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_noop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("raw_version", "v2.keep").unwrap();
+            db.meta
+                .execute_batch(
+                    "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) \
+                     VALUES ('daily__2026','daily__2026','daily','2026',10,100);",
+                )
+                .unwrap();
+            // DB 自足模式没有原始文件：sync 报错且不得把现有分片当作「已消失」删除。
+            let err = db.sync(&store, |_| {}).unwrap_err().to_string();
+            assert!(err.contains("DB 自足模式"), "{err}");
+            let n: i64 = db
+                .meta
+                .query_row("SELECT COUNT(*) FROM shards", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+            let st = db.status(&store).unwrap();
+            assert_eq!(st.total_files, 0);
+            assert_eq!(st.changed_files, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_refuses_to_wipe_shards_when_raw_files_missing() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        // manifest.json 还在（未打 .db_only），但原始文件全部缺失：不得把现有分片当「已消失」删除。
+        std::fs::write(root.join("manifest.json"), "{\"manifest_version\": \"v2.raw\"}").unwrap();
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        assert!(!store.is_db_only());
+        let db = Db::open(&db_dir).unwrap();
+        db.meta
+            .execute_batch(
+                "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) \
+                 VALUES ('daily__2026','daily__2026','daily','2026',10,100);",
+            )
+            .unwrap();
+        let err = db.sync(&store, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("未找到任何原始源文件"), "{err}");
+        let n: i64 = db
+            .meta
+            .query_row("SELECT COUNT(*) FROM shards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_source_change_makes_db_stale_and_partial_sync_not_complete() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(root.join("reference")).unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            "{\"manifest_version\": \"v2.raw.1\"}",
+        )
+        .unwrap();
+        let p = sql_path(&root.join("reference/trade_calendar.parquet"));
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(&format!(
+            "COPY (SELECT DATE '2026-12-25' AS date, true AS is_open) TO '{p}' (FORMAT PARQUET);"
+        ))
+        .unwrap();
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        assert!(!store.is_db_only());
+        let db = Db::open(&db_dir).unwrap();
+        // 只同步核心数据集（部分同步）不得写完整标记。
+        db.sync_datasets(&store, CORE_DATASETS, |_| {}).unwrap();
+        assert_eq!(db.get_meta("complete").unwrap().as_deref(), Some("0"));
+        // 全量 sync 成功后才写 complete=1。
+        db.sync(&store, |_| {}).unwrap();
+        assert_eq!(db.get_meta("complete").unwrap().as_deref(), Some("1"));
+        assert!(db.is_fresh(&store));
+        assert!(!db.needs_sync_fast(&store));
+        // 原始文件变化（大小变化）→ core_source_sig 变化 → stale。
+        con.execute_batch(&format!(
+            "COPY (SELECT DATE '2026-12-25' AS date, true AS is_open \
+             UNION ALL SELECT DATE '2026-12-24', true) TO '{p}' (FORMAT PARQUET);"
+        ))
+        .unwrap();
+        assert!(!db.is_fresh(&store));
+        assert!(db.needs_sync_fast(&store));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_readonly_retry_handles_transient_locks_and_missing_db() {
+        let total: u64 = FRESH_READONLY_RETRY_DELAYS_MS.iter().sum();
+        assert!((1500..=2000).contains(&total), "总退避应约 1.5-2s: {total}");
+        let mut calls = 0;
+        let r: Result<u32> = open_with_retry_delays_quiet(&[0, 0, 0], || {
+            calls += 1;
+            if calls < 3 {
+                Err(anyhow!("Conflicting lock is held"))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(calls, 3);
+        let mut calls2 = 0;
+        let r2: Result<u32> = open_with_retry_delays_quiet(&[0, 0, 0], || {
+            calls2 += 1;
+            Err(anyhow!("Parser Error: syntax error"))
+        });
+        assert!(r2.is_err());
+        assert_eq!(calls2, 1, "非锁错误不重试");
+        // 缺库时 open_fresh_readonly 返回 None（不 panic）。
+        let tmp = std::env::temp_dir().join(format!("rq_t90_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::Store::new(&tmp).with_db_path(tmp.join("db"));
+        assert!(Db::open_fresh_readonly(&tmp.join("db"), &store).is_none());
     }
 }

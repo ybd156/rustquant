@@ -538,7 +538,8 @@ fn opt_or(args: &[String], name: &str, default: &str) -> String {
 fn data_root(args: &[String]) -> Result<PathBuf> {
     let explicit = opt(args, "--data-root");
     let r = qcore::resolve_data_root(explicit.as_deref());
-    if !r.found {
+    // DB 自足模式：数据根下存在 `.db_only` 标记即视为合法数据根（即使 manifest.json/stock/ 已归档）。
+    if !r.found && !r.path.join(".db_only").is_file() {
         return Err(anyhow!(
             "未找到行情数据目录 {}（来源: {}；已搜索: {}）。请用 --data-root 或环境变量 RUSTQUANT_DATA_ROOT 指定 quant_data_v2 目录",
             r.path.display(),
@@ -575,6 +576,14 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(qdata::db::default_db_path);
     let store = Store::new(root).with_db_path(db_path.clone());
+    let db_only = store.is_db_only();
+    if db_only && !qdata::db::exists(&db_path) {
+        return Err(anyhow!(
+            "数据根处于 DB 自足模式（无原始 Parquet，{}），且分片库尚未建立（{}）；请恢复原始数据或指定正确的 --db/--data-root",
+            store.root.display(),
+            db_path.display()
+        ));
+    }
     let ver = store.manifest_version()?;
     println!("manifest_version: {ver}");
     // 读取路径：DB 优先（分片库存在且与原始数据一致），否则回退 Parquet 直读。
@@ -582,7 +591,16 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
     println!(
         "读取路径: {}",
         if fresh_db.is_some() {
-            format!("分片数据库 DB 优先（{}）", db_path.display())
+            if db_only {
+                format!("分片数据库（DB 自足 · 无原始文件）（{}）", db_path.display())
+            } else {
+                format!("分片数据库 DB 优先（{}）", db_path.display())
+            }
+        } else if db_only {
+            format!(
+                "无可用分片库（DB 自足模式：{} 缺失、未完整同步或校验失败；无原始 Parquet 可回退）",
+                db_path.display()
+            )
         } else if qdata::db::exists(&db_path) {
             format!(
                 "Parquet 回退（分片库 {} 过期或元数据不一致，运行 `rustquant data sync` 更新）",
@@ -597,7 +615,11 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
     let years = store.daily_years();
     println!("日线年份: {:?}", years);
     if years.is_empty() {
-        return Err(anyhow!("stock/1d 下没有找到任何年份文件"));
+        return Err(if db_only {
+            anyhow!("分片库中没有可用的日线数据（DB 自足模式，无原始 stock/1d 文件）")
+        } else {
+            anyhow!("stock/1d 下没有找到任何年份文件")
+        });
     }
 
     let cal = store.read_calendar()?;
@@ -692,13 +714,40 @@ fn cmd_data_check(args: &[String]) -> Result<()> {
 fn cmd_data(args: &[String]) -> Result<()> {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
     let root = data_root(args)?;
-    let store = Store::new(root);
     let db_path = opt(args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(qdata::db::default_db_path);
+    let store = Store::new(root).with_db_path(db_path.clone());
     match sub {
         "sync" => {
             println!("分片库目录: {}", db_path.display());
+            if store.is_db_only() {
+                // DB 自足模式没有原始 Parquet：幂等 no-op，不改动/不删除分片库。
+                if !qdata::db::exists(&db_path) {
+                    return Err(anyhow!(
+                        "数据根处于 DB 自足模式（无原始 Parquet，{}），且分片库尚未建立（{}），无法从原始文件构建；请恢复原始数据或指定正确的 --db/--data-root",
+                        store.root.display(),
+                        db_path.display()
+                    ));
+                }
+                let db = qdata::db::Db::open_readonly(&db_path)?;
+                let st = db.status(&store)?;
+                println!(
+                    "数据根处于 DB 自足模式（无原始 Parquet）：无需从原始文件同步，分片库保持不变（幂等 no-op）"
+                );
+                println!(
+                    "分片文件 {} 个 | 库大小 {:.1} MB | schema v{} | 原始数据版本 {} | 上次同步 {}",
+                    st.shard_files,
+                    st.bytes as f64 / 1_048_576.0,
+                    st.schema_version.unwrap_or_default(),
+                    st.raw_version.unwrap_or_else(|| "-".into()),
+                    st.synced_at.unwrap_or_else(|| "-".into())
+                );
+                for (t, n) in &st.rows {
+                    println!("  {t:<16} {n:>10} 行");
+                }
+                return Ok(());
+            }
             let t0 = Instant::now();
             let db = qdata::db::Db::open(&db_path)?;
             let rep = db.sync(&store, |p| println!("  重建 {p}"))?;
@@ -786,8 +835,8 @@ fn cmd_data(args: &[String]) -> Result<()> {
             Ok(())
         }
         "ext" => {
-            let list = qdata::ext::scan_ext_freshness(&store.root);
-            println!("扩展数据源新鲜度（只读 <data-root>/ext_data/*.parquet）");
+            let list = qdata::ext::scan_ext_freshness_for(&store);
+            println!("扩展数据源新鲜度（分片数据库优先，DB 不可用时回退只读 <data-root>/ext_data/*.parquet）");
             println!("数据目录: {}", store.root.display());
             println!(
                 "{:<10} {:<12} {:<12} {:>12} {:>12} {:>6}  {}",
