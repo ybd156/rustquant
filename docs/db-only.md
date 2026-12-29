@@ -9,7 +9,7 @@ t89 把运行时读取路径改成「分片库优先、原始 Parquet 回退」�
 分片库（DuckDB 分片 + `meta.duckdb`）成为**运行时唯一真源**，原始 `行情/quant_data_v2`（`stock/`、`reference/`、`index/`、`ext_data/` 等）
 可以归档或删除，只需在数据根保留一个极小的 `.db_only` 标记文件即可运行数据体检、回测、选股、滚动验证、多因子/可转债、虚拟资金池与桌面端各数据页。
 
-DB-only 是**只读运行态**，不是采集/同步的替代：增量 `data sync`、`qupstream ext` 采集、夸克网盘同步仍面向原始文件（见 §5）。
+DB-only 的常规运行态只读分片库；数据更新时夸克网盘同步可把新增/变化文件暂存到数据根，随后 `data sync` 增量入库并立即清掉暂存文件，目录最终仍只有 `.db_only` 与 `manifest.json`（见 §5）。`qupstream ext` 扩展数据采集仍直接写 `ext_data/*.parquet`。
 
 ## 2. 如何启用
 
@@ -69,13 +69,13 @@ DB-only 下 `is_fresh` / `needs_sync_fast` 不读取任何原始 Parquet，只�
 | 检查项 | 要求 |
 |---|---|
 | `schema_version` | 等于 `SCHEMA_VERSION`（当前 `"2"`，`db.rs:25`） |
-| `complete` 键 | 全量 `sync()` 成功后才写 `"1"`；`"0"`（同步中/仅部分同步/失败）或其他值**不信任**；**键缺失**仅兼容 t90 之前的旧库（旧库从未写过该键），仍需其余条件全部满足才视为完整 |
+| `complete` 键 | 全量 `sync()` 成功后才写 `"1"`；`"0"`（同步中/仅部分同步/失败）或其他值**不信任**；**键缺失**仅兼容 t90 之前的旧库（旧库从未写过该键），仍需其余条件全部满足才视为完整。DB-only 下数据根只暂存本次新到的文件，`open_core_readonly` 与桌面端「同步核心数据」在 DB-only 时统一走全量 `sync()`，成功后恢复 `complete="1"`（避免核心增量把完整库永久判成 stale） |
 | `raw_version` | 非空，且等于 `Store::manifest_version()` |
 | `synced_at` | 非空 |
 | `shard_sql_fp` | 已登记且覆盖核心数据集的全部非 master 分片（`core_sql_fp_registered_complete`） |
 
 - `Store::manifest_version()`（`crates/qdata/src/lib.rs:281`）回退顺序：`manifest.json` → `sync_state` 首段 → 库内 `meta.raw_version`；三者都缺失才报错。
-- DB-only 下 `data sync` 是幂等 no-op（不扫描原始文件、不改动/删除分片库）；库不存在时报错并提示恢复原始数据或指定正确的 `--db`/`--data-root`。
+- DB-only 下 `data sync`：数据根没有任何新到原始文件时拒绝改动并保留分片库（幂等 no-op，库不存在时报错并提示恢复原始数据或指定正确的 `--db`/`--data-root`）；夸克/备用源写回了暂存文件时只增量重建涉及的分片，不删除未出现在磁盘上的旧分片，成功后写 `complete="1"`。
 - `data-check` 在 DB-only 下输出「读取路径: 分片数据库（DB 自足 · 无原始文件）」，且库缺失/不完整时明确报错，而不是静默回退 Parquet。
 
 ### 3.2 只读打开与锁重试
@@ -171,11 +171,11 @@ captain 在 `9221c18` 上的运行记录：
 
 | 场景 | 为什么仍需原始文件 |
 |---|---|
-| 增量 `data sync`（`rustquant data sync`） | 扫描原始 Parquet 计算 (size, mtime) 指纹与 `core_source_sig` 并入库；DB-only 下为 no-op，不会产生新数据 |
+| 增量 `data sync`（`rustquant data sync`） | 正常模式扫描原始 Parquet 计算 (size, mtime) 指纹与 `core_source_sig` 并入库；DB-only 下数据根没有新文件时为 no-op，有夸克/备用源暂存的新文件时增量重建对应分片并恢复 `complete="1"` |
 | 扩展数据采集 `qupstream ext`（`--what cb/lhb/moneyflow/north/attention/...`） | 采集结果写入 `<data_root>/ext_data/*.parquet`；DB-only 只读运行态不含采集 |
-| 夸克网盘自动更新（`qupstream sync-datahub`） | 下载/替换原始目录文件并写 `manifest.json`；随后触发 `data sync` 把新数据同步进分片库 |
+| 夸克网盘自动更新（`qupstream sync-datahub`） | 正常模式下载/替换原始目录文件并写 `manifest.json`；DB-only 下从库内 `source_files` 取已知文件基线（rel 归一化 `quant/` 前缀）只下载新增/变化文件到数据根，随后 `data sync` 增量入库并删除暂存文件，只保留 `.db_only` 与 `manifest.json` |
 | 腾讯备用日线（t85 日线卡片） | 拉取后写 `<data_root>/ext_data/spare_daily/daily_YYYYMMDD.parquet` 与 `_meta.json` |
-| 新增/更新原始数据后重建分片库 | 需恢复原始文件后运行 `data sync`（全量 `sync` 成功才写 `complete=1`） |
+| 新增/更新原始数据后重建分片库 | 正常模式运行 `data sync`；DB-only 下由夸克自动同步暂存新文件后自动触发（DB-only 统一走全量 `sync`，成功才写 `complete=1`） |
 | 非 DB-only 模式下的新鲜度校验与回退读取 | 原始文件存在时仍按 `manifest.json`/`core_source_sig` 判新鲜，过期/被锁时回退 Parquet（同 t89 清单） |
 
 DB-only 模式下二进制快照失效后的重建**不再**依赖原始文件：快照 key 只依赖分片库与备用源指纹，直接从分片库重建（t91）。

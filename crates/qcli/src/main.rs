@@ -721,8 +721,8 @@ fn cmd_data(args: &[String]) -> Result<()> {
     match sub {
         "sync" => {
             println!("分片库目录: {}", db_path.display());
+            let t0 = Instant::now();
             if store.is_db_only() {
-                // DB 自足模式没有原始 Parquet：幂等 no-op，不改动/不删除分片库。
                 if !qdata::db::exists(&db_path) {
                     return Err(anyhow!(
                         "数据根处于 DB 自足模式（无原始 Parquet，{}），且分片库尚未建立（{}），无法从原始文件构建；请恢复原始数据或指定正确的 --db/--data-root",
@@ -730,25 +730,45 @@ fn cmd_data(args: &[String]) -> Result<()> {
                         db_path.display()
                     ));
                 }
-                let db = qdata::db::Db::open_readonly(&db_path)?;
+                let db = qdata::db::Db::open(&db_path)?;
+                // DB 自足模式：夸克/备用源若写回了新的原始 Parquet，则增量入库；否则幂等 no-op。
+                let rep = match db.sync(&store, |p| println!("  重建 {p}")) {
+                    Ok(rep) => rep,
+                    Err(e) if e.to_string().contains("DB 自足模式") => {
+                        let st = db.status(&store)?;
+                        println!(
+                            "数据根处于 DB 自足模式（无原始 Parquet，未发现新到的原始文件）：分片库保持不变（幂等 no-op）"
+                        );
+                        println!(
+                            "分片文件 {} 个 | 库大小 {:.1} MB | schema v{} | 原始数据版本 {} | 上次同步 {}",
+                            st.shard_files,
+                            st.bytes as f64 / 1_048_576.0,
+                            st.schema_version.unwrap_or_default(),
+                            st.raw_version.unwrap_or_else(|| "-".into()),
+                            st.synced_at.unwrap_or_else(|| "-".into())
+                        );
+                        for (t, n) in &st.rows {
+                            println!("  {t:<16} {n:>10} 行");
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                println!(
+                    "DB 自足模式增量入库：扫描到原始文件 {} 个（新写回的原始文件或既有外部语料），变更 {} 个，重建分片 {} 个，用时 {:.2}s，库大小 {:.1} MB",
+                    rep.total_files,
+                    rep.changed_files,
+                    rep.shards_rebuilt,
+                    t0.elapsed().as_secs_f64(),
+                    rep.db_bytes as f64 / 1_048_576.0
+                );
                 let st = db.status(&store)?;
-                println!(
-                    "数据根处于 DB 自足模式（无原始 Parquet）：无需从原始文件同步，分片库保持不变（幂等 no-op）"
-                );
-                println!(
-                    "分片文件 {} 个 | 库大小 {:.1} MB | schema v{} | 原始数据版本 {} | 上次同步 {}",
-                    st.shard_files,
-                    st.bytes as f64 / 1_048_576.0,
-                    st.schema_version.unwrap_or_default(),
-                    st.raw_version.unwrap_or_else(|| "-".into()),
-                    st.synced_at.unwrap_or_else(|| "-".into())
-                );
                 for (t, n) in &st.rows {
                     println!("  {t:<16} {n:>10} 行");
                 }
+                println!("同步完成 ✓");
                 return Ok(());
             }
-            let t0 = Instant::now();
             let db = qdata::db::Db::open(&db_path)?;
             let rep = db.sync(&store, |p| println!("  重建 {p}"))?;
             println!(

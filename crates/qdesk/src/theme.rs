@@ -909,9 +909,13 @@ pub fn setup_style(ctx: &egui::Context) {
     let mut cjk_loaded = false;
     for path in [
         "C:/Windows/Fonts/msyh.ttc",
+        "/mnt/c/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/Deng.ttf",
+        "/mnt/c/Windows/Fonts/Deng.ttf",
         "C:/Windows/Fonts/simhei.ttf",
+        "/mnt/c/Windows/Fonts/simhei.ttf",
         "C:/Windows/Fonts/simsun.ttc",
+        "/mnt/c/Windows/Fonts/simsun.ttc",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             let fd = egui::FontData::from_owned(bytes);
@@ -933,7 +937,10 @@ pub fn setup_style(ctx: &egui::Context) {
 
     // 标题衬线族：宋体（SimSun）优先，缺失时回落到正文中文字体。
     let mut serif_chain: Vec<String> = Vec::new();
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/simsun.ttc") {
+    if let Some(bytes) = ["C:/Windows/Fonts/simsun.ttc", "/mnt/c/Windows/Fonts/simsun.ttc"]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    {
         let fd = egui::FontData::from_owned(bytes);
         fonts.font_data.insert("serif_cjk".to_owned(), Arc::new(fd));
         serif_chain.push("serif_cjk".to_owned());
@@ -948,7 +955,10 @@ pub fn setup_style(ctx: &egui::Context) {
     }
 
     // 等宽数字：Consolas 优先（表格数字对齐），缺失时回落到 egui 内置 Hack。
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/consola.ttf") {
+    if let Some(bytes) = ["C:/Windows/Fonts/consola.ttf", "/mnt/c/Windows/Fonts/consola.ttf"]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    {
         let fd = egui::FontData::from_owned(bytes);
         fonts.font_data.insert("mono_num".to_owned(), Arc::new(fd));
         fonts

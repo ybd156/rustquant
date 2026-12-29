@@ -390,7 +390,10 @@ fn do_db_sync(
         Err(e) => return Err(format!("打开分片库失败: {e:#}")),
     };
     let label = if all { "同步全部数据" } else { "同步核心数据" };
-    let rep_res = if all {
+    // DB 自足模式下原始目录只暂存了本次夸克/备用源新下载的文件，没有可变/缺失的旧文件；
+    // 走全量 `sync` 只重建这些新分片，并会在成功后写入 complete=1（核心同步若走
+    // `sync_datasets(CORE_DATASETS)` 会始终把库判成「未完整同步」→ data-check/回测全部判 stale）。
+    let rep_res = if all || store.is_db_only() {
         db.sync(store, |p| {
             let _ = msg_tx.send(Msg::DbProgress(format!("{label}: {p}")));
             ctx.request_repaint();
@@ -417,8 +420,39 @@ fn do_db_sync(
                 lock_retry_sync: Some(all),
             });
         }
-        Err(e) => return Err(format!("{label}失败: {e:#}")),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if store.is_db_only() && msg.contains("未发现新到的原始文件") {
+                // 夸克同步完成但远端核心文件没有新增/变化（或已全部在库内）：属于正常的已是最新状态。
+                let (core, all_status, shards) = db_refresh_state(&db, store, true)?;
+                return Ok(DbOutcome {
+                    db_path: path,
+                    exists: true,
+                    core: Some(core),
+                    all: all_status,
+                    shards,
+                    message: "DB 自足模式：没有新到的原始文件，分片库已是最新".into(),
+                    elapsed_secs: t0.elapsed().as_secs_f64(),
+                    synced: false,
+                    lock_busy: false,
+                    lock_retry_sync: None,
+                });
+            }
+            return Err(format!("{label}失败: {msg}"));
+        }
     };
+    if store.is_db_only() {
+        // 暂存到原始目录的新文件已入库：立即删除，保持 DB 自足目录干净（仅 .db_only + manifest.json）。
+        for rel in crate::pages::quark::take_staged_downloads() {
+            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+                continue;
+            }
+            let p = store.root.join(&rel);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     let (core, all_status, shards) = db_refresh_state(&db, store, true)?;
     Ok(DbOutcome {
         db_path: path,

@@ -82,6 +82,7 @@ fn run_sync_datahub(args: &[String]) -> u8 {
         prefixes,
         all,
         local_dir: local_dir.unwrap_or_else(sync_datahub::default_local_dir),
+        known_files: Vec::new(),
     };
     let mut progress = |line: &str| {
         let _ = writeln!(std::io::stderr(), "[quark] {line}");

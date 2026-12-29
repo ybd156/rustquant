@@ -105,6 +105,11 @@ fn check_freshness_db_first(root: &Path, now_ts: i64) -> DailyFreshness {
     f
 }
 
+/// 供夸克自动调度使用：本地日线是否落后于预期最新交易日（DB 优先，DB-only 下也准确）。
+pub(crate) fn is_data_lagging(root: &Path) -> bool {
+    check_freshness_db_first(root, qrealtime::time::now_unix()).state == FreshnessState::Lag
+}
+
 /// 界面日志保留的最大行数。
 const LOG_MAX: usize = 200;
 /// 自动检查间隔（秒）。

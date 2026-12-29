@@ -1273,7 +1273,13 @@ impl Db {
         }
         // 2) 需要建库或同步：短暂持写锁（短退避重试），同步完成后立即释放，再只读打开。
         let db = open_with_retry(|| Db::open(dir))?;
-        let r = db.sync_datasets(store, CORE_DATASETS, |s| progress(s));
+        // DB 自足模式下原始目录只剩本次新到的暂存文件，按全量 sync 处理这些文件：
+        // 这样成功后才会恢复 complete=1，避免核心同步把完整库永久标成「未完整同步」。
+        let r = if store.is_db_only() {
+            db.sync(store, |s| progress(s))
+        } else {
+            db.sync_datasets(store, CORE_DATASETS, |s| progress(s))
+        };
         drop(db); // 释放写锁后再只读打开
         r?;
         open_with_retry(|| Db::open_readonly(dir))
@@ -1357,16 +1363,10 @@ impl Db {
         mut progress: impl FnMut(&str),
     ) -> Result<SyncReport> {
         let t0 = std::time::Instant::now();
-        // DB 自足模式没有原始文件可读：不改动分片库（否则会把现有分片误判为「已消失」而删除）。
-        if store.is_db_only() {
-            bail!(
-                "数据根处于 DB 自足模式（无原始 Parquet，{}），无法从原始文件同步；分片库保持不变",
-                store.root.display()
-            );
-        }
-        // 同步开始先撤销完整标记：全量同步全部成功后才重新写入 complete=1；
-        // 部分数据集同步（sync_datasets）或中途失败均保持非完整状态。
-        self.set_meta("complete", "0")?;
+        let db_only = store.is_db_only();
+        // DB 自足模式下，若夸克/备用源又写回了新的原始 Parquet，则允许做增量入库：
+        // 只重建「该分片登记的全部源文件都已在磁盘上」的分片；缺少兄弟文件的分片跳过，绝不删除旧分片。
+        // 没有任何原始文件时在下方直接拒绝（不改动分片库与 complete 标记）。
         let allow = |ds: &str| filter.map(|f| f.contains(&ds)).unwrap_or(true);
         let files: Vec<SrcFile> = if filter == Some(CORE_DATASETS) {
             collect_core_source_files(store)
@@ -1383,13 +1383,23 @@ impl Db {
                 .meta
                 .query_row("SELECT COUNT(*) FROM shards", [], |r| r.get(0))
                 .unwrap_or(0);
-            if existing_shards > 0 {
+            if db_only {
+                if existing_shards > 0 {
+                    bail!(
+                        "数据根处于 DB 自足模式（无原始 Parquet，{}），且未发现新到的原始文件，分片库保持不变",
+                        store.root.display()
+                    );
+                }
+            } else if existing_shards > 0 {
                 bail!(
                     "未找到任何原始源文件（数据根 {} 可能已归档或原始文件缺失），拒绝清空现有分片库",
                     store.root.display()
                 );
             }
         }
+        // 同步开始先撤销完整标记：全量同步全部成功后才重新写入 complete=1；
+        // 部分数据集同步（sync_datasets）或中途失败均保持非完整状态。
+        self.set_meta("complete", "0")?;
 
         let mut groups: BTreeMap<String, Vec<&SrcFile>> = BTreeMap::new();
         for f in &files {
@@ -1431,15 +1441,27 @@ impl Db {
                 known_fp.insert(logical, fp);
             }
         }
-        // 已有分片
+        // 已有分片（logical -> 物理 part_name 列表，供 DB-only 多文件分片按代码合并时读取旧数据）
         let mut existing: Vec<String> = Vec::new();
+        let mut shard_parts: HashMap<String, Vec<String>> = HashMap::new();
         {
-            let mut stmt = self.meta.prepare("SELECT DISTINCT logical, dataset FROM shards")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut stmt = self
+                .meta
+                .prepare("SELECT logical, dataset, part_name FROM shards ORDER BY logical, part_name")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
             for r in rows {
-                let (logical, ds) = r?;
+                let (logical, ds, part) = r?;
                 if allow(&ds) {
-                    existing.push(logical);
+                    if !existing.iter().any(|x| x == &logical) {
+                        existing.push(logical.clone());
+                    }
+                    shard_parts.entry(logical).or_default().push(part);
                 }
             }
         }
@@ -1447,6 +1469,9 @@ impl Db {
         // 判定需要重建的分片
         let mut changed: Vec<String> = Vec::new();
         let mut cur_fps: HashMap<String, String> = HashMap::new();
+        // DB-only 增量：index_daily / etf_daily / cb_daily 是一个逻辑分片对应多只标的文件，
+        // 夸克只写回部分标的文件时，用旧分片里「未更新标的」的行 + 新文件的行合并重建。
+        let mut partial_old_parts: HashMap<String, Vec<String>> = HashMap::new();
         for (shard, fs) in &groups {
             let ds = fs[0].ds;
             let refs: Vec<&SrcFile> = fs.iter().copied().collect();
@@ -1456,9 +1481,6 @@ impl Db {
                 known_fp.get(shard).map(|s| s.as_str()),
                 ds.name(),
             );
-            if let Some(fp) = cur_fp {
-                cur_fps.insert(shard.clone(), fp);
-            }
             let any_changed = fs.iter().any(|f| match known.get(&f.rel) {
                 Some((s, m, sh)) => *s != f.size || *m != f.mtime || sh != &f.shard,
                 None => true,
@@ -1466,6 +1488,26 @@ impl Db {
             let any_removed = known
                 .iter()
                 .any(|(rel, (_, _, sh))| sh == shard && !fs.iter().any(|f| &f.rel == rel));
+            if db_only && any_removed {
+                // 缺少兄弟源文件：若是按代码拆文件的多标的逻辑分片，则按代码合并旧数据；否则跳过该分片。
+                let mergeable = matches!(ds, Ds::IndexDaily | Ds::EtfDaily | Ds::CbDaily);
+                let old_parts = shard_parts.get(shard).cloned().unwrap_or_default();
+                let old_ready = !old_parts.is_empty()
+                    && old_parts
+                        .iter()
+                        .all(|p| self.dir.join(format!("{p}.duckdb")).is_file());
+                if mergeable && old_ready && (any_changed || sql_changed) {
+                    if let Some(fp) = cur_fp {
+                        cur_fps.insert(shard.clone(), fp);
+                    }
+                    partial_old_parts.insert(shard.clone(), old_parts);
+                    changed.push(shard.clone());
+                }
+                continue;
+            }
+            if let Some(fp) = cur_fp {
+                cur_fps.insert(shard.clone(), fp);
+            }
             if any_changed || any_removed || sql_changed {
                 changed.push(shard.clone());
             }
@@ -1477,11 +1519,16 @@ impl Db {
         {
             changed.push("master".to_string());
         }
-        let vanished: Vec<String> = existing
-            .iter()
-            .filter(|s| !groups.contains_key(*s))
-            .cloned()
-            .collect();
+        // DB-only 增量时原始目录本来就缺绝大多数文件：绝不能把未出现在磁盘上的旧分片当成「已消失」删除。
+        let vanished: Vec<String> = if db_only {
+            Vec::new()
+        } else {
+            existing
+                .iter()
+                .filter(|s| !groups.contains_key(*s))
+                .cloned()
+                .collect()
+        };
 
         // 源文件变化数
         let changed_src = files
@@ -1491,10 +1538,14 @@ impl Db {
                 None => true,
             })
             .count()
-            + known
-                .keys()
-                .filter(|rel| !files.iter().any(|f| &f.rel == *rel))
-                .count();
+            + if db_only {
+                0
+            } else {
+                known
+                    .keys()
+                    .filter(|rel| !files.iter().any(|f| &f.rel == *rel))
+                    .count()
+            };
 
         // 1) 先为新/变更的源文件补齐符号表（daily/limits/mv/adj/st 分片依赖它）
         for shard in &changed {
@@ -1517,7 +1568,8 @@ impl Db {
             if ds == Ds::Master {
                 self.rebuild_master(fs)?;
             } else {
-                let parts = self.build_shard(shard, ds, fs)?;
+                let old_parts = partial_old_parts.get(shard).map(|v| v.as_slice());
+                let parts = self.build_shard(shard, ds, fs, old_parts)?;
                 self.replace_catalog(shard, ds, &fs[0].part_key, &parts)?;
             }
             self.meta
@@ -1954,12 +2006,21 @@ impl Db {
     ///
     /// 所有 ATTACH 都复用 `self.meta` 这一个连接：DuckDB 同一进程内不允许用不同配置
     /// 重复打开同一个库文件，因此不再另开连接去 ATTACH `meta.duckdb`。
-    fn build_shard(&self, shard: &str, ds: Ds, sources: &[&SrcFile]) -> Result<Vec<PartInfo>> {
+    fn build_shard(
+        &self,
+        shard: &str,
+        ds: Ds,
+        sources: &[&SrcFile],
+        old_parts: Option<&[String]>,
+    ) -> Result<Vec<PartInfo>> {
         if is_parquet_minute_dataset(ds.name()) {
             return self.build_parquet_shard(shard, ds, sources);
         }
         let tmp = self.dir.join(format!(".tmp_{shard}.duckdb"));
         let _ = self.meta.execute_batch("DETACH build;");
+        for i in 0..16 {
+            let _ = self.meta.execute_batch(&format!("DETACH old{i};"));
+        }
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(self.dir.join(format!(".tmp_{shard}.duckdb.wal")));
         let sql = self.shard_sql(ds, sources)?;
@@ -1971,6 +2032,43 @@ impl Db {
             let _ = self.meta.execute_batch("DETACH build;");
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("构建分片 {shard} 失败"));
+        }
+        if let Some(parts) = old_parts {
+            // 旧分片（含拆分出的 __pNN 物理分片）里按 code 保留未被本次新文件覆盖的标的行。
+            let mut attached = 0usize;
+            let mut merge_err: Option<anyhow::Error> = None;
+            for (i, part) in parts.iter().enumerate() {
+                let old_path = self.dir.join(format!("{part}.duckdb"));
+                let attach = format!(
+                    "ATTACH '{}' AS old{i} (READ_ONLY);",
+                    sql_path(&old_path)
+                );
+                if let Err(e) = self.meta.execute_batch(&attach) {
+                    merge_err = Some(anyhow!("无法读取旧分片 {} 以做增量合并：{e}", old_path.display()));
+                    break;
+                }
+                attached = i + 1;
+            }
+            if merge_err.is_none() {
+                let old_union = (0..attached)
+                    .map(|i| format!("SELECT * FROM old{i}.data"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let merge_sql = format!(
+                    "CREATE TABLE build.merged AS SELECT * FROM build.data                      UNION ALL SELECT * FROM ({old_union}) WHERE code NOT IN (SELECT DISTINCT code FROM build.data);                     DROP TABLE build.data;                     ALTER TABLE build.merged RENAME TO data;"
+                );
+                if let Err(e) = self.meta.execute_batch(&merge_sql) {
+                    merge_err = Some(anyhow!("增量合并旧分片失败：{e}"));
+                }
+            }
+            for i in 0..attached {
+                let _ = self.meta.execute_batch(&format!("DETACH old{i};"));
+            }
+            if let Some(e) = merge_err {
+                let _ = self.meta.execute_batch("DETACH build;");
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("构建分片 {shard} 失败"));
+            }
         }
         let _ = self.meta.execute_batch("CHECKPOINT build;");
         self.meta
@@ -2354,6 +2452,20 @@ impl Db {
             )
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
+    }
+
+    /// 库内登记的全部源文件 (相对路径, 字节数)。DB 自足模式下原始 Parquet 已删除，
+    /// 网盘增量同步可用它判断远端文件是否已入库，避免把全量核心文件重新下载一遍。
+    pub fn source_file_sizes(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.meta.prepare("SELECT rel, size FROM source_files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// 某数据集的分片数。
@@ -3848,6 +3960,82 @@ mod tests {
             assert_eq!(st.total_files, 0);
             assert_eq!(st.changed_files, 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_only_sync_incrementally_imports_new_raw_and_keeps_other_shards() {
+        let dir = std::env::temp_dir().join(format!("rq_dbonly_inc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(root.join("reference")).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("raw_version", "v2.keep").unwrap();
+            db.set_meta("complete", "1").unwrap();
+            db.meta
+                .execute_batch(
+                    "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) \
+                     VALUES ('daily__2026','daily__2026','daily','2026',10,100);",
+                )
+                .unwrap();
+        }
+        // 夸克写回了一个新的原始文件（交易日历）：DB-only 下应增量入库。
+        let p = sql_path(&root.join("reference/trade_calendar.parquet"));
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(&format!(
+            "COPY (SELECT DATE '2026-12-30' AS date, true AS is_open) TO '{p}' (FORMAT PARQUET);"
+        ))
+        .unwrap();
+        let db = Db::open(&db_dir).unwrap();
+        let rep = db.sync(&store, |_| {}).unwrap();
+        assert_eq!(rep.total_files, 1);
+        assert_eq!(rep.changed_files, 1);
+        assert!(rep.shards_rebuilt >= 1);
+        // 未出现在磁盘上的旧分片 daily__2026 不得被当作「已消失」删除。
+        let n_daily: i64 = db
+            .meta
+            .query_row(
+                "SELECT COUNT(*) FROM shards WHERE logical = 'daily__2026'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_daily, 1);
+        let n_cal: i64 = db
+            .meta
+            .query_row(
+                "SELECT COUNT(*) FROM shards WHERE logical = 'calendar'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_cal, 1);
+        assert_eq!(db.get_meta("complete").unwrap().as_deref(), Some("1"));
+        let rows: i64 = db
+            .meta
+            .query_row(
+                "SELECT row_count FROM shards WHERE logical = 'calendar'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(db);
+        // 删除写回的原始文件后再次 sync：应报 DB 自足模式且保持分片库不变。
+        std::fs::remove_file(&p).unwrap();
+        let db = Db::open(&db_dir).unwrap();
+        let err = db.sync(&store, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("DB 自足模式"), "{err}");
+        let n: i64 = db
+            .meta
+            .query_row("SELECT COUNT(*) FROM shards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

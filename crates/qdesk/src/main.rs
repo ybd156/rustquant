@@ -2385,11 +2385,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 840.0])
             .with_min_inner_size([1080.0, 660.0])
-            .with_title("RustQuant · A股量化研究平台"),
+            .with_title("RustQuant - A-Share Quant Research"),
         ..Default::default()
     };
     eframe::run_native(
-        "RustQuant",
+        "RustQuant - A-Share Quant Research",
         options,
         Box::new(move |cc| {
             Ok(Box::new(App::new(

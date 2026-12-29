@@ -30,6 +30,18 @@ const DEFAULT_AUTO_TIME: &str = "18:10";
 /// 界面日志保留的最大行数。
 const LOG_MAX: usize = 200;
 
+/// 本轮夸克同步刚下载到原始目录的文件（相对路径）。DB 自足模式下由分片库同步入库后删除，
+/// 原始目录继续只保留 `.db_only` 标记与 manifest.json。
+static STAGED_DOWNLOADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 取出并清空本轮待清理的原始暂存文件列表（由 `do_db_sync` 入库成功后调用）。
+pub fn take_staged_downloads() -> Vec<String> {
+    STAGED_DOWNLOADS
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default()
+}
+
 // ==================== 配置（settings.json 的 quark 段） ====================
 
 #[derive(Clone)]
@@ -216,6 +228,11 @@ fn resolve_node(cfg: &QuarkCfg) -> Result<PathBuf, String> {
     if !cfg.node_path.trim().is_empty() {
         cands.push(PathBuf::from(cfg.node_path.trim()));
     }
+    // WSL 下优先使用 Windows 侧 dsh 运行时自带的 node.exe：夸克登录态保存在 Windows 侧，
+    // 只有 Windows node 才能读取；经 cmd.exe 启动时也能正确注入 DSH_* 环境变量。
+    if let Some(home) = wsl_windows_home() {
+        cands.push(home.join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe"));
+    }
     cands.push(PathBuf::from("node"));
     if let Ok(home) = std::env::var("USERPROFILE") {
         cands.push(PathBuf::from(&home).join(".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe"));
@@ -231,7 +248,91 @@ fn resolve_node(cfg: &QuarkCfg) -> Result<PathBuf, String> {
     Err("找不到可用的 Node.js（已尝试 PATH、dsh 运行时与 dsh-desktop 内置 node）；可在 .cache/settings.json 的 quark.node_path 指定 node.exe".into())
 }
 
+/// 是否运行在 WSL 内（读取 /proc/version；Windows 上没有该文件）。
+fn is_wsl() -> bool {
+    std::fs::read_to_string("/proc/version")
+        .map(|s| {
+            let l = s.to_ascii_lowercase();
+            l.contains("microsoft") || l.contains("wsl")
+        })
+        .unwrap_or(false)
+}
+
+/// WSL 下定位 Windows 用户目录（含 `.dsh` 且存在夸克 CLI），用于复用 Windows 侧登录态。
+fn wsl_windows_home() -> Option<PathBuf> {
+    if !is_wsl() {
+        return None;
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(up.trim());
+        if !up.trim().is_empty()
+            && p.join(".dsh/skills/quarkclouddrive/scripts/quark-drive.cjs").is_file()
+        {
+            return Some(p);
+        }
+    }
+    for base in ["/mnt/c/Users", "/mnt/d/Users"] {
+        let Ok(rd) = std::fs::read_dir(base) else { continue };
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for p in dirs {
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if matches!(name.as_str(), "Public" | "Default" | "Default User" | "All Users" | "WDAGUtilityAccount")
+                || name.starts_with('.')
+            {
+                continue;
+            }
+            if p.join(".dsh/skills/quarkclouddrive/scripts/quark-drive.cjs").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 定位 DSH_HOME（夸克 CLI 用它判断 Agent 环境与登录目录）。
+fn dsh_home_dir(cli: &Path) -> Option<PathBuf> {
+    if let Ok(h) = std::env::var("DSH_HOME") {
+        if !h.trim().is_empty() {
+            return Some(PathBuf::from(h.trim()));
+        }
+    }
+    for anc in cli.ancestors() {
+        if anc.file_name().map(|n| n == ".dsh").unwrap_or(false) {
+            return Some(anc.to_path_buf());
+        }
+    }
+    if let Some(home) = wsl_windows_home() {
+        return Some(home.join(".dsh"));
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        if !up.trim().is_empty() {
+            return Some(PathBuf::from(up).join(".dsh"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return Some(PathBuf::from(home).join(".dsh"));
+        }
+    }
+    None
+}
+
+/// 把 `/mnt/c/...` 的 WSL 路径转成 `C:\...`，供 Windows cmd.exe 使用。
+fn to_win_path(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let rest = s.strip_prefix("/mnt/")?;
+    let mut it = rest.splitn(2, '/');
+    let drive = it.next()?;
+    if drive.len() != 1 {
+        return None;
+    }
+    let tail = it.next().unwrap_or("");
+    Some(format!("{}:\\{}", drive.to_ascii_uppercase(), tail.replace('/', "\\")))
+}
+
 /// 夸克 CLI 路径：settings.quark.cli_path → 环境变量 RUSTQUANT_QUARK_CLI → `%USERPROFILE%\.dsh\skills\quarkclouddrive\scripts\quark-drive.cjs`。
+/// WSL 下不存在 USERPROFILE 时自动在 /mnt/c/Users/* 中查找带 `.dsh` 的 Windows 用户目录。
 fn cli_path(cfg: &QuarkCfg) -> PathBuf {
     if !cfg.cli_path.trim().is_empty() {
         return PathBuf::from(cfg.cli_path.trim());
@@ -241,19 +342,71 @@ fn cli_path(cfg: &QuarkCfg) -> PathBuf {
             return PathBuf::from(p.trim());
         }
     }
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    if let Some(home) = wsl_windows_home() {
+        return home.join(".dsh/skills/quarkclouddrive/scripts/quark-drive.cjs");
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
     PathBuf::from(home).join(".dsh/skills/quarkclouddrive/scripts/quark-drive.cjs")
 }
 
 // ==================== 夸克 CLI 调用 ====================
 
 /// 运行一次 quark-drive CLI，返回 stdout 中最后一行 `type == "result"` 的 JSON。
+/// 说明：夸克 CLI 会拒绝「非 Agent 环境」（要求 `DSH_SESSION_ID` 或 `DSH_HOME`），
+/// 因此桌面端必须为子进程注入这两个变量；WSL 下改由 cmd.exe 启动 Windows 侧 node，
+/// 以便通过 `set` 注入环境变量并复用 Windows 侧登录态。
 fn run_cli(node: &Path, cli: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
-    let mut cmd = Command::new(node);
-    cmd.arg(cli)
-        .args(args)
-        .args(["--session-id", "rustquant", "--session-input", "rustquant desktop"])
-        .stdout(Stdio::piped())
+    let mut all_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    all_args.extend([
+        "--session-id".to_string(),
+        "rustquant".to_string(),
+        "--session-input".to_string(),
+        "rustquant desktop".to_string(),
+    ]);
+    let dsh_home = dsh_home_dir(cli);
+    let cli_lossy = cli.to_string_lossy().to_string();
+    let is_exe = node
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    let mut cmd = if is_wsl() && is_exe && cli_lossy.starts_with("/mnt/") {
+        let node_win = to_win_path(node)
+            .ok_or_else(|| format!("无法转换 node 路径：{}", node.display()))?;
+        let cli_win = to_win_path(cli)
+            .ok_or_else(|| format!("无法转换夸克 CLI 路径：{}", cli.display()))?;
+        let home_win = dsh_home
+            .as_deref()
+            .and_then(to_win_path)
+            .ok_or_else(|| "找不到 Windows 侧 DSH_HOME（.dsh 目录）".to_string())?;
+        let mut c = Command::new("cmd.exe");
+        // 注意：WSL 互操作会把参数里内嵌的双引号转义成 \"，所以必须把 set / && / 可执行文件 / 参数
+        // 作为独立 argv 传给 cmd.exe（由 WSL 按需加引号），不能自己拼成一条带引号的字符串。
+        c.arg("/c")
+            .arg("set")
+            .arg("DSH_SESSION_ID=rustquant-desktop")
+            .arg("&&")
+            .arg("set")
+            .arg(format!("DSH_HOME={home_win}"))
+            .arg("&&")
+            .arg(&node_win)
+            .arg(&cli_win)
+            .args(&all_args);
+        if let Some(home) = wsl_windows_home() {
+            c.current_dir(home);
+        }
+        c
+    } else {
+        let mut c = Command::new(node);
+        c.arg(cli).args(&all_args);
+        if let Some(dh) = &dsh_home {
+            c.env("DSH_SESSION_ID", "rustquant-desktop");
+            c.env("DSH_HOME", dh);
+        }
+        c
+    };
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
     hide_console(&mut cmd);
@@ -285,6 +438,7 @@ fn run_cli(node: &Path, cli: &Path, args: &[&str]) -> Result<serde_json::Value, 
         }
     }
 }
+
 
 #[derive(Clone)]
 struct LoginInfo {
@@ -391,6 +545,8 @@ fn kill_pid(pid: u32) {
 #[derive(Clone, Default)]
 struct SyncSummary {
     downloaded: usize,
+    /// 本轮实际下载的相对路径（DB 自足模式下入库后删除暂存原始文件用）。
+    downloaded_paths: Vec<String>,
     up_to_date: usize,
     over_50mb: usize,
     missing_remote: usize,
@@ -550,6 +706,9 @@ impl QuarkState {
                             self.cfg.last_sync_at = now_stamp();
                             self.cfg.last_sync_summary = desc.clone();
                             save_cfg(&self.cfg);
+                            if let Ok(mut v) = STAGED_DOWNLOADS.lock() {
+                                *v = sum.downloaded_paths.clone();
+                            }
                             self.need_db_sync = true;
                             self.need_info_refresh = true;
                             // 同步后重新探测上游 data_status.json（确认本地已追平最新交易日）。
@@ -562,6 +721,7 @@ impl QuarkState {
                             self.message = Some((ok, line));
                         }
                         Err(e) => {
+                            eprintln!("[quark] 同步失败：{e}");
                             self.push_log(format!("同步失败：{e}"));
                             self.message = Some((false, format!("同步失败：{e}")));
                         }
@@ -745,6 +905,7 @@ fn state() -> &'static Mutex<QuarkState> {
 // ==================== 同步 / 登录 后台实现 ====================
 
 fn emit(tx: &Sender<QMsg>, ctx: &egui::Context, line: String) {
+    eprintln!("[quark] {line}");
     let _ = tx.send(QMsg::Log(line));
     ctx.request_repaint();
 }
@@ -767,6 +928,19 @@ fn run_sync(
     }
     emit(tx, ctx, format!("Node：{}", node.display()));
     emit(tx, ctx, format!("目标数据目录：{}", root.display()));
+    // DB 自足模式：原始 Parquet 已归档删除，库内 source_files 记录了已入库的源文件。
+    // 用它作为「本地已有」基线，只下载新增或大小变化的文件，避免每天重下整套核心数据。
+    let known_files = if qdata::Store::new(root).is_db_only() {
+        qdata::db::Db::open_readonly(&qdata::db::default_db_path())
+            .ok()
+            .and_then(|db| db.source_file_sizes().ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !known_files.is_empty() {
+        emit(tx, ctx, format!("DB 自足基线：库内已登记 {} 个源文件（仅下载新增/变化文件）", known_files.len()));
+    }
     let opts = qupstream::sync_datahub::SyncOptions {
         cli,
         node: node.to_string_lossy().into_owned(),
@@ -776,6 +950,7 @@ fn run_sync(
         prefixes: Vec::new(),
         all: false,
         local_dir: root.to_path_buf(),
+        known_files,
     };
     let mut progress = |line: &str| {
         let l = line.trim();
@@ -786,6 +961,7 @@ fn run_sync(
     let summary = qupstream::sync_datahub::run_sync(&opts, &mut progress)?;
     Ok(SyncSummary {
         downloaded: summary.downloaded.len(),
+        downloaded_paths: summary.downloaded.clone(),
         up_to_date: summary.skipped_up_to_date.len(),
         over_50mb: summary.skipped_over_50mb.len(),
         missing_remote: summary.skipped_missing_remote.len(),
@@ -912,15 +1088,24 @@ fn auto_tick(ctx: &egui::Context) {
     if cfg.last_auto_date == today {
         return;
     }
-    // 仅周一至周五（qcore::weekday: 0=周一 ... 6=周日）。
-    if qcore::weekday(local_day()) >= 5 {
+    let root = if root_hint.trim().is_empty() {
+        qcore::resolve_data_root(None).path
+    } else {
+        PathBuf::from(root_hint)
+    };
+    // 本地日线已经落后于预期最新交易日时，不再等到 18:10 或等到工作日：启动后立即补同步。
+    let lagging = super::daily_sync::is_data_lagging(&root);
+    // 仅周一至周五（qcore::weekday: 0=周一 ... 6=周日）；周末只有当日线滞后时才补同步。
+    if qcore::weekday(local_day()) >= 5 && !lagging {
         return;
     }
-    let Some(at) = parse_hhmm(&cfg.auto_time) else {
-        return;
-    };
-    if now_minutes() < at {
-        return;
+    if !lagging {
+        let Some(at) = parse_hhmm(&cfg.auto_time) else {
+            return;
+        };
+        if now_minutes() < at {
+            return;
+        }
     }
 
     // 到点且今天还没自动同步过：若登录状态未知或已失效，先重新探测（最多每 10 分钟一次）。
@@ -950,11 +1135,6 @@ fn auto_tick(ctx: &egui::Context) {
         }
     }
 
-    let root = if root_hint.trim().is_empty() {
-        qcore::resolve_data_root(None).path
-    } else {
-        PathBuf::from(root_hint)
-    };
     let Ok(mut st) = state().lock() else {
         return;
     };
@@ -964,9 +1144,15 @@ fn auto_tick(ctx: &egui::Context) {
     st.cfg.last_auto_date = today.clone();
     save_cfg(&st.cfg);
     let auto_time = st.cfg.auto_time.clone();
-    st.push_log(format!(
-        "到达自动同步时间（{auto_time}，{today}），开始自动增量同步"
-    ));
+    if lagging {
+        st.push_log(format!(
+            "检测到本地行情落后于最新交易日（{today}），提前开始自动增量同步"
+        ));
+    } else {
+        st.push_log(format!(
+            "到达自动同步时间（{auto_time}，{today}），开始自动增量同步"
+        ));
+    }
     st.start_sync(root);
     ctx.request_repaint();
 }

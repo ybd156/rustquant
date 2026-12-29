@@ -215,16 +215,170 @@ pub struct NodeCliRunner {
     pub session_id: String,
 }
 
+fn is_wsl() -> bool {
+    std::fs::read_to_string("/proc/version")
+        .map(|s| {
+            let l = s.to_ascii_lowercase();
+            l.contains("microsoft") || l.contains("wsl")
+        })
+        .unwrap_or(false)
+}
+
+/// 夸克 CLI 需要 DSH 会话环境变量才能工作；从 `.../.dsh/skills/.../quark-drive.cjs`
+/// 的路径反推 `.dsh` 目录（桌面端从资源管理器启动时没有这些环境变量）。
+fn dsh_home_from_cli(cli: &str) -> Option<PathBuf> {
+    let p = Path::new(cli);
+    p.ancestors()
+        .find(|a| a.file_name().map(|n| n == ".dsh").unwrap_or(false))
+        .map(|a| a.to_path_buf())
+}
+
+/// `/mnt/c/Users/Z/...` -> `C:\Users\Z\...`（WSL 下调 Windows 程序时需要）。
+fn wsl_to_win_path(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy();
+    let rest = s.strip_prefix("/mnt/")?;
+    let mut ch = rest.chars();
+    let drive = ch.next()?.to_ascii_uppercase();
+    if ch.next()? != '/' {
+        return None;
+    }
+    Some(format!("{}:\\{}", drive, rest[2..].replace('/', "\\")))
+}
+
+/// WSL 路径转为 Windows 侧程序可访问的路径：`/mnt/<盘>/...` 转盘符；其余（如工作区 ext4 路径）
+/// 转成 `\\wsl.localhost\<distro>\...` UNC 路径，供 Windows 侧 node 读写下载目录。
+fn wsl_path_to_windows(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy();
+    if s.starts_with("/mnt/") {
+        return wsl_to_win_path(p);
+    }
+    if !s.starts_with('/') {
+        return None;
+    }
+    let distro = std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "Ubuntu".to_string());
+    let rel = s.trim_start_matches('/').replace('/', "\\");
+    Some(format!("\\\\wsl.localhost\\{}\\{}", distro, rel))
+}
+
+/// 跨文件系统移动：先尝试 rename；WSL 下 Windows 临时目录（/mnt/c，NTFS）与工作区（ext4）
+/// 不同盘时 rename 返回 EXDEV，退化为复制后删除源文件。
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to)?;
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
+/// 夸克 CLI 的临时目录根：WSL 且用 Windows 侧 node 时放到 Windows 用户 Temp（NTFS 支持硬链接，
+/// CLI 的 browse 结果落盘会做 link；工作区 ext4 经 \\wsl.localhost 不支持 link）。
+fn cli_staging_root(cli: &str, local_dir: &Path) -> (PathBuf, bool) {
+    if is_wsl() && cli.starts_with("/mnt/") {
+        if let Some(home) = dsh_home_from_cli(cli).and_then(|h| h.parent().map(|p| p.to_path_buf())) {
+            let temp = home.join("AppData/Local/Temp");
+            if temp.is_dir() {
+                return (temp, true);
+            }
+            return (home, true);
+        }
+    }
+    (local_dir.to_path_buf(), false)
+}
+
+/// Windows 程序返回的路径（`C:\Users\...`）转回 WSL 路径（`/mnt/c/Users/...`）；
+/// 非盘符路径原样返回。Windows 侧 node 写出的 browse JSONL / 下载文件路径需要它才能被 Linux 读取。
+fn win_to_wsl_path(fp: &str) -> PathBuf {
+    let mut s = fp.trim();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest;
+    }
+    // Windows 侧 node 写到工作区的文件可能返回 \\wsl.localhost\<distro>\... 或 \\wsl$\<distro>\...
+    for prefix in ["\\\\wsl.localhost\\", "\\\\wsl$\\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if let Some((_distro, path)) = rest.split_once('\\') {
+                return PathBuf::from(format!("/{}", path.replace('\\', "/")));
+            }
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = s[3..].replace('\\', "/");
+        return PathBuf::from(format!("/mnt/{drive}/{rest}"));
+    }
+    PathBuf::from(s)
+}
+
 impl CliRunner for NodeCliRunner {
     fn run(&self, args: &[String]) -> Result<Value, String> {
-        let mut cmd = Command::new(&self.node);
-        cmd.arg(&self.cli_path)
-            .args(args)
-            .arg("--session-id")
-            .arg(&self.session_id)
-            .arg("--session-input")
-            .arg("sync datahub")
-            .stdout(Stdio::piped())
+        let mut full_args: Vec<String> = args.to_vec();
+        full_args.extend([
+            "--session-id".to_string(),
+            self.session_id.clone(),
+            "--session-input".to_string(),
+            "sync datahub".to_string(),
+        ]);
+        let dsh_home = dsh_home_from_cli(&self.cli_path);
+        let node_is_exe = Path::new(&self.node)
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        let use_wsl_win_node = is_wsl() && node_is_exe && self.cli_path.starts_with("/mnt/");
+        if use_wsl_win_node {
+            // Windows 侧 node 看不懂 POSIX 路径：把 --task-dir / --output-dir 等绝对路径转成
+            // 盘符或 \\wsl.localhost UNC 路径（URL、选项名等不以 '/' 开头，不受影响）。
+            full_args = full_args
+                .into_iter()
+                .map(|a| {
+                    if a.starts_with('/') {
+                        wsl_path_to_windows(Path::new(&a)).unwrap_or(a)
+                    } else {
+                        a
+                    }
+                })
+                .collect();
+        }
+        let mut cmd = if use_wsl_win_node {
+            // WSL 下直接执行 Windows 侧 node.exe（不经 cmd.exe，避免文件 fid 里的 '&' 被当命令分隔符），
+            // 通过 WSLENV 把 DSH_SESSION_ID / DSH_HOME 传给 Windows 进程，复用 Windows 侧夸克登录态。
+            let _node_win = wsl_to_win_path(Path::new(&self.node))
+                .ok_or_else(|| format!("无法转换 node 路径：{}", self.node))?;
+            let cli_win = wsl_to_win_path(Path::new(&self.cli_path))
+                .ok_or_else(|| format!("无法转换夸克 CLI 路径：{}", self.cli_path))?;
+            let home_win = dsh_home
+                .as_deref()
+                .and_then(wsl_to_win_path)
+                .ok_or_else(|| "找不到 Windows 侧 DSH_HOME（.dsh 目录）".to_string())?;
+            let mut c = Command::new(&self.node);
+            c.arg(&cli_win).args(&full_args);
+            c.env("DSH_SESSION_ID", "rustquant-desktop")
+                .env("DSH_HOME", &home_win);
+            // WSLENV 控制 WSL→Windows 的变量透传；未列出的自定义变量不会出现在 Windows 进程里。
+            let cur = std::env::var("WSLENV").unwrap_or_default();
+            let missing: Vec<&str> = ["DSH_SESSION_ID", "DSH_HOME"]
+                .into_iter()
+                .filter(|v| !cur.split(':').any(|p| p.split('/').next() == Some(*v)))
+                .collect();
+            if !missing.is_empty() {
+                let add = missing.join(":");
+                let new_val = if cur.is_empty() { add } else { format!("{cur}:{add}") };
+                c.env("WSLENV", new_val);
+            }
+            if let Some(home) = dsh_home.as_deref().and_then(|h| h.parent()) {
+                c.current_dir(home);
+            }
+            c
+        } else {
+            let mut c = Command::new(&self.node);
+            c.arg(&self.cli_path).args(&full_args);
+            c.env("DSH_SESSION_ID", "rustquant-desktop");
+            if let Some(home) = &dsh_home {
+                c.env("DSH_HOME", home);
+            }
+            c
+        };
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
         #[cfg(windows)]
@@ -443,8 +597,9 @@ impl QuarkShareClient {
         let data = res.get("data").cloned().unwrap_or(Value::Null);
         if let Some(fp) = data.get("file_path").and_then(|v| v.as_str()) {
             if !fp.is_empty() {
-                let text =
-                    fs::read_to_string(fp).map_err(|e| format!("读取 browse 结果失败 {fp}: {e}"))?;
+                let read_path = win_to_wsl_path(fp);
+                let text = fs::read_to_string(&read_path)
+                    .map_err(|e| format!("读取 browse 结果失败 {fp}: {e}"))?;
                 let mut out = Vec::new();
                 for line in text.lines() {
                     let line = line.trim();
@@ -618,7 +773,7 @@ impl QuarkShareClient {
             return Ok(out_fp);
         }
         if let Some(fp_str) = res.pointer("/data/filePath").and_then(|x| x.as_str()) {
-            let p = PathBuf::from(fp_str);
+            let p = win_to_wsl_path(fp_str);
             if p.exists() {
                 return Ok(p);
             }
@@ -681,9 +836,71 @@ pub fn sync_from_manifest<F>(
 where
     F: FnMut(&str, &Path, &str) -> Result<PathBuf, String>,
 {
+    sync_from_manifest_inner(
+        local_root,
+        manifest,
+        remote_index,
+        download_fn,
+        max_bytes,
+        max_retries,
+        retry_delay_s,
+        prefixes,
+        &[],
+        progress,
+    )
+}
+
+/// DB 自足模式下的增量同步：`known` 是库内 `source_files` 已登记的 (相对路径, 字节数)。
+/// 远端 manifest 中路径与大小都一致的文件视为已入库，不再下载回原始目录。
+pub fn sync_from_manifest_with_known<F>(
+    local_root: &Path,
+    manifest: &Value,
+    remote_index: &HashMap<String, RemoteEntry>,
+    download_fn: &mut F,
+    max_bytes: u64,
+    max_retries: usize,
+    retry_delay_s: f64,
+    prefixes: &[String],
+    known: &[(String, u64)],
+    progress: &mut dyn FnMut(&str),
+) -> Result<SyncSummary, String>
+where
+    F: FnMut(&str, &Path, &str) -> Result<PathBuf, String>,
+{
+    sync_from_manifest_inner(
+        local_root,
+        manifest,
+        remote_index,
+        download_fn,
+        max_bytes,
+        max_retries,
+        retry_delay_s,
+        prefixes,
+        known,
+        progress,
+    )
+}
+
+fn sync_from_manifest_inner<F>(
+    local_root: &Path,
+    manifest: &Value,
+    remote_index: &HashMap<String, RemoteEntry>,
+    download_fn: &mut F,
+    max_bytes: u64,
+    max_retries: usize,
+    retry_delay_s: f64,
+    prefixes: &[String],
+    known: &[(String, u64)],
+    progress: &mut dyn FnMut(&str),
+) -> Result<SyncSummary, String>
+where
+    F: FnMut(&str, &Path, &str) -> Result<PathBuf, String>,
+{
     let selected = normalize_prefixes(prefixes);
     fs::create_dir_all(local_root).map_err(|e| format!("create_dir_all {}: {e}", local_root.display()))?;
     let tmp_dir = local_root.join(".sync_tmp");
+    // 清掉上次中断遗留的暂存文件，避免 CLI 因同名文件存在写出 `2026(1).parquet` 之类改名文件。
+    let _ = fs::remove_dir_all(&tmp_dir);
     let mut summary = SyncSummary::default();
 
     let entries = manifest
@@ -705,6 +922,15 @@ where
             .unwrap_or("")
             .to_lowercase();
         let dest = rel_join(local_root, &rel_path);
+
+        // 库内 source_files.rel 统一带 `quant/` 前缀（如 quant/stock/1d/2011.parquet），
+        // 远端 manifest 用 `stock/1d/2011.parquet`，比较时做一次前缀归一。
+        if known.iter().any(|(p, s)| {
+            *s == expected_size && (p == &rel_path || p.strip_prefix("quant/") == Some(rel_path.as_str()))
+        }) {
+            summary.skipped_up_to_date.push(rel_path);
+            continue;
+        }
 
         if expected_size >= max_bytes {
             let same = dest.exists() && fs::metadata(&dest).map(|m| m.len() == expected_size).unwrap_or(false);
@@ -776,7 +1002,7 @@ where
                 if let Some(parent) = dest.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                fs::rename(&downloaded_tmp, &dest).map_err(|e| format!("替换 {} 失败：{e}", dest.display()))?;
+                move_file(&downloaded_tmp, &dest).map_err(|e| format!("替换 {} 失败：{e}", dest.display()))?;
                 summary.downloaded.push(rel_path.clone());
                 ok = true;
                 break;
@@ -814,6 +1040,8 @@ pub struct SyncOptions {
     pub prefixes: Vec<String>,
     pub all: bool,
     pub local_dir: PathBuf,
+    /// 已入库的源文件 (相对路径, 字节数)；用于 DB 自足模式下只下载新增/变化文件。
+    pub known_files: Vec<(String, u64)>,
 }
 
 impl SyncOptions {
@@ -880,7 +1108,15 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
     progress("确认分享已转存到网盘…");
     let saved = client.ensure_saved(&opts.save_dir, progress)?;
     progress(&format!("读取网盘目录 {}（{}）…", saved.pdir_name, saved.pdir_fid));
-    let browse_task = std::env::temp_dir().join(format!("rustquant-quark-browse-{}", std::process::id()));
+    // WSL 下 Windows 侧 node 的临时目录放到 Windows 用户 Temp（盘符路径，支持硬链接）；
+    // 其他平台仍用本地数据目录下的临时目录。
+    let (staging_root, external_staging) = cli_staging_root(&cli, &opts.local_dir);
+    let pid = std::process::id();
+    let browse_task = if external_staging {
+        staging_root.join(format!("rustquant-quark-browse-{pid}"))
+    } else {
+        opts.local_dir.join(format!(".quark_browse_{pid}"))
+    };
     let tree = client.list_drive_tree(&saved.pdir_fid, &browse_task);
     let _ = fs::remove_dir_all(&browse_task);
     let remote_index = tree?;
@@ -891,7 +1127,11 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
 
     fs::create_dir_all(&opts.local_dir)
         .map_err(|e| format!("创建本地目录失败 {}: {e}", opts.local_dir.display()))?;
-    let tmp_dir = opts.local_dir.join(".sync_tmp");
+    let tmp_dir = if external_staging {
+        staging_root.join(format!("rustquant-quark-sync-{pid}"))
+    } else {
+        opts.local_dir.join(".sync_tmp")
+    };
     let manifest_tmp = client
         .download_to_temp(&manifest_fid, &tmp_dir, "manifest.json")
         .map_err(|e| format!("读取远端 manifest 失败: {e}"))?;
@@ -899,7 +1139,7 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
         fs::read_to_string(&manifest_tmp).map_err(|e| format!("读取远端 manifest 失败: {e}"))?;
     let manifest: Value =
         serde_json::from_str(&manifest_text).map_err(|e| format!("读取远端 manifest 失败: {e}"))?;
-    fs::rename(&manifest_tmp, opts.local_dir.join("manifest.json"))
+    move_file(&manifest_tmp, &opts.local_dir.join("manifest.json"))
         .map_err(|e| format!("读取远端 manifest 失败: {e}"))?;
 
     let version = manifest
@@ -915,7 +1155,7 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
     progress(&format!("网盘 manifest 版本 {version}，共 {nfiles} 个文件"));
 
     let mut download = |fid: &str, temp_dir: &Path, name: &str| client.download_to_temp(fid, temp_dir, name);
-    let mut summary = sync_from_manifest(
+    let sync_res = sync_from_manifest_with_known(
         &opts.local_dir,
         &manifest,
         &remote_index,
@@ -924,8 +1164,13 @@ pub fn run_sync(opts: &SyncOptions, progress: &mut dyn FnMut(&str)) -> Result<Sy
         2,
         2.0,
         &prefixes,
+        &opts.known_files,
         progress,
-    )?;
+    );
+    if external_staging {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    let mut summary = sync_res?;
     summary.manifest_version = version;
     Ok(summary)
 }
@@ -1382,5 +1627,55 @@ mod tests {
         // reference 不在前缀内，被剪枝
         assert!(!idx.contains_key("reference/trade_calendar.parquet"));
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn wsl_to_win_path_maps_drive_and_subdirs() {
+        let p = std::path::Path::new("/mnt/c/Users/Z/.dsh/node.exe");
+        assert_eq!(
+            super::wsl_to_win_path(p).as_deref(),
+            Some("C:\\Users\\Z\\.dsh\\node.exe")
+        );
+        assert_eq!(super::wsl_to_win_path(std::path::Path::new("/mnt/d/a/b")), Some("D:\\a\\b".to_string()));
+        assert_eq!(super::wsl_to_win_path(std::path::Path::new("/home/x")), None);
+        assert_eq!(super::wsl_to_win_path(std::path::Path::new("/mnt/c")), None);
+    }
+
+    #[test]
+    fn dsh_home_from_cli_finds_dsh_ancestor() {
+        let h = super::dsh_home_from_cli("/mnt/c/Users/Z/.dsh/skills/quarkclouddrive/scripts/quark-drive.cjs");
+        assert_eq!(h.as_deref(), Some(std::path::Path::new("/mnt/c/Users/Z/.dsh")));
+        assert!(super::dsh_home_from_cli("/opt/cli.js").is_none());
+    }
+
+    #[test]
+    fn wsl_path_to_windows_maps_workspace_to_unc() {
+        let p = std::path::Path::new("/root/workspaces/量化学习/行情/quant_data_v2/.sync_tmp");
+        let w = super::wsl_path_to_windows(p).unwrap();
+        assert!(w.starts_with("\\\\wsl.localhost\\"), "unexpected: {w}");
+        assert!(w.ends_with("\\.sync_tmp"), "unexpected: {w}");
+        assert_eq!(
+            super::wsl_path_to_windows(std::path::Path::new("/mnt/c/Users/Z/AppData/Local/Temp")).as_deref(),
+            Some("C:\\Users\\Z\\AppData\\Local\\Temp")
+        );
+        assert_eq!(super::wsl_path_to_windows(std::path::Path::new("relative/path")), None);
+    }
+
+    #[test]
+    fn win_to_wsl_path_maps_drive_paths() {
+        assert_eq!(
+            super::win_to_wsl_path("C:\\Users\\Z\\AppData\\Local\\Temp\\browse\\x.jsonl"),
+            std::path::PathBuf::from("/mnt/c/Users/Z/AppData/Local/Temp/browse/x.jsonl")
+        );
+        assert_eq!(super::win_to_wsl_path("D:/data/a.parquet"), std::path::PathBuf::from("/mnt/d/data/a.parquet"));
+        assert_eq!(super::win_to_wsl_path("/already/posix"), std::path::PathBuf::from("/already/posix"));
+        assert_eq!(
+            super::win_to_wsl_path("\\\\wsl.localhost\\Ubuntu\\root\\workspaces\\量化学习\\行情\\quant_data_v2\\.sync_tmp\\2026(1).parquet"),
+            std::path::PathBuf::from("/root/workspaces/量化学习/行情/quant_data_v2/.sync_tmp/2026(1).parquet")
+        );
+        assert_eq!(
+            super::win_to_wsl_path("\\\\wsl$\\Ubuntu\\tmp\\x.jsonl"),
+            std::path::PathBuf::from("/tmp/x.jsonl")
+        );
     }
 }
