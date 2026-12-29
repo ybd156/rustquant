@@ -900,7 +900,7 @@ fn execute_selected(
                 Some(cm) => cm,
                 None => {
                     rep.message =
-                        "缺少可转债日线面板（ext_data/cb/cb_daily_panel.parquet），未执行".into();
+                        "缺少可转债日线面板（分片库 cb_valuation 数据集或原始 ext_data/cb/cb_daily_panel.parquet），未执行".into();
                     rep.latest_date = pool.last_date.clone();
                     report.reports.push(rep);
                     continue;
