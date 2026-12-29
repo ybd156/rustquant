@@ -290,6 +290,11 @@ fn cli_staging_root(cli: &str, local_dir: &Path) -> (PathBuf, bool) {
 /// 非盘符路径原样返回。Windows 侧 node 写出的 browse JSONL / 下载文件路径需要它才能被 Linux 读取。
 fn win_to_wsl_path(fp: &str) -> PathBuf {
     let mut s = fp.trim();
+    // 原生 Windows 上 CLI 返回的就是本机可用路径（C:\...），不能转成 /mnt/c/...；
+    // 只有 WSL 里跨到 Windows 侧 node 才需要把盘符/UNC 路径转回 Linux 路径。
+    if !is_wsl() {
+        return PathBuf::from(s);
+    }
     if let Some(rest) = s.strip_prefix("\\\\?\\") {
         s = rest;
     }
@@ -1661,6 +1666,7 @@ mod tests {
         assert_eq!(super::wsl_path_to_windows(std::path::Path::new("relative/path")), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn win_to_wsl_path_maps_drive_paths() {
         assert_eq!(
