@@ -28,6 +28,7 @@ mod ths;
 mod wq;
 mod rt;
 mod theme;
+mod updater;
 
 use std::fs;
 use std::path::PathBuf;
@@ -181,6 +182,8 @@ impl App {
         report_tab: usize,
     ) -> Self {
         setup_style(&cc.egui_ctx);
+        // 软件自动更新：启动时后台检查 GitHub 最新 Release，发现新版本自动下载替换并重启。
+        crate::updater::init(&cc.egui_ctx);
         let (job_tx, msg_rx) = spawn_worker(root.clone(), cc.egui_ctx.clone());
         // 最新交易日取自基准指数日线（Date 是 1970-01-01 起的天数）；
         // 找不到数据时留空，绝不把 YYYYMMDD 字面量当 Date 格式化（曾显示成 57443-05-09）。

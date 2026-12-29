@@ -3883,6 +3883,7 @@ name = "qdesk"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "hex",
  "image",
  "qcore",
  "qdata",
@@ -3892,7 +3893,9 @@ dependencies = [
  "qths",
  "qupstream",
  "qwencai",
+ "reqwest",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

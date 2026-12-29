@@ -17,7 +17,7 @@
 | 6 | 同花顺连接 | 网关连接测试（默认 `http://127.0.0.1:19312`）、资金/持仓只读、thsapi 版本与更新、下单开关（默认关闭，开启需二次确认） |
 | 7 | 问财选股 | 自然语言选股，结果可存为选股池供回测/选股使用 |
 | 8 | 实时行情 | 自选行情 + 财经快讯 + 策略信号（落 `realtime.duckdb`）+ 自动分析（政策/快讯要点摘要、情绪/重要度、盘中信号）+ 政策动态筛选（官方政策源分类/标签/关联股/重要度/情绪，可按类别与关键词筛选并一键加自选） |
-| 9 | 设置 | 数据目录、运行日志、交易成本、主题、关于 |
+| 9 | 设置 | 数据目录、软件更新（当前版本 / 检查更新 / 立即更新并重启）、运行日志、交易成本、主题、关于 |
 | 10 | 虚拟资金池 | 每策略独立资金池（初始资金/起始日期/参数自由设置）+ 自动虚拟交易：池列表、新建/编辑/重置/归档、净值曲线 vs 沪深300、持仓浮盈、委托/成交流水、一键「立即执行调仓」、自动模式开关 |
 | 11 | 盘中预测 | 分钟线 7 因子横截面打分（波动率/振幅/最大单分钟涨跌/跳空/尾盘放量/早盘放量）→ 预测名单（方向/得分/置信度/理由），点选查看分时走势与因子贡献；叠加实时行情最新价；「分钟级回测」按信号日 14:30 打分、次日开盘买入、T+1 开盘卖出（涨跌停/ST/停牌/费用约束） |
 | 12 | 日历 | 交易日历月视图（交易日/休市标记、今日高亮、点击选日/翻月）；当日事件按财经日历 / 新股申购 / 限售解禁 / 财报预约 / 分红除权 五类展示，下方列出本月事件；交易日历 DB 优先（分片库 `calendar`，回退本地 `reference/trade_calendar.parquet`），其余事件源接入 `qrealtime` 日历后端后自动显示（未接入时明确提示空态） |
@@ -69,6 +69,7 @@
 
 - **只通过 GitHub Actions 编译**（`.github/workflows/ci.yml`，`windows-latest`）：`cargo build --release --workspace` → `cargo test --release --workspace` → 上传 artifact `rustquant-windows-x64`（`rustquant.exe`、`rustquant-desktop.exe`、`qupstream.exe`、`duckdb.dll`；`qupstream.exe` 即上述扩展数据采集 CLI `qupstream ext` 与上游同步/只读查询工具，需与同目录 `duckdb.dll` 一起使用）。本机不执行 cargo/rustc 编译（t87 起允许本机 WSL 原生工具链 cargo 编译/测试用于开发验证；发布产物仍只来自 GitHub CI）。
 - 更新本机程序：CI 绿灯后下载 artifact，解压到 `bin/` 替换同名文件。
+- **桌面端自动更新（GitHub Releases，有新删旧）**：`main` 上 CI 构建/测试通过后，`release` job 自动发布 `v0.1.<run_number>`（资产含 `rustquant-desktop.exe`、`rustquant.exe`、`qupstream.exe`、`duckdb.dll`），发布成功后删除除本次外的全部旧 Release 与 tag。桌面端启动时后台查询 GitHub 最新 Release，发现 tag 比自身构建版本新就下载 `rustquant-desktop.exe`（有 SHA-256 时校验）→ 重命名当前程序为 `.old-<pid>` → 写入新程序 → 以原参数重启 → 退出旧进程；下次启动自动清理 `.old-*`。设置页「软件更新」卡片显示当前版本、检查状态与下载进度，可手动「检查更新 / 立即更新并重启」。环境变量 `RUSTQUANT_UPDATE_CHECK=0` 跳过启动检查，`RUSTQUANT_UPDATE_AUTO=0` 只提示不自动安装。详见 `docs/auto-update.md`。
 - 上游自动同步（每周）：`upstream-sync-ths.yml` 更新 `crates/qths/UPSTREAM.json`（luffy953/ths-trade 最新 commit、jyApiZx/thsapi 最新 release 与资产 URL/sha256），不把二进制提交进 git。
 - 夸克网盘数据上游自动同步（每周）：`upstream-sync-quark.yml` 更新 `crates/qdesk/UPSTREAM_QUARK.json`（insogao/a-stock-quark 最新 commit、`sync_datahub.py`/`test_sync_datahub.py`/`data_status.json`/`README.md` 的 sha256 与数据最新日期）；上游 `sync_datahub.py` 指纹变化时 PR 标 ⚠ 由人工对照 Rust 移植版 `crates/qupstream/src/sync_datahub.rs` 复核，不下载数据文件。
 - 上游同步与只读查询工具：Rust crate `qupstream`（`qupstream upstream-sync --kind quark|ths|wencai`、`qupstream sync-datahub`、`qupstream ddb [SQL]`）；仓库内不含 `.py` 脚本，临时研究脚本放在仓库外 `_scratch/`。
