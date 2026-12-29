@@ -1,0 +1,888 @@
+//! 今日复盘页（tab = 18）：一屏汇总「最新每日总结报告 + 自选股实时行情 + 财经快讯 + 策略信号 + 虚拟盘」。
+//!
+//! 数据来源：
+//! - 报告：`docs/daily/index.json` → `latest` → `docs/daily/daily/{date}.json`（t88_daily_summary.py / t28 生成，含
+//!   market / board / signals / attention / events / virtual / verdict / pending / risks）；
+//! - 实时：`qrealtime`（自选股行情 + 7x24 快讯；自选列表来自 `.cache/settings.json` 的 `realtime.watchlist`）；
+//! - 虚拟盘：报告 JSON 的 `virtual.pools`（paper.duckdb 的只读快照，由报告生成脚本读取）。
+//!
+//! 「一键刷新」= 重读报告 + 重抓自选行情与快讯；此外每 15 秒检查报告文件 mtime，变化时自动重读，
+//! 交易时段每 30 秒自动重抓一次行情（非交易时段不自动抓）。
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui;
+use egui::RichText;
+use qrealtime::time::{format_beijing, is_trading_session, now_unix};
+use qrealtime::{
+    default_watchlist, fetch_news_with, fetch_quotes_with, normalize_code, HttpClient, NewsItem,
+    Quote,
+};
+
+use crate::theme::*;
+
+enum Msg {
+    Report(Result<(serde_json::Value, String, String), String>),
+    Live(Result<(Vec<Quote>, Vec<NewsItem>), String>),
+}
+
+pub struct ReviewState {
+    ctx: egui::Context,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    report: Option<serde_json::Value>,
+    report_date: String,
+    report_path: String,
+    report_mtime: Option<SystemTime>,
+    quotes: Vec<Quote>,
+    news: Vec<NewsItem>,
+    watchlist: Vec<String>,
+    loading_report: bool,
+    loading_live: bool,
+    loaded: bool,
+    error: Option<String>,
+    live_error: Option<String>,
+    last_update: Option<i64>,
+    last_check: Instant,
+    last_live_fetch: Option<Instant>,
+    refreshes: u32,
+}
+
+fn settings_path() -> PathBuf {
+    qcore::workspace_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".cache")
+        .join("settings.json")
+}
+
+fn load_watchlist() -> Vec<String> {
+    let path = settings_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            for key in ["realtime", "rt"] {
+                if let Some(arr) = v.get(key).and_then(|x| x.get("watchlist")).and_then(|x| x.as_array())
+                {
+                    let list: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .filter_map(|s| normalize_code(s).ok())
+                        .collect();
+                    if !list.is_empty() {
+                        return list;
+                    }
+                }
+            }
+        }
+    }
+    default_watchlist()
+}
+
+fn docs_daily_dir() -> PathBuf {
+    let (dir, _) = crate::daily::resolve_docs_dir();
+    dir
+}
+
+fn file_mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
+}
+
+fn load_report() -> Result<(serde_json::Value, String, String), String> {
+    let dir = docs_daily_dir();
+    let idx_path = dir.join("index.json");
+    let text = std::fs::read_to_string(&idx_path)
+        .map_err(|e| format!("读取 {} 失败：{e}", idx_path.display()))?;
+    let idx: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 index.json 失败：{e}"))?;
+    let latest = idx
+        .get("latest")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if latest.is_empty() {
+        return Err("index.json 中 latest 为空（尚未生成每日报告）".to_string());
+    }
+    let jpath = dir.join(format!("{latest}.json"));
+    let jtext = std::fs::read_to_string(&jpath)
+        .map_err(|e| format!("读取 {} 失败：{e}", jpath.display()))?;
+    let rep: serde_json::Value =
+        serde_json::from_str(&jtext).map_err(|e| format!("解析 {}.json 失败：{e}", latest))?;
+    Ok((rep, latest, jpath.display().to_string()))
+}
+
+fn jstr(v: &serde_json::Value, k: &str) -> String {
+    v.get(k)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn jf(v: &serde_json::Value, k: &str) -> Option<f64> {
+    v.get(k).and_then(|x| x.as_f64())
+}
+
+fn ji(v: &serde_json::Value, k: &str) -> Option<i64> {
+    v.get(k).and_then(|x| x.as_i64())
+}
+
+fn jarr<'a>(v: &'a serde_json::Value, k: &str) -> &'a [serde_json::Value] {
+    v.get(k).and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[])
+}
+
+fn pct(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:+.2}%", x * 100.0),
+        None => "—".to_string(),
+    }
+}
+
+fn num(v: Option<f64>, dec: usize) -> String {
+    match v {
+        Some(x) => format!("{x:.dec$}"),
+        None => "—".to_string(),
+    }
+}
+
+impl ReviewState {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        Self {
+            ctx,
+            tx,
+            rx,
+            report: None,
+            report_date: String::new(),
+            report_path: String::new(),
+            report_mtime: None,
+            quotes: Vec::new(),
+            news: Vec::new(),
+            watchlist: load_watchlist(),
+            loading_report: false,
+            loading_live: false,
+            loaded: false,
+            error: None,
+            live_error: None,
+            last_update: None,
+            last_check: Instant::now(),
+            last_live_fetch: None,
+            refreshes: 0,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading_report || self.loading_live
+    }
+
+    pub fn ready_for_shot(&self) -> bool {
+        self.loaded && !self.is_loading()
+    }
+
+    pub fn nav_badge(&self) -> Option<String> {
+        if self.is_loading() {
+            Some("载入".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn topbar_summary(&self) -> String {
+        if let Some(e) = &self.error {
+            return format!("今日复盘加载失败：{e}");
+        }
+        if self.report_date.is_empty() {
+            return "最新每日报告 + 自选行情 + 快讯 + 策略信号 + 虚拟盘".to_string();
+        }
+        format!(
+            "报告 {} · 自选 {} 只 · 快讯 {} 条",
+            self.report_date,
+            self.quotes.len(),
+            self.news.len()
+        )
+    }
+
+    fn start_load_report(&mut self) {
+        if self.loading_report {
+            return;
+        }
+        self.loading_report = true;
+        self.error = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = load_report();
+            let _ = tx.send(Msg::Report(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_load_live(&mut self) {
+        if self.loading_live {
+            return;
+        }
+        self.loading_live = true;
+        self.live_error = None;
+        self.watchlist = load_watchlist();
+        let codes = self.watchlist.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let client = HttpClient::default_client();
+            let mut errs: Vec<String> = Vec::new();
+            let quotes = if codes.is_empty() {
+                Vec::new()
+            } else {
+                match fetch_quotes_with(&client, &codes) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        errs.push(format!("行情：{e:#}"));
+                        Vec::new()
+                    }
+                }
+            };
+            let news = match fetch_news_with(&client, 40) {
+                Ok(n) => n,
+                Err(e) => {
+                    errs.push(format!("快讯：{e:#}"));
+                    Vec::new()
+                }
+            };
+            let res = if quotes.is_empty() && news.is_empty() && !errs.is_empty() {
+                Err(errs.join("；"))
+            } else {
+                Ok((quotes, news))
+            };
+            let _ = tx.send(Msg::Live(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 一键刷新：重读报告 + 重抓自选行情与快讯。
+    pub fn refresh(&mut self) {
+        self.refreshes = self.refreshes.saturating_add(1);
+        self.last_live_fetch = Some(Instant::now());
+        self.start_load_report();
+        self.start_load_live();
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded || self.loading_report {
+            return;
+        }
+        self.last_live_fetch = Some(Instant::now());
+        self.start_load_report();
+        self.start_load_live();
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Report(Ok((rep, date, path))) => {
+                    self.loading_report = false;
+                    self.loaded = true;
+                    self.error = None;
+                    self.report = Some(rep);
+                    self.report_date = date;
+                    self.report_path = path.clone();
+                    self.report_mtime = file_mtime(std::path::Path::new(&path));
+                }
+                Msg::Report(Err(e)) => {
+                    self.loading_report = false;
+                    self.loaded = true;
+                    self.error = Some(e);
+                }
+                Msg::Live(Ok((quotes, news))) => {
+                    self.loading_live = false;
+                    self.live_error = None;
+                    if !quotes.is_empty() {
+                        self.quotes = quotes;
+                    }
+                    if !news.is_empty() {
+                        self.news = news;
+                    }
+                    self.last_update = Some(now_unix());
+                }
+                Msg::Live(Err(e)) => {
+                    self.loading_live = false;
+                    self.live_error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// 自动刷新：每 15 秒检查报告 mtime（变化即重读）；交易时段每 30 秒重抓一次实时。
+    fn auto_check(&mut self) {
+        if self.last_check.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        self.last_check = Instant::now();
+        let cur = file_mtime(std::path::Path::new(&self.report_path));
+        if cur.is_some() && cur != self.report_mtime {
+            self.report_mtime = cur;
+            self.start_load_report();
+        }
+        if is_trading_session(now_unix()) {
+            let due = self
+                .last_live_fetch
+                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if due {
+                self.last_live_fetch = Some(Instant::now());
+                self.start_load_live();
+            }
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.ensure_loaded();
+        self.poll();
+        self.auto_check();
+
+        strip_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "今日复盘");
+                ui.label(
+                    RichText::new("市场概况 · 自选实时行情 · 策略信号 · 虚拟盘 · 关注度与事件 · 快讯")
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.is_loading() { "刷新中…" } else { "一键刷新" };
+                    if primary_button_sized(ui, label, !self.is_loading(), 86.0, 28.0) {
+                        self.refresh();
+                    }
+                    if let Some(ts) = self.last_update {
+                        let hm: String = format_beijing(ts).chars().skip(11).take(5).collect();
+                        pill_info(ui, "更新", &hm);
+                    }
+                    if !self.report_date.is_empty() {
+                        pill_info(ui, "报告", &self.report_date);
+                    }
+                    pill(ui, "自动刷新 15s", ACCENT);
+                });
+            });
+        });
+        ui.add_space(8.0);
+
+        if let Some(e) = &self.error {
+            strip_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("报告加载失败：{e}（可点『一键刷新』重试）"))
+                        .size(FS_SMALL)
+                        .color(UP),
+                );
+            });
+            ui.add_space(8.0);
+        }
+
+        let report = self.report.clone();
+        let quotes = self.quotes.clone();
+        let news = self.news.clone();
+        let live_error = self.live_error.clone();
+        let loading = self.is_loading();
+
+        // 滚动由 main.rs 的 main_scroll 统一处理（避免嵌套 ScrollArea 导致内容被裁剪）。
+        {
+                let Some(rep) = report.as_ref() else {
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(24.0);
+                            if loading {
+                                ui.spinner();
+                                ui.label(RichText::new("正在加载最新每日报告…").size(FS_H2).color(MUTED));
+                            } else {
+                                ui.label(RichText::new("尚无每日报告").size(FS_H2).color(TEXT));
+                            }
+                            ui.add_space(24.0);
+                        });
+                    });
+                    return;
+                };
+                self.market_section(ui, rep);
+                ui.add_space(8.0);
+                self.quotes_section(ui, &quotes, live_error.as_deref(), loading);
+                ui.add_space(8.0);
+                self.signals_section(ui, rep);
+                ui.add_space(8.0);
+                self.paper_section(ui, rep);
+                ui.add_space(8.0);
+                self.attention_section(ui, rep);
+                ui.add_space(8.0);
+                self.news_section(ui, &news, rep);
+                ui.add_space(16.0);
+        }
+    }
+
+    fn section_header(ui: &mut egui::Ui, title: &str, sub: &str) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(FS_H2).strong().color(TEXT));
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(FS_MICRO).color(FAINT));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    fn market_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
+        let m = rep.get("market").unwrap_or(&serde_json::Value::Null);
+        let b = m.get("breadth").unwrap_or(&serde_json::Value::Null);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let date = jstr(m, "date");
+            Self::section_header(ui, "市场概况", &date);
+            ui.columns(5, |cols| {
+                let sh = jarr(m, "indices")
+                    .iter()
+                    .find(|i| jstr(i, "symbol") == "000001.SH");
+                let p = sh.and_then(|x| jf(x, "pct"));
+                kpi_card(
+                    &mut cols[0],
+                    "上证指数",
+                    &num(sh.and_then(|x| jf(x, "close")), 2),
+                    p.map(sign_color).unwrap_or(MUTED),
+                    &pct(p),
+                );
+                let hs = jarr(m, "indices")
+                    .iter()
+                    .find(|i| jstr(i, "symbol") == "000300.SH");
+                let p = hs.and_then(|x| jf(x, "pct"));
+                kpi_card(
+                    &mut cols[1],
+                    "沪深300",
+                    &num(hs.and_then(|x| jf(x, "close")), 2),
+                    p.map(sign_color).unwrap_or(MUTED),
+                    &pct(p),
+                );
+                kpi_card(
+                    &mut cols[2],
+                    "全市场成交",
+                    &format!("{:.0} 亿", jf(m, "amount_yi").unwrap_or(0.0)),
+                    TEXT,
+                    &format!("较前日 {}", pct(jf(m, "amount_chg"))),
+                );
+                kpi_card(
+                    &mut cols[3],
+                    "涨 / 跌",
+                    &format!("{} / {}", ji(b, "up").unwrap_or(0), ji(b, "down").unwrap_or(0)),
+                    TEXT,
+                    &format!(
+                        "平 {} · 上涨占比 {:.1}%",
+                        ji(b, "flat").unwrap_or(0),
+                        jf(b, "up_ratio").unwrap_or(0.0) * 100.0
+                    ),
+                );
+                kpi_card(
+                    &mut cols[4],
+                    "涨停 / 跌停",
+                    &format!(
+                        "{} / {}",
+                        ji(b, "limit_up").unwrap_or(0),
+                        ji(b, "limit_down").unwrap_or(0)
+                    ),
+                    TEXT,
+                    &format!("炸板 {}", ji(b, "touched_up").unwrap_or(0)),
+                );
+            });
+            ui.add_space(8.0);
+            let idx = jarr(m, "indices");
+            if !idx.is_empty() {
+                egui::Grid::new("review_idx_grid")
+                    .num_columns(5)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in ["指数", "收盘", "涨跌", "近5日", "近20日"] {
+                            ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                        }
+                        ui.end_row();
+                        for it in idx {
+                            ui.label(RichText::new(jstr(it, "name")).size(FS_SMALL).color(TEXT));
+                            ui.label(RichText::new(num(jf(it, "close"), 2)).size(FS_SMALL).color(TEXT));
+                            let p = jf(it, "pct");
+                            ui.label(
+                                RichText::new(pct(p))
+                                    .size(FS_SMALL)
+                                    .color(p.map(sign_color).unwrap_or(MUTED)),
+                            );
+                            let r5 = jf(it, "ret5");
+                            ui.label(
+                                RichText::new(pct(r5))
+                                    .size(FS_SMALL)
+                                    .color(r5.map(sign_color).unwrap_or(MUTED)),
+                            );
+                            let r20 = jf(it, "ret20");
+                            ui.label(
+                                RichText::new(pct(r20))
+                                    .size(FS_SMALL)
+                                    .color(r20.map(sign_color).unwrap_or(MUTED)),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+            let sec = m.get("sectors").unwrap_or(&serde_json::Value::Null);
+            let top = jarr(sec, "top");
+            let bottom = jarr(sec, "bottom");
+            if !top.is_empty() || !bottom.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("行业领涨").size(FS_MICRO).color(FAINT));
+                    for s in top.iter().take(4) {
+                        let p = jf(s, "pct");
+                        pill(ui, &format!("{} {}", jstr(s, "name"), pct(p)), p.map(sign_color).unwrap_or(MUTED));
+                    }
+                    ui.label(RichText::new("领跌").size(FS_MICRO).color(FAINT));
+                    for s in bottom.iter().take(4) {
+                        let p = jf(s, "pct");
+                        pill(ui, &format!("{} {}", jstr(s, "name"), pct(p)), p.map(sign_color).unwrap_or(MUTED));
+                    }
+                });
+            }
+        });
+    }
+
+    fn quotes_section(
+        &self,
+        ui: &mut egui::Ui,
+        quotes: &[Quote],
+        live_error: Option<&str>,
+        loading: bool,
+    ) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::section_header(ui, "自选股实时行情", &format!("{} 只 · 来源 qrealtime（东财→腾讯→新浪）", self.watchlist.len()));
+            if let Some(e) = live_error {
+                ui.label(RichText::new(format!("实时抓取失败：{e}")).size(FS_SMALL).color(UP));
+            }
+            if quotes.is_empty() {
+                ui.label(
+                    RichText::new(if loading {
+                        "正在抓取自选行情…"
+                    } else {
+                        "暂无行情，点击右上角『一键刷新』"
+                    })
+                    .size(FS_SMALL)
+                    .color(MUTED),
+                );
+                return;
+            }
+            egui::Grid::new("review_quotes_grid")
+                .num_columns(6)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for h in ["代码", "名称", "现价", "涨跌", "成交额(亿)", "时间"] {
+                        ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                    }
+                    ui.end_row();
+                    for q in quotes {
+                        ui.label(RichText::new(&q.code).size(FS_SMALL).color(TEXT));
+                        ui.label(RichText::new(&q.name).size(FS_SMALL).color(TEXT));
+                        ui.label(RichText::new(format!("{:.2}", q.price)).size(FS_SMALL).color(TEXT));
+                        ui.label(
+                            RichText::new(format!("{:+.2}%", q.pct))
+                                .size(FS_SMALL)
+                                .color(sign_color(q.pct)),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.2}", q.amount / 1e8))
+                                .size(FS_SMALL)
+                                .color(MUTED),
+                        );
+                        let hm: String = format_beijing(q.ts).chars().skip(11).take(5).collect();
+                        ui.label(RichText::new(hm).size(FS_MICRO).color(FAINT));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn signals_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::section_header(ui, "策略信号与候选", "来自最新每日报告（paper_candidates / walkforward）");
+            let v = rep.get("verdict").unwrap_or(&serde_json::Value::Null);
+            if jstr(v, "sell_date") != "" {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "最新已结算 {} → {}",
+                            jstr(v, "buy_date"),
+                            jstr(v, "sell_date")
+                        ))
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                    );
+                    let r = jf(v, "ret");
+                    ui.label(RichText::new(format!("组合 {}", pct(r))).size(FS_SMALL).color(r.map(sign_color).unwrap_or(TEXT)));
+                    let ex = jf(v, "excess");
+                    ui.label(RichText::new(format!("超额 {}", pct(ex))).size(FS_SMALL).color(ex.map(sign_color).unwrap_or(TEXT)));
+                    ui.label(
+                        RichText::new(format!(
+                            "命中 {:.0}% · IC {}",
+                            jf(v, "hit_rate").unwrap_or(0.0) * 100.0,
+                            num(jf(v, "ic"), 2)
+                        ))
+                        .size(FS_SMALL)
+                        .color(MUTED),
+                    );
+                });
+            }
+            let pd = rep.get("pending").unwrap_or(&serde_json::Value::Null);
+            if jstr(pd, "buy_date") != "" {
+                let r = jf(pd, "avg_ret_since_buy");
+                ui.label(
+                    RichText::new(format!(
+                        "在途 {} 只（{} 买入，预计 {} 结算）：浮动 {}",
+                        ji(pd, "n_picks").unwrap_or(0),
+                        jstr(pd, "buy_date"),
+                        jstr(pd, "expected_sell_date"),
+                        pct(r)
+                    ))
+                    .size(FS_SMALL)
+                    .color(MUTED),
+                );
+            }
+            let sig = rep.get("signals").unwrap_or(&serde_json::Value::Null);
+            let td = jstr(sig, "trade_date");
+            let counts = sig.get("counts").and_then(|c| c.as_object());
+            if let Some(c) = counts {
+                let parts: Vec<String> = c.iter().map(|(k, v)| format!("{k} {}", v.as_i64().unwrap_or(0))).collect();
+                ui.label(
+                    RichText::new(format!("候选（{}）：{}", td, parts.join(" · ")))
+                        .size(FS_SMALL)
+                        .color(TEXT),
+                );
+            }
+            let b5 = jarr(sig, "b_all5");
+            if !b5.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("b_all5 Top10").size(FS_MICRO).color(FAINT));
+                egui::Grid::new("review_b5_grid")
+                    .num_columns(6)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in ["排名", "代码", "名称", "评分", "收盘", "当日"] {
+                            ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                        }
+                        ui.end_row();
+                        for x in b5.iter().take(10) {
+                            ui.label(RichText::new(ji(x, "rank").map(|r| r.to_string()).unwrap_or_default()).size(FS_SMALL).color(MUTED));
+                            ui.label(RichText::new(jstr(x, "code")).size(FS_SMALL).color(TEXT));
+                            ui.label(RichText::new(jstr(x, "name")).size(FS_SMALL).color(TEXT));
+                            ui.label(RichText::new(num(jf(x, "score"), 4)).size(FS_SMALL).color(TEXT));
+                            ui.label(RichText::new(num(jf(x, "close"), 2)).size(FS_SMALL).color(TEXT));
+                            let p = jf(x, "pct");
+                            ui.label(RichText::new(pct(p)).size(FS_SMALL).color(p.map(sign_color).unwrap_or(MUTED)));
+                            ui.end_row();
+                        }
+                    });
+            }
+            let wf = jarr(sig, "wf_current");
+            if !wf.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("wf_current Top5").size(FS_MICRO).color(FAINT));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for x in wf.iter().take(5) {
+                        let p = jf(x, "pct");
+                        pill(
+                            ui,
+                            &format!("{} {} {}", jstr(x, "code"), jstr(x, "name"), pct(p)),
+                            p.map(sign_color).unwrap_or(MUTED),
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    fn paper_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let vt = rep.get("virtual").unwrap_or(&serde_json::Value::Null);
+            let pools = jarr(vt, "pools");
+            Self::section_header(ui, "虚拟资金池", &format!("{} 个池 · 只追加账本", pools.len()));
+            let st = rep.get("paper_auto").and_then(|p| p.get("state")).unwrap_or(&serde_json::Value::Null);
+            if jstr(st, "last_status") != "" {
+                ui.label(
+                    RichText::new(format!(
+                        "每日自动任务：{} · 上次检查 {} · 数据日 {} · {}",
+                        jstr(st, "last_status"),
+                        jstr(st, "last_check_at"),
+                        jstr(st, "last_data_date"),
+                        jstr(st, "last_message")
+                    ))
+                    .size(FS_MICRO)
+                    .color(MUTED),
+                );
+            }
+            if pools.is_empty() {
+                ui.label(RichText::new("尚无虚拟资金池（在『虚拟资金池』页创建）").size(FS_SMALL).color(MUTED));
+                return;
+            }
+            egui::Grid::new("review_pools_grid")
+                .num_columns(6)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for h in ["池", "名称", "策略", "净值", "累计", "持仓"] {
+                        ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                    }
+                    ui.end_row();
+                    for p in pools {
+                        ui.label(RichText::new(jstr(p, "pool_id")).size(FS_SMALL).color(TEXT));
+                        ui.label(RichText::new(jstr(p, "name")).size(FS_SMALL).color(TEXT));
+                        ui.label(RichText::new(jstr(p, "strategy")).size(FS_SMALL).color(MUTED));
+                        ui.label(RichText::new(num(jf(p, "nav"), 4)).size(FS_SMALL).color(TEXT));
+                        let c = jf(p, "cum_ret");
+                        ui.label(RichText::new(pct(c)).size(FS_SMALL).color(c.map(sign_color).unwrap_or(MUTED)));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 只 · {}",
+                                ji(p, "n_positions").unwrap_or(0),
+                                jstr(p, "nav_date")
+                            ))
+                            .size(FS_SMALL)
+                            .color(MUTED),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn attention_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let at = rep.get("attention").unwrap_or(&serde_json::Value::Null);
+            Self::section_header(ui, "关注度与事件", &jstr(at, "date"));
+            ui.columns(2, |cols| {
+                for (ci, key, title) in [
+                    (0usize, "em", "东方财富人气榜 Top5"),
+                    (1usize, "ths", "同花顺热榜 Top5"),
+                ] {
+                    let col = &mut cols[ci];
+                    col.label(RichText::new(title).size(FS_MICRO).color(FAINT));
+                    let rows = jarr(at, key);
+                    if rows.is_empty() {
+                        col.label(RichText::new("暂无数据").size(FS_SMALL).color(FAINT));
+                    }
+                    for x in rows.iter().take(5) {
+                        let p = jf(x, "pct");
+                        col.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}. {} {}",
+                                    ji(x, "rank").unwrap_or(0),
+                                    jstr(x, "code"),
+                                    jstr(x, "name")
+                                ))
+                                .size(FS_SMALL)
+                                .color(TEXT),
+                            );
+                            ui.label(RichText::new(pct(p)).size(FS_SMALL).color(p.map(sign_color).unwrap_or(MUTED)));
+                        });
+                    }
+                }
+            });
+            let ev = rep.get("events").unwrap_or(&serde_json::Value::Null);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "名单相关：解禁 {} 条 · 龙虎榜 {} 条 · 公告 {} 条 · 央视新闻 {} 条",
+                    ji(ev, "unlocks_relevant_count").unwrap_or(0),
+                    jarr(ev, "lhb").len(),
+                    ji(ev, "announcements_picks").unwrap_or(0),
+                    ji(ev, "cctv").unwrap_or(0)
+                ))
+                .size(FS_SMALL)
+                .color(MUTED),
+            );
+            let risks = jarr(rep, "risks");
+            if !risks.is_empty() {
+                ui.add_space(4.0);
+                for r in risks.iter().take(5) {
+                    let lvl = jstr(r, "level");
+                    let color = if lvl == "warn" || lvl == "high" { UP } else { MUTED };
+                    ui.label(RichText::new(format!("• {}", jstr(r, "text"))).size(FS_SMALL).color(color));
+                }
+            }
+        });
+    }
+
+    fn news_section(&self, ui: &mut egui::Ui, news: &[NewsItem], rep: &serde_json::Value) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let nw = rep.get("news").unwrap_or(&serde_json::Value::Null);
+            let cutoff = jstr(nw, "cutoff");
+            Self::section_header(
+                ui,
+                "财经快讯",
+                &format!(
+                    "实时抓取 {} 条 · 报告统计截至 {}",
+                    news.len(),
+                    if cutoff.is_empty() { "—" } else { &cutoff }
+                ),
+            );
+            if news.is_empty() {
+                ui.label(RichText::new("暂无快讯，点击右上角『一键刷新』").size(FS_SMALL).color(MUTED));
+                return;
+            }
+            let mut shown = 0usize;
+            for n in news {
+                if shown >= 12 {
+                    break;
+                }
+                let title = if n.title.trim().is_empty() {
+                    n.content.chars().take(60).collect::<String>()
+                } else {
+                    n.title.clone()
+                };
+                if title.trim().is_empty() {
+                    continue;
+                }
+                shown += 1;
+                let hm: String = format_beijing(n.ts).chars().skip(5).take(11).collect();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(hm).size(FS_MICRO).color(FAINT));
+                    ui.label(RichText::new(&n.source).size(FS_MICRO).color(ACCENT));
+                    ui.label(RichText::new(title).size(FS_SMALL).color(TEXT));
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{jarr, jf, ji, jstr, num, pct};
+
+    #[test]
+    fn pct_and_num_format_missing_as_dash() {
+        assert_eq!(pct(Some(0.0123)), "+1.23%");
+        assert_eq!(pct(Some(-0.05)), "-5.00%");
+        assert_eq!(pct(None), "—");
+        assert_eq!(num(Some(3553.671), 2), "3553.67");
+        assert_eq!(num(None, 2), "—");
+    }
+
+    #[test]
+    fn json_accessors_handle_missing_and_wrong_type() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"s":"abc","n":1.5,"i":7,"a":[1,2],"bad":null}"#,
+        )
+        .unwrap();
+        assert_eq!(jstr(&v, "s"), "abc");
+        assert_eq!(jstr(&v, "missing"), "");
+        assert_eq!(jstr(&v, "n"), "");
+        assert_eq!(jf(&v, "n"), Some(1.5));
+        assert_eq!(jf(&v, "i"), Some(7.0));
+        assert_eq!(jf(&v, "s"), None);
+        assert_eq!(ji(&v, "i"), Some(7));
+        assert_eq!(ji(&v, "n"), None);
+        assert_eq!(jarr(&v, "a").len(), 2);
+        assert_eq!(jarr(&v, "missing").len(), 0);
+        assert_eq!(jarr(&v, "s").len(), 0);
+    }
+}

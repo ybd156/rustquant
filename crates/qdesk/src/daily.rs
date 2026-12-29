@@ -84,6 +84,10 @@ pub struct DailyState {
     last_check: Instant,
     /// 本次进入页面后是否已检查过刷新（防止未初始化时立刻重复加载）。
     checked_once: bool,
+    /// 上次自动检测到 index.json 变化并重载索引的时间（展示用）。
+    last_auto_reload: Option<SystemTime>,
+    /// 自动重载次数。
+    auto_reloads: u32,
 }
 
 impl DailyState {
@@ -105,6 +109,8 @@ impl DailyState {
             last_mtime: None,
             last_check: Instant::now(),
             checked_once: false,
+            last_auto_reload: None,
+            auto_reloads: 0,
         }
     }
 
@@ -191,6 +197,11 @@ impl DailyState {
                         .as_ref()
                         .and_then(|i| i.reports.get(prev_selected))
                         .map(|r| r.key.clone());
+                    // 若之前选中的是「旧的最新日报」，新索引到来后跟随新最新（index 0）。
+                    let prev_on_latest = match (&prev_key, self.index.as_ref()) {
+                        (Some(k), Some(old)) => !old.latest.is_empty() && *k == old.latest,
+                        _ => true,
+                    };
                     self.index = Some(index);
                     let n = self.index.as_ref().map(|i| i.reports.len()).unwrap_or(0);
                     if n == 0 {
@@ -198,13 +209,13 @@ impl DailyState {
                         self.content = None;
                         self.loading_content = false;
                     } else {
-                        let new_sel = prev_key
-                            .and_then(|k| {
-                                self.index
-                                    .as_ref()
-                                    .and_then(|i| i.reports.iter().position(|r| r.key == k))
-                            })
-                            .unwrap_or(0);
+                        let keys: Vec<String> = self
+                            .index
+                            .as_ref()
+                            .map(|i| i.reports.iter().map(|r| r.key.clone()).collect())
+                            .unwrap_or_default();
+                        let new_sel =
+                            pick_selection(prev_key.as_deref(), prev_on_latest, &keys);
                         self.selected = new_sel.min(n - 1);
                         self.content = None;
                         self.start_load_content(self.selected);
@@ -256,7 +267,9 @@ impl DailyState {
         let m = index_mtime(&self.docs_dir);
         if m != self.last_mtime {
             self.last_mtime = m;
-            // 索引变化：后台重载索引，保留当前选中项（按 key 匹配）。
+            self.last_auto_reload = Some(SystemTime::now());
+            self.auto_reloads = self.auto_reloads.saturating_add(1);
+            // 索引变化：后台重载索引；若原本停在最新日报，会自动跟随新最新（见 poll）。
             self.start_load_index();
         }
     }
@@ -332,6 +345,23 @@ impl DailyState {
                                 .size(FS_MICRO)
                                 .color(FAINT),
                         );
+                    }
+                    let auto = if self.auto_reloads > 0 {
+                        format!("自动刷新 · 已检测到更新 ×{}（每 2 秒检查 index.json）", self.auto_reloads)
+                    } else {
+                        "自动刷新 · 每 2 秒检查 index.json".to_string()
+                    };
+                    ui.label(RichText::new(auto).size(FS_MICRO).color(FAINT));
+                    if self.auto_reloads > 0 {
+                        let on_latest = self
+                            .index
+                            .as_ref()
+                            .and_then(|i| i.reports.get(self.selected))
+                            .map(|r| r.key == idx.latest)
+                            .unwrap_or(false);
+                        if on_latest {
+                            ui.label(RichText::new("已跟随最新").size(FS_MICRO).color(ACCENT));
+                        }
                     }
                 });
             }
@@ -637,7 +667,7 @@ fn report_row(ui: &mut egui::Ui, r: &Report, selected: bool) -> bool {
 
 // ---------- 数据加载 ----------
 
-fn resolve_docs_dir() -> (PathBuf, Vec<String>) {
+pub(crate) fn resolve_docs_dir() -> (PathBuf, Vec<String>) {
     let mut searched = Vec::new();
     if let Ok(v) = std::env::var("RUSTQUANT_DOCS_DAILY") {
         if !v.trim().is_empty() {
@@ -702,6 +732,24 @@ fn resolve_docs_dir() -> (PathBuf, Vec<String>) {
         }
     }
     (PathBuf::from("docs").join("daily"), searched)
+}
+
+/// 新索引到来后决定选中项：若旧选中是「旧的最新日报」（或此前无选中）→ 跟随新最新（0）；
+/// 否则按 key 在新列表中找回原报告，找不到回退 0。
+pub(crate) fn pick_selection(
+    prev_key: Option<&str>,
+    prev_on_latest: bool,
+    new_keys: &[String],
+) -> usize {
+    if new_keys.is_empty() {
+        return 0;
+    }
+    if prev_on_latest {
+        return 0;
+    }
+    prev_key
+        .and_then(|k| new_keys.iter().position(|x| x == k))
+        .unwrap_or(0)
 }
 
 fn index_mtime(docs_dir: &Path) -> Option<SystemTime> {
@@ -1034,5 +1082,37 @@ fn render_markdown(ui: &mut egui::Ui, md: &str) {
             inline_rich(ui, &joined, FS_BODY, TEXT);
         });
         ui.add_space(2.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_selection;
+
+    fn keys(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn follows_new_latest_when_previously_on_latest() {
+        let new = keys(&["2026-12-29", "2026-12-28", "2026-12-27"]);
+        assert_eq!(pick_selection(Some("2026-12-28"), true, &new), 0);
+    }
+
+    #[test]
+    fn keeps_user_selected_old_report_by_key() {
+        let new = keys(&["2026-12-29", "2026-12-28", "2026-12-27"]);
+        assert_eq!(pick_selection(Some("2026-12-27"), false, &new), 2);
+    }
+
+    #[test]
+    fn falls_back_to_latest_when_selected_removed() {
+        let new = keys(&["2026-12-29", "2026-12-28"]);
+        assert_eq!(pick_selection(Some("2026-12-01"), false, &new), 0);
+    }
+
+    #[test]
+    fn empty_index_selects_zero() {
+        assert_eq!(pick_selection(Some("x"), false, &[]), 0);
     }
 }

@@ -21,6 +21,7 @@ mod exec_assistant;
 mod calendar;
 mod screen_b;
 mod daily;
+mod review;
 mod board;
 mod kline;
 mod ths;
@@ -142,6 +143,8 @@ pub struct App {
     pub kline: crate::kline::KlineState,
     /// 实盘执行助手页状态（tab = 17）：1 万元 ETF 三资产再平衡调仓清单 + CSV 导出。
     pub exec: crate::exec_assistant::ExecState,
+    /// 今日复盘页状态（tab = 18）：最新每日报告 + 自选实时行情 + 快讯 + 策略信号 + 虚拟盘。
+    pub review: crate::review::ReviewState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -259,6 +262,7 @@ impl App {
             bscreen: crate::screen_b::ScreenBState::new(cc.egui_ctx.clone()),
             kline: crate::kline::KlineState::new(cc.egui_ctx.clone()),
             exec: crate::exec_assistant::ExecState::new(),
+            review: crate::review::ReviewState::new(cc.egui_ctx.clone()),
         };
         // 截屏辅助：仅 --screenshot 模式生效，RUSTQUANT_SHOT_PAPER_TAB=0..5 指定虚拟资金池详情子页
         // （当前持仓 / 委托 / 成交 / 信号名单 / 参数 / 执行记录）。
@@ -323,6 +327,7 @@ impl App {
                 }
                 8 => {}
                 14 => app.board.start_refresh(),
+                18 => app.review.refresh(),
                 10 => {}
                 2 | 3 | 9 | 12 | 13 | 15 | 16 | 17 => {}
                 _ => app.start_bt(),
@@ -365,6 +370,7 @@ impl App {
             15 => self.bscreen.ready_for_shot(),
             16 => self.kline.ready_for_shot(),
             17 => self.exec.loaded,
+            18 => self.review.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -1339,6 +1345,7 @@ impl App {
             (15, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
             (16, NavIcon::Factor, "个股 K 线", self.kline.nav_badge()),
             (17, NavIcon::Wallet, "实盘执行助手", None),
+            (18, NavIcon::Daily, "今日复盘", self.review.nav_badge()),
             (9, NavIcon::Settings, "设置", None),
             (
                 10,
@@ -1442,7 +1449,8 @@ impl App {
                     ),
                     None => "1 万元 ETF 三资产再平衡：调仓清单、费用与年度提醒".to_string(),
                 },
-            ),            _ => ("设置", "外观、数据目录与命令行参数".to_string()),
+            ),            18 => ("今日复盘", self.review.topbar_summary()),
+            _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 46.0),
@@ -1528,6 +1536,17 @@ impl App {
                         17 => {
                             if primary_button_sized(ui, "重新计算", true, 96.0, 30.0) {
                                 self.exec.recompute();
+                            }
+                        }
+                        18 => {
+                            if primary_button_sized(
+                                ui,
+                                "一键刷新",
+                                !self.review.is_loading(),
+                                96.0,
+                                30.0,
+                            ) {
+                                self.review.refresh();
                             }
                         }
                         _ => {}
@@ -2235,6 +2254,7 @@ impl eframe::App for App {
                                 15 => self.bscreen.ui(ui, &self.root),
                                 16 => self.kline.ui(ui, &self.root),
                                 17 => self.exec.ui(ui),
+                                18 => self.review.ui(ui),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -2344,7 +2364,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(17);
+            tab = args[i + 1].parse().unwrap_or(0).min(18);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
