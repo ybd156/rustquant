@@ -444,16 +444,330 @@ pub fn fmt_count(n: u64) -> String {
 }
 
 /// 扫描 `root/ext_data` 下六类扩展数据源的新鲜度（固定顺序：cb、cb_terms、lhb、moneyflow、north、attention）。
+///
+/// DB 优先：分片库新鲜时直接从分片表聚合（不读原始 Parquet，DB 自足模式可用）；
+/// 库不可用或缺少对应数据集时才回退 `root/ext_data/*.parquet` 扫描。
+/// 分片库目录取 `Store::new(root)` 的默认目录（`RUSTQUANT_DB` 或 `.cache/db`）；
+/// 需要显式 `--db` 路径时用 [`scan_ext_freshness_for`]。
 pub fn scan_ext_freshness(root: &Path) -> Vec<ExtFreshness> {
-    let ext = root.join("ext_data");
+    scan_ext_freshness_for(&Store::new(root))
+}
+
+/// 同 [`scan_ext_freshness`]，但使用给定 `Store` 的数据根与分片库目录（`--db` 覆盖优先）。
+pub fn scan_ext_freshness_for(store: &Store) -> Vec<ExtFreshness> {
+    let db = db_fresh(store);
+    let db_only = store.is_db_only();
+    let ext = store.root.join("ext_data");
+    let pick = |key: &'static str,
+                label: &'static str,
+                dataset: &'static str,
+                db_res: Option<ExtFreshness>,
+                raw: fn(&Path) -> ExtFreshness|
+     -> ExtFreshness {
+        match db_res {
+            Some(f) => f,
+            None if db_only => missing_db(key, label, dataset),
+            None => raw(&ext),
+        }
+    };
+    let cb_db = db.as_ref().and_then(|d| scan_cb_db(d, &store.root));
+    let cb_terms_db = db.as_ref().and_then(scan_cb_terms_db);
+    let lhb_db = db.as_ref().and_then(scan_lhb_db);
+    let mf_db = db.as_ref().and_then(scan_moneyflow_db);
+    let north_db = db.as_ref().and_then(scan_north_db);
+    let att_db = db.as_ref().and_then(scan_attention_db);
     vec![
-        scan_cb(&ext),
-        scan_cb_terms(&ext),
-        scan_lhb(&ext),
-        scan_moneyflow(&ext),
-        scan_north(&ext),
-        scan_attention(&ext),
+        pick("cb", "可转债估值", "cb_valuation", cb_db, scan_cb),
+        pick("cb_terms", "可转债条款", "cb_terms", cb_terms_db, scan_cb_terms),
+        pick("lhb", "龙虎榜", "lhb_detail", lhb_db, scan_lhb),
+        pick("moneyflow", "资金流", "moneyflow", mf_db, scan_moneyflow),
+        pick("north", "北向资金", "northbound", north_db, scan_north),
+        pick("attention", "关注度榜单", "attention_pop", att_db, scan_attention),
     ]
+}
+
+/// DB 自足模式且分片库缺少该数据集时的占位结果。
+fn missing_db(key: &'static str, label: &'static str, dataset: &str) -> ExtFreshness {
+    ExtFreshness {
+        key,
+        label,
+        latest_date: None,
+        first_date: None,
+        latest_rows: 0,
+        total_rows: 0,
+        files: 0,
+        note: format!("未采集（分片库无 {dataset} 数据集）"),
+        error: None,
+    }
+}
+
+/// 从分片库聚合某数据集的日期分布：返回 `(DateTally, 成功分片数, 错误列表)`。
+fn db_tally(
+    db: &crate::db::Db,
+    dataset: &str,
+    date_col: &str,
+    require_non_null: Option<&str>,
+) -> (DateTally, usize, Vec<String>) {
+    match db.dataset_date_tally(dataset, date_col, require_non_null) {
+        Ok((counts, ok, errs)) => {
+            let mut tally = DateTally::default();
+            for (k, v) in counts {
+                *tally.counts.entry(k).or_insert(0) += v;
+            }
+            (tally, ok, errs)
+        }
+        Err(e) => (DateTally::default(), 0, vec![format!("{dataset}: {e}")]),
+    }
+}
+
+/// 分片库中该数据集对应的源文件数（`source_files` 登记数，缺省退回分片数）。
+fn db_files(db: &crate::db::Db, dataset: &str) -> usize {
+    let n = db.dataset_source_files(dataset);
+    if n > 0 {
+        n
+    } else {
+        db.dataset_shards(dataset)
+    }
+}
+
+fn db_tally_result(
+    key: &'static str,
+    label: &'static str,
+    dataset: &str,
+    what: &str,
+    tally: DateTally,
+    ok: usize,
+    errs: Vec<String>,
+) -> ExtFreshness {
+    if ok == 0 {
+        return ExtFreshness {
+            key,
+            label,
+            latest_date: None,
+            first_date: None,
+            latest_rows: 0,
+            total_rows: 0,
+            files: 0,
+            note: format!("无可解析数据（分片库 {dataset}）"),
+            error: join_errs(&errs),
+        };
+    }
+    let _ = what;
+    let (latest, latest_rows) = match tally.latest() {
+        Some((d, n)) => (Some(d.to_string()), n),
+        None => (None, 0),
+    };
+    ExtFreshness {
+        key,
+        label,
+        latest_date: latest,
+        first_date: tally.first().map(|s| s.to_string()),
+        latest_rows,
+        total_rows: tally.total(),
+        files: ok,
+        note: String::new(),
+        error: join_errs(&errs),
+    }
+}
+
+fn scan_cb_db(db: &crate::db::Db, root: &Path) -> Option<ExtFreshness> {
+    if !db.has_dataset("cb_valuation") {
+        return None;
+    }
+    let (tally, ok, errs) = db_tally(db, "cb_valuation", "date", Some("conv_value"));
+    let days = tally.days();
+    let mut f = db_tally_result(
+        "cb",
+        "可转债估值",
+        "cb_valuation",
+        "cb/cb_daily_panel.parquet",
+        tally,
+        ok,
+        errs,
+    );
+    if ok == 0 {
+        return Some(f);
+    }
+    f.files = if ok > 0 { db_files(db, "cb_valuation") } else { 0 };
+    f.note = format!("conv_value 非空行 · 覆盖 {days} 个交易日");
+    // 原始 cb_list 未入分片库：原始文件存在时仍补充条数说明（DB 自足模式省略）。
+    let cb_list = root.join("ext_data/cb/cb_list.parquet");
+    if let Some(n) = parquet_rows(&cb_list) {
+        f.note.push_str(&format!(" · cb_list {n} 条"));
+    }
+    Some(f)
+}
+
+fn scan_cb_terms_db(db: &crate::db::Db) -> Option<ExtFreshness> {
+    if !db.has_dataset("cb_terms") {
+        return None;
+    }
+    let (tally, ok, errs) = db_tally(db, "cb_terms", "asof_date", None);
+    let days = tally.days();
+    let mut f = db_tally_result(
+        "cb_terms",
+        "可转债条款",
+        "cb_terms",
+        "cb/cb_terms.parquet",
+        tally,
+        ok,
+        errs,
+    );
+    if ok == 0 {
+        return Some(f);
+    }
+    f.files = if ok > 0 { db_files(db, "cb_terms") } else { 0 };
+    f.note = format!("条款快照 as-of asof_date（{days} 个快照日）");
+    if db.has_dataset("cb_adjust_logs") {
+        let n = db.dataset_rows("cb_adjust_logs");
+        f.note.push_str(&format!(" · 下修历史 {n} 条"));
+    }
+    Some(f)
+}
+
+fn scan_lhb_db(db: &crate::db::Db) -> Option<ExtFreshness> {
+    if !db.has_dataset("lhb_detail") {
+        return None;
+    }
+    let (tally, ok, errs) = db_tally(db, "lhb_detail", "TRADE_DATE", None);
+    let days = tally.days();
+    let org_rows = db.dataset_rows("lhb_org");
+    let seat_rows = db.dataset_rows("lhb_seat");
+    let mut f = db_tally_result(
+        "lhb",
+        "龙虎榜",
+        "lhb_detail",
+        "lhb/lhb_detail_*.parquet",
+        tally,
+        ok,
+        errs,
+    );
+    if ok == 0 {
+        return Some(f);
+    }
+    f.files = if ok > 0 { db_files(db, "lhb_detail") } else { 0 };
+    f.note = format!("{days} 个交易日 · 机构明细 {org_rows} 行 · 席位明细 {seat_rows} 行");
+    Some(f)
+}
+
+fn scan_moneyflow_db(db: &crate::db::Db) -> Option<ExtFreshness> {
+    if !db.has_dataset("moneyflow") {
+        return None;
+    }
+    let (tally, ok, errs) = db_tally(db, "moneyflow", "date", None);
+    let days = tally.days();
+    let mut f = db_tally_result(
+        "moneyflow",
+        "资金流",
+        "moneyflow",
+        "moneyflow/mf_daily_*.parquet",
+        tally,
+        ok,
+        errs,
+    );
+    if ok == 0 {
+        return Some(f);
+    }
+    f.files = if ok > 0 { db_files(db, "moneyflow") } else { 0 };
+    f.note = format!("{days} 个交易日 · 每股每日资金流");
+    Some(f)
+}
+
+fn scan_north_db(db: &crate::db::Db) -> Option<ExtFreshness> {
+    if !db.has_dataset("northbound") {
+        return None;
+    }
+    let mut hold_note = String::new();
+    if db.has_dataset("northbound_hold") {
+        let (ht, hok, _) = db_tally(db, "northbound_hold", "date", None);
+        if hok > 0 {
+            if let Some((d, n)) = ht.latest() {
+                hold_note = format!("持股快照 {d}（{n} 行）");
+            }
+        }
+    }
+    let (tally, ok, errs) = db_tally(db, "northbound", "date", None);
+    let days = tally.days();
+    let mut f = db_tally_result(
+        "north",
+        "北向资金",
+        "northbound",
+        "northbound/north_deal_*.parquet",
+        tally,
+        ok,
+        errs,
+    );
+    if ok == 0 {
+        return Some(f);
+    }
+    f.files = if ok > 0 { db_files(db, "northbound") } else { 0 };
+    let mut note = format!("{days} 个交易日 · 沪深港通成交");
+    if !hold_note.is_empty() {
+        note.push_str(" · ");
+        note.push_str(&hold_note);
+    }
+    f.note = note;
+    Some(f)
+}
+
+fn scan_attention_db(db: &crate::db::Db) -> Option<ExtFreshness> {
+    let has_pop = db.has_dataset("attention_pop");
+    let has_hot = db.has_dataset("attention_hot");
+    if !has_pop && !has_hot {
+        return None;
+    }
+    let (pop, pop_ok, pop_errs) = if has_pop {
+        db_tally(db, "attention_pop", "date", None)
+    } else {
+        (DateTally::default(), 0, Vec::new())
+    };
+    let (hot, hot_ok, hot_errs) = if has_hot {
+        db_tally(db, "attention_hot", "date", None)
+    } else {
+        (DateTally::default(), 0, Vec::new())
+    };
+    if pop_ok == 0 && hot_ok == 0 {
+        let mut errs = pop_errs;
+        errs.extend(hot_errs);
+        return Some(ExtFreshness {
+            key: "attention",
+            label: "关注度榜单",
+            latest_date: None,
+            first_date: None,
+            latest_rows: 0,
+            total_rows: 0,
+            files: 0,
+            note: "无可解析数据（分片库 attention_pop/attention_hot）".to_string(),
+            error: join_errs(&errs),
+        });
+    }
+    let pop_latest = pop.latest().map(|(d, _)| d.to_string());
+    let hot_latest = hot.latest().map(|(d, _)| d.to_string());
+    let mut tally = pop;
+    tally.merge(hot);
+    let mut errs = pop_errs;
+    errs.extend(hot_errs);
+    let note = format!(
+        "东财人气榜 {} · 同花顺热榜 {} · 合计 {} 个交易日",
+        pop_latest.as_deref().unwrap_or("未采集"),
+        hot_latest.as_deref().unwrap_or("未采集"),
+        tally.days()
+    );
+    let (latest, latest_rows) = match tally.latest() {
+        Some((d, n)) => (Some(d.to_string()), n),
+        None => (None, 0),
+    };
+    Some(ExtFreshness {
+        key: "attention",
+        label: "关注度榜单",
+        latest_date: latest,
+        first_date: tally.first().map(|s| s.to_string()),
+        latest_rows,
+        total_rows: tally.total(),
+        files: db_files(db, "attention_pop") + db_files(db, "attention_hot"),
+        note,
+        error: join_errs(&errs),
+    })
 }
 
 // ==================== 通用 parquet 日期统计 ====================
@@ -1393,6 +1707,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
+        // 测试 fixture 是「原始 Parquet 存在」的数据根：写 manifest.json 以免被判为 DB 自足模式。
+        std::fs::write(
+            p.join("manifest.json"),
+            "{\"manifest_version\": \"v2.test.ext\"}",
+        )
+        .unwrap();
         p
     }
 
@@ -1602,5 +1922,100 @@ mod tests {
         assert_eq!(norm_date_str("20261225").as_deref(), Some("2026-12-25"));
         assert_eq!(norm_date_str("2026/12/25"), None);
         assert_eq!(norm_date_str(""), None);
+    }
+
+    #[test]
+    fn scan_ext_freshness_db_only_reads_from_shards() {
+        let root = tmp_root("dbonly");
+        let ext = root.join("ext_data");
+        write_parquet(
+            &ext.join("cb/cb_daily_panel.parquet"),
+            "SELECT CAST(TIMESTAMP '2026-12-25 00:00:00' AS TIMESTAMP_NS) AS date, '113001' AS code, 101.5 AS conv_value
+             UNION ALL SELECT CAST(TIMESTAMP '2026-12-25 00:00:00' AS TIMESTAMP_NS), '113002', NULL
+             UNION ALL SELECT CAST(TIMESTAMP '2026-12-24 00:00:00' AS TIMESTAMP_NS), '113001', 99.0",
+        );
+        write_parquet(
+            &ext.join("cb/cb_terms.parquet"),
+            "SELECT '113643' AS zcode, DATE '2026-12-26' AS asof_date
+             UNION ALL SELECT '111009', DATE '2026-12-26'
+             UNION ALL SELECT '110081', DATE '2026-12-19'",
+        );
+        write_parquet(
+            &ext.join("cb/cb_adjust_logs.parquet"),
+            "SELECT '113643' AS zcode, DATE '2025-05-07' AS meeting_date
+             UNION ALL SELECT '123114', DATE '2026-11-23'",
+        );
+        write_parquet(
+            &ext.join("lhb/lhb_detail_2026.parquet"),
+            "SELECT DATE '2026-12-25' AS TRADE_DATE, '600000' AS SECURITY_CODE
+             UNION ALL SELECT DATE '2026-12-25', '000001'
+             UNION ALL SELECT DATE '2026-12-24', '600000'",
+        );
+        write_parquet(
+            &ext.join("lhb/lhb_org_2026.parquet"),
+            "SELECT DATE '2026-12-25' AS TRADE_DATE, '600000' AS SECURITY_CODE",
+        );
+        write_parquet(
+            &ext.join("lhb/lhb_seat_2026.parquet"),
+            "SELECT DATE '2026-12-25' AS TRADE_DATE, '600000' AS SECURITY_CODE
+             UNION ALL SELECT DATE '2026-12-25', '600000'",
+        );
+        write_parquet(
+            &ext.join("moneyflow/mf_daily_2026.parquet"),
+            "SELECT DATE '2026-12-25' AS date, '600000' AS code
+             UNION ALL SELECT DATE '2026-12-25', '000001'
+             UNION ALL SELECT DATE '2026-12-24', '600000'",
+        );
+        write_parquet(
+            &ext.join("northbound/north_deal_2026.parquet"),
+            "SELECT DATE '2026-12-24' AS date, '001' AS mutual_type
+             UNION ALL SELECT DATE '2026-12-24', '003'",
+        );
+        write_parquet(
+            &ext.join("northbound/north_hold_2026Q3.parquet"),
+            "SELECT DATE '2026-09-30' AS date, '600000' AS code",
+        );
+        write_parquet(
+            &ext.join("attention/em_pop_20261225.parquet"),
+            "SELECT DATE '2026-12-25' AS date, 1 AS rank
+             UNION ALL SELECT DATE '2026-12-25', 2",
+        );
+        write_parquet(
+            &ext.join("attention/ths_hot_20261225.parquet"),
+            "SELECT DATE '2026-12-25' AS date, 1 AS rank",
+        );
+        // 原始 Parquet 口径（DB 不可用时的回退结果）。
+        let raw = vec![
+            scan_cb(&ext),
+            scan_cb_terms(&ext),
+            scan_lhb(&ext),
+            scan_moneyflow(&ext),
+            scan_north(&ext),
+            scan_attention(&ext),
+        ];
+
+        let store = Store::new(&root).with_db_path(root.join(".cache/db"));
+        {
+            let db = crate::db::Db::open(&store.db_dir()).unwrap();
+            db.sync(&store, |_| {}).unwrap();
+        }
+        // 删除全部原始文件，只留 .db_only 标记 → DB 自足模式，只能从分片表读取。
+        std::fs::remove_dir_all(&ext).unwrap();
+        std::fs::remove_file(root.join("manifest.json")).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        assert!(store.is_db_only());
+        let list = scan_ext_freshness_for(&store);
+        assert_eq!(list.len(), 6);
+        for (r, d) in raw.iter().zip(list.iter()) {
+            assert_eq!(r.key, d.key);
+            assert_eq!(r.latest_date, d.latest_date, "{} latest", d.key);
+            assert_eq!(r.first_date, d.first_date, "{} first", d.key);
+            assert_eq!(r.latest_rows, d.latest_rows, "{} latest_rows", d.key);
+            assert_eq!(r.total_rows, d.total_rows, "{} total_rows", d.key);
+            assert_eq!(r.files, d.files, "{} files", d.key);
+            assert_eq!(r.note, d.note, "{} note", d.key);
+            assert!(d.error.is_none(), "{}: {:?}", d.key, d.error);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -290,10 +290,31 @@ impl Store {
                         }
                     }
                 }
+                // DB 自足模式：manifest.json 与 sync_state 都缺失时，直接读分片库 meta.raw_version。
+                if let Some(raw) = db::Db::read_raw_version(&self.db_dir()) {
+                    return Ok(raw);
+                }
                 return Err(e).with_context(|| format!("读取 {}", path.display()));
             }
         };
         Self::parse_manifest_version(&text)
+    }
+
+    /// 是否处于「DB 自足」模式（原始 Parquet 可归档/删除，分片库是唯一真源）：
+    /// - 数据根目录不存在；或
+    /// - 数据根目录或分片库目录下存在 `.db_only` 标记文件；或
+    /// - `manifest.json` 与核心原始目录 `stock/` 均不存在。
+    ///
+    /// 原始文件存在（manifest.json 或 stock/ 任一存在且无 `.db_only` 标记）时返回 `false`，
+    /// 保持原有「读原始文件指纹、源文件变化触发同步」的行为。
+    pub fn is_db_only(&self) -> bool {
+        if !self.root.exists() {
+            return true;
+        }
+        if self.p(".db_only").is_file() || self.db_dir().join(".db_only").is_file() {
+            return true;
+        }
+        !self.p("manifest.json").is_file() && !self.p("stock").is_dir()
     }
 
     fn parse_manifest_version(text: &str) -> Result<String> {
