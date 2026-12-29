@@ -39,7 +39,7 @@ stdout 为单行 JSON 摘要（`ok` / `downloaded` / `skipped_up_to_date` / `ski
 
 模块：`src/pages/ext.rs`（界面 + 调度 + 执行），数据扫描在 `qdata::ext`（`crates/qdata/src/ext.rs`），采集引擎为 Rust `qupstream::ext`（`qupstream ext --what all|cb|cb_terms|lhb|moneyflow|north|attention --data-root <root>`，源码 `crates/qupstream/src/ext/`；桌面端在进程内直接调用 `qupstream::ext::run_ext`，不依赖 Python / 外部脚本）。
 
-- **新鲜度卡片**：数据管理页底部（夸克卡片之下），只读 `<数据目录>/ext_data/*.parquet`，不依赖分片库、不抢 DB 锁。固定顺序 5 源：可转债估值 `cb/cb_daily_panel.parquet`（`conv_value` 非空行）、龙虎榜 `lhb/lhb_detail_*.parquet`（附机构/席位行数）、资金流 `moneyflow/mf_daily_*.parquet`、北向资金 `northbound/north_deal_*.parquet`（附季度持股快照日期）、关注度榜单 `attention/{em_pop,ths_hot}_*.parquet`。列：最新日期 / 最新日条数 / 累计条数 / 状态（以数据体检 `last_day` 为基准：最新、滞后 N 天、缺失）/ 说明；损坏文件只在该源显示「读取失败」，不中断其它源。
+- **新鲜度卡片**：数据管理页底部（夸克卡片之下），由 `qdata::ext::scan_ext_freshness` 提供，**分片数据库优先**（分片库新鲜时直接从 `cb_valuation`/`cb_terms`/`lhb_detail`/`moneyflow`/`northbound`/`attention_pop` 等分片表聚合，不读原始 Parquet、不抢 DB 写锁）；库不可用或缺少对应数据集时回退只读 `<数据目录>/ext_data/*.parquet`，DB-only 下缺数据集显示「未采集（分片库无 <dataset> 数据集）」、不报错。固定顺序 6 源：可转债估值（`cb/cb_daily_panel.parquet`，`conv_value` 非空行；`cb_list` 未入分片库，DB-only 说明中省略 `cb_list` 条数）、可转债条款（`cb/cb_terms.parquet` + 下修历史 `cb_adjust_logs.parquet`）、龙虎榜（`lhb/lhb_detail_*.parquet`，附机构/席位行数）、资金流（`moneyflow/mf_daily_*.parquet`）、北向资金（`northbound/north_deal_*.parquet`，附季度持股快照日期）、关注度榜单（`attention/{em_pop,ths_hot}_*.parquet`）。列：最新日期 / 最新日条数 / 累计条数 / 状态（以数据体检 `last_day` 为基准：最新、滞后 N 天、缺失）/ 说明；损坏文件只在该源显示「读取失败」，不中断其它源。
 - **自动触发**（当日最多一次，`last_auto_date`；周末跳过；非交易日读 `reference/trade_calendar.parquet` 后跳过，读不到时退化为「工作日即尝试」）：
   1. 夸克网盘当日同步成功后立即触发（`quark.rs` 的 `QMsg::SyncDone` Ok 分支调用 `ext::on_quark_sync_done()`，调度线程每 30 秒 tick 一次，下一 tick 即启动）；
   2. 交易日 `auto_time`（默认 `18:20`，晚于夸克 `18:10`）之后定时兜底触发。

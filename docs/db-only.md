@@ -142,8 +142,30 @@ captain 在 `9221c18` 上的运行记录：
   - `multifactor B_all5`（2025-01..2026-06，收益 +7.34%）
   - `cb` 低价轮动（+8.36%）
 
-> 独立验证（t4，verifier）见 `docs/verify-t93.md`；该报告由 verifier 独立产出，最终数值以该文件为准。
+> 独立验证（t4，verifier）见 `docs/verify-t93.md`（`origin/feat/t93-verify` @ `e1a1fd8`，基于 `9221c18`）；该报告由 verifier 独立产出，最终数值以该文件为准。
 > 上述 4.1/4.2 为 captain 在合并基线 `9221c18` 上的实测记录。
+
+### 4.3 独立验证结论摘要（verifier，`docs/verify-t93.md`）
+
+- 结论 **PASS**（无 P0；1 个 P1 已由 t7 `667a16e` 修复并复验；剩余 P2 中与文档相关的项已在本轮 t5 处理）。
+- 沙箱：仅含 `.db_only` 一个文件的数据根（无 `manifest.json`/`stock/`/`ext_data/`/`reference/`，桌面端多次运行后仍只有该文件）
+  + 真实 92 GB 分片库符号链接；正常模式对照用真实原始根 + 独立快照/账本目录，不写真实库。
+- CLI 矩阵：DB-only 19 项 / 正常模式 18 项全部 EXIT=0；`data-check`、`data ext`、`screen`、`backtest`、`multifactor`、`cb`、
+  `walkforward`、`paper create/run/show/list/auto` 均可用。
+- 数值一致性：
+  - `backtest_lowvol.json`、`multifactor.json`、`cb_low.json` 三份 JSON 在 DB-only 与正常模式（及旧 DB-only 基线 `71cb0d0`）**sha256 完全相同**；
+  - `walkforward.json` 结构化 diff 仅 `data_version.data_dir`（数据根路径）不同，所有数值字段一致（与 `71cb0d0` DB-only sha256 相同）；
+  - `paper` 各池日志归一化后逐行完全一致（etf3 67 行、b_all5 448 行、cb 447 行等）；
+  - `data ext` 六行数值两模式完全相同。
+- 快照：清空快照目录后 DB-only 从零重建（screen/backtest/multifactor/walkforward/paper auto），同 key 二次运行直接复用，无原始文件参与。
+- 桌面端：DB-only 10 张截图全部成功（回测工作台、选股、数据管理顶部与滚动、虚拟资金池、每日总结、多因子、个股 K 线、今日复盘），
+  数据管理页无错误条、证券主表 5,963、分片 1,699 / 91.09 GB；截图见 `docs/screenshots/t93_*.png`。
+- 已知限制（不影响选股/回测/虚拟盘）：
+  - DB-only 下 `rustquant data ext`「可转债估值」说明少 `cb_list 1072 条`（`cb_list` 未入分片库，正常模式多这一行说明）；
+  - DB-only 下日线新鲜度卡片备用源显示「尚未同步」（`ext_data/spare_daily` 未入分片库；正常模式显示 `2026-12-28 · 5652 行`）；
+  - DB-only 下夸克卡「生成于」显示 `synced_at` 原始 epoch（`1798510547`），正常模式为格式化时间；仅文案格式。
+- 报告 §9 残留依赖清单与本文件 §5 一致：仅 `qdata/src/{ext.rs,lib.rs,db.rs}` 的同步/入库输入侧与 ext 回退分支、
+  `qupstream/src/{ext/*,upstream,sync_datahub}.rs` 的采集写入侧、`qrealtime/src/{daily,calendar}.rs` 的实时/补齐源仍读/写原始文件。
 
 ## 5. 仍需原始文件的场景
 
@@ -165,8 +187,9 @@ DB-only 模式下二进制快照失效后的重建**不再**依赖原始文件�
 1. **先备份**：
    - 保留原始 `行情/quant_data_v2`（或整体归档到备份盘/冷存储）；
    - 给真实分片库（默认 `<workspace>/.cache/db`，约 92 GB）做完整副本，例如 `cp -a .cache/db .cache/db.bak-YYYYMMDD`，或至少确认可整体拷贝恢复。
-2. **确认分片库完整**（原始文件仍在时）：运行 `rustquant data-check` 与 `rustquant data sync`（如需要），确认核心数据集已同步、
-   分片库 meta 中 `complete=1`、`shard_sql_fp` 覆盖核心分片；记录 `data-check` 行数基线。
+2. **确认分片库完整**（原始文件仍在时）：以正常模式（原始文件仍在、尚无 `.db_only` 标记）运行一次**全量** `rustquant data sync`，
+   让真实库 `meta.complete` 落为 `"1"`（部分 `sync_datasets` 不会写 1；旧库缺该键时 `db_only_fresh` 按 legacy 兼容视为完整，但新库语义更明确），
+   再运行 `rustquant data-check` 确认核心数据集已同步、`shard_sql_fp` 覆盖核心分片，并记录 `data-check` 行数基线。
 3. **放标记**：在数据根写入 `<data_root>/.db_only`（§2.1）。此时原始文件仍在也可先放标记——标记优先，运行时立即走 DB-only 判定。
 4. **验证 DB-only**：用只含 `.db_only` 的空目录（`RUSTQUANT_DATA_ROOT=<空标记目录>`）+ `RUSTQUANT_DB=<库副本>` 先跑一遍：
    - `rustquant data-check`（应 EXIT=0，读取路径显示「分片数据库（DB 自足 · 无原始文件）」）；

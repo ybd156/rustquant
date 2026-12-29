@@ -1,4 +1,4 @@
-//! 扩展数据读取（不进入核心 DuckDB 缓存，直接读原始 Parquet）：
+//! 扩展数据读取（DB 优先：分片库新鲜时直接从分片表读取；库不可用或缺少对应数据集时回退只读原始 Parquet）：
 //! - `ext_data/fin/fin_quarterly.parquet`：季度财务（PIT 用 notice_date）
 //! - `reference/share_capital_daily/<YYYY>.parquet`：总市值 + 自由流通换手率
 //! - `reference/chip_distribution_daily/<YYYY>.parquet`：筹码平均成本 weight_avg
@@ -19,9 +19,10 @@
 //! - `ext_data/northbound/north_hold_<YYYY>Qq.parquet`：date, code, hold_market_cap, ...（季度快照）
 //! - `ext_data/attention/em_pop_<YYYYMMDD>.parquet` / `ths_hot_<YYYYMMDD>.parquet`：date, rank, code, ...
 //!
-//! 扫描方式：只投影读取「日期列」（可转债面板另加 conv_value 非空过滤），用 parquet 的列式读取
-//! 统计各数据源的最新日期、最新一日条数与累计条数；不加载整个表，也不依赖 DuckDB 分片库
-//! （t43/t44 的 ext 数据集尚未同步进分片库时也能给出新鲜度）。
+//! 扫描方式：`scan_ext_freshness(root)` 内部 DB 优先（`scan_ext_freshness_for(store)`，分片库新鲜时直接从
+//! `cb_valuation`/`cb_terms`/`lhb_detail`/`moneyflow`/`northbound`/`attention_pop` 等分片表聚合，DB-only 下缺
+//! 数据集给出占位说明、不报错）；库不可用或缺少对应数据集时回退：只投影读取原始 parquet 的「日期列」
+//! （可转债面板另加 conv_value 非空过滤），统计各数据源的最新日期、最新一日条数与累计条数。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

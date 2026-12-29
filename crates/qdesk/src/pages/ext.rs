@@ -605,7 +605,7 @@ pub fn view(ui: &mut egui::Ui, root: &str, last_day: Option<i32>) {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(format!(
-                        "状态以数据最新交易日（{}）为基准；北向资金遇港股休市、龙虎榜/可转债非交易日会滞后若干天。扫描于 {} · 只读 ext_data/*.parquet，不依赖分片库。",
+                        "状态以数据最新交易日（{}）为基准；北向资金遇港股休市、龙虎榜/可转债非交易日会滞后若干天。扫描于 {} · 分片数据库优先（DB-only 下只读分片库），库不可用或缺少对应数据集时回退只读 ext_data/*.parquet。",
                         last_day
                             .map(qcore::format_date)
                             .unwrap_or_else(|| "-".into()),
