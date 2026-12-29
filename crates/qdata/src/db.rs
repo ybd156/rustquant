@@ -1151,7 +1151,9 @@ impl Db {
 
     /// DB 自足模式的新鲜度判定：完全不读取原始 Parquet，只信任库内 meta：
     /// - `schema_version == SCHEMA_VERSION`；
-    /// - 完整同步标记 `complete == "1"`（仅全量 `sync` 成功后才写入）；
+    /// - 完整同步标记：`complete == "1"`（仅全量 `sync` 成功后才写入），或 `complete` 键缺失
+    ///   （t90 之前的旧库从未写过该键；新代码每次 `sync` 开始都会先写 `complete=0`，
+    ///   因此缺键只可能来自旧库）。`complete == "0"` 或其他值一律不信任；
     /// - `raw_version` 非空且与 `Store::manifest_version()`（manifest.json → sync_state → 库内 meta）一致；
     /// - `synced_at` 非空；
     /// - `shard_sql_fp` 已登记且覆盖核心数据集的全部非 master 分片。
@@ -1159,8 +1161,14 @@ impl Db {
         if self.get_meta("schema_version").ok().flatten().as_deref() != Some(SCHEMA_VERSION) {
             return false;
         }
-        if self.get_meta("complete").ok().flatten().as_deref() != Some("1") {
-            return false;
+        match self.get_meta("complete").ok().flatten().as_deref() {
+            // 全量 sync 成功后的显式完整标记。
+            Some("1") => {}
+            // 旧库兼容：t90 之前的库没有 complete 键；其余条件（schema_version、raw_version、
+            // synced_at、shard_sql_fp 覆盖）仍全部满足才视为完整。
+            None => {}
+            // complete=0（同步中 / 仅部分数据集同步 / 同步失败）或其他值：不信任。
+            Some(_) => return false,
         }
         let raw = match self.get_meta("raw_version").ok().flatten() {
             Some(v) if !v.trim().is_empty() => v,
@@ -3599,6 +3607,66 @@ mod tests {
         std::fs::write(root.join("manifest.json"), "{\"manifest_version\": \"v9\"}").unwrap();
         let db = Db::open_readonly(&db_dir).unwrap();
         assert!(!db.is_fresh(&store));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧库兼容：t90 之前同步的库没有 `complete` 键（只有 core_sig/raw_version/schema_version/
+    /// synced_at 与完整登记的 shard_sql_fp），DB 自足模式下仍应判为新鲜；但一旦 `complete=0`
+    /// （新代码同步开始/部分同步/失败）或 raw_version 不一致就必须不新鲜。
+    #[test]
+    fn db_only_legacy_library_without_complete_key_is_fresh() {
+        let dir = std::env::temp_dir().join(format!("rq_t90_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quant_data_v2");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("raw_version", "v2.legacy.20261228").unwrap();
+            db.set_meta("synced_at", "1798510547").unwrap();
+            db.set_meta("core_sig", "0123456789abcdef:7").unwrap();
+            db.meta
+                .execute_batch(
+                    "INSERT INTO shards(logical, part_name, dataset, part_key, row_count, bytes) \
+                     VALUES ('daily__2026','daily__2026','daily','2026',10,100), \
+                            ('calendar','calendar','calendar','',5,50);\
+                     INSERT INTO shard_sql_fp(logical, fp) VALUES ('daily__2026','fp1'), ('calendar','fp2');",
+                )
+                .unwrap();
+            // 模拟旧库：meta 表里根本没有 complete 键。
+            db.meta.execute("DELETE FROM meta WHERE k = 'complete'", []).unwrap();
+            assert_eq!(db.get_meta("complete").unwrap(), None);
+        }
+        let store = crate::Store::new(&root).with_db_path(db_dir.clone());
+        assert!(store.is_db_only());
+        assert_eq!(store.manifest_version().unwrap(), "v2.legacy.20261228");
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(db.is_fresh(&store), "legacy library without complete key must be fresh");
+        assert!(!db.needs_sync_fast(&store));
+        assert!(Db::open_fresh_readonly(&db_dir, &store).is_some());
+        drop(db);
+        // complete=0 → 不新鲜（同步中/部分同步/失败）。
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.set_meta("complete", "0").unwrap();
+        }
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(!db.is_fresh(&store));
+        assert!(db.needs_sync_fast(&store));
+        assert!(Db::open_fresh_readonly(&db_dir, &store).is_none());
+        drop(db);
+        // 恢复 legacy 形态，但 manifest.json 的 raw_version 与库内不一致 → 不新鲜。
+        {
+            let db = Db::open(&db_dir).unwrap();
+            db.meta.execute("DELETE FROM meta WHERE k = 'complete'", []).unwrap();
+        }
+        std::fs::write(root.join("manifest.json"), "{\"manifest_version\": \"v9\"}").unwrap();
+        let db = Db::open_readonly(&db_dir).unwrap();
+        assert!(!db.is_fresh(&store));
+        assert!(db.needs_sync_fast(&store));
+        assert!(Db::open_fresh_readonly(&db_dir, &store).is_none());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
