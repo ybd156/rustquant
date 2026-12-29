@@ -611,18 +611,19 @@ impl Store {
 
     pub fn read_securities_master(&self) -> Result<Vec<SecurityInfo>> {
         if let Some(db) = self.db_fresh() {
-            if db.has_dataset("master") {
-                if let Ok(rows) = db.read_master_rows() {
-                    if !rows.is_empty() {
-                        return Ok(rows
-                            .into_iter()
-                            .map(|r| SecurityInfo {
-                                symbol: r.symbol,
-                                list_date: r.list_date,
-                                delist_date: r.delist_date,
-                            })
-                            .collect());
-                    }
+            // `master` 是 meta.duckdb 内的表，不是分片：不能以 shards 登记表
+            // 的 has_dataset("master") 作为门控（真实库中 master 有数据但 shards
+            // 无 dataset='master' 行）。直接尝试读取，非空即用，失败再回退 Parquet。
+            if let Ok(rows) = db.read_master_rows() {
+                if !rows.is_empty() {
+                    return Ok(rows
+                        .into_iter()
+                        .map(|r| SecurityInfo {
+                            symbol: r.symbol,
+                            list_date: r.list_date,
+                            delist_date: r.delist_date,
+                        })
+                        .collect());
                 }
             }
         }
