@@ -1313,6 +1313,13 @@ impl Db {
         Ok(())
     }
 
+    /// 单测用：直接执行任意 SQL 构造库内 fixture（仅 `cfg(test)` 编译）。
+    #[cfg(test)]
+    pub(crate) fn test_exec(&self, sql: &str) -> Result<()> {
+        self.meta.execute_batch(sql).context("test_exec")?;
+        Ok(())
+    }
+
     /// 打开并同步：分片库缺失或与原始数据不一致时增量重建。
     pub fn open_synced(store: &Store, dir: &Path) -> Result<Db> {
         let db = Db::open(dir)?;

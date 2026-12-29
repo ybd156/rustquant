@@ -1399,42 +1399,41 @@ pub fn read_stock_profile(store: &Store, symbol: &str) -> Option<StockProfile> {
     if sym.is_empty() {
         return None;
     }
-    // DB 优先：`master` 分片 + `sw_member_2021` 分片。
+    // DB 优先：`master` 是 meta.duckdb 内的表（不在 shards 登记表中，不能用
+    // has_dataset("master") 门控，否则真实库会跳过 DB 回退原始 Parquet）+ `sw_member_2021` 分片。
     if let Some(db) = db_fresh(store) {
-        if db.has_dataset("master") {
-            if let Ok(rows) = db.read_master_rows() {
-                if let Some(m) = rows
-                    .into_iter()
-                    .find(|r| r.symbol.trim().eq_ignore_ascii_case(&sym))
-                {
-                    let mut p = StockProfile {
-                        symbol: m.symbol.trim().to_string(),
-                        name: m.name_latest.trim().to_string(),
-                        industry: String::new(),
-                        board: m.board.trim().to_string(),
-                        list_date: m.list_date,
-                    };
-                    if db.has_dataset("sw_member_2021") {
-                        if let Ok(sw) = db.read_sw_members() {
-                            let mut best: Option<(Date, String)> = None;
-                            for r in sw {
-                                if r.out_date.is_some()
-                                    || !r.symbol.trim().eq_ignore_ascii_case(&sym)
-                                {
-                                    continue;
-                                }
-                                let d = r.in_date.unwrap_or(Date::MIN);
-                                if best.as_ref().map(|x| d >= x.0).unwrap_or(true) {
-                                    best = Some((d, r.l1_name.trim().to_string()));
-                                }
+        if let Ok(rows) = db.read_master_rows() {
+            if let Some(m) = rows
+                .into_iter()
+                .find(|r| r.symbol.trim().eq_ignore_ascii_case(&sym))
+            {
+                let mut p = StockProfile {
+                    symbol: m.symbol.trim().to_string(),
+                    name: m.name_latest.trim().to_string(),
+                    industry: String::new(),
+                    board: m.board.trim().to_string(),
+                    list_date: m.list_date,
+                };
+                if db.has_dataset("sw_member_2021") {
+                    if let Ok(sw) = db.read_sw_members() {
+                        let mut best: Option<(Date, String)> = None;
+                        for r in sw {
+                            if r.out_date.is_some()
+                                || !r.symbol.trim().eq_ignore_ascii_case(&sym)
+                            {
+                                continue;
                             }
-                            if let Some((_, ind)) = best {
-                                p.industry = ind;
+                            let d = r.in_date.unwrap_or(Date::MIN);
+                            if best.as_ref().map(|x| d >= x.0).unwrap_or(true) {
+                                best = Some((d, r.l1_name.trim().to_string()));
                             }
                         }
+                        if let Some((_, ind)) = best {
+                            p.industry = ind;
+                        }
                     }
-                    return Some(p);
                 }
+                return Some(p);
             }
         }
     }
@@ -2016,6 +2015,46 @@ mod tests {
             assert_eq!(r.note, d.note, "{} note", d.key);
             assert!(d.error.is_none(), "{}: {:?}", d.key, d.error);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 真实库形态：`meta.master` 表有数据，但 `shards` 登记表没有 `dataset='master'` 行
+    /// （master 是 meta 库内表，不是分片）。DB 自足模式下 read_securities_master /
+    /// read_stock_profile 必须走库内 master 表，而不是回退不存在的原始 Parquet。
+    #[test]
+    fn master_meta_table_used_in_db_only_when_shards_has_no_master_row() {
+        let root = tmp_root("master_meta");
+        std::fs::remove_file(root.join("manifest.json")).unwrap();
+        std::fs::write(root.join(".db_only"), "{\"db_only\":true}").unwrap();
+        let store = Store::new(&root).with_db_path(root.join(".cache/db"));
+        {
+            let db = crate::db::Db::open(&store.db_dir()).unwrap();
+            db.test_exec(
+                "INSERT INTO master(symbol, list_date, delist_date, name_latest, board) \
+                 VALUES ('600519.XSHG', 19970101, NULL, '贵州茅台', '主板');\
+                 INSERT INTO shard_sql_fp(logical, fp) VALUES ('calendar','fp');\
+                 INSERT OR REPLACE INTO meta(k, v) VALUES \
+                 ('complete','1'),('raw_version','v2.t7.master'),('synced_at','1767000000'),('core_sig','x:1');",
+            )
+            .unwrap();
+            // 复现真实库：master 表有 1 行，但 shards 里没有 dataset='master' 的登记。
+            assert!(!db.has_dataset("master"));
+            assert_eq!(db.read_master_rows().unwrap().len(), 1);
+        }
+        let db = crate::db::Db::open_readonly(&store.db_dir()).unwrap();
+        assert!(db.is_fresh(&store));
+        drop(db);
+        assert!(!root.join("reference/securities_master.parquet").exists());
+        assert_eq!(store.manifest_version().unwrap(), "v2.t7.master");
+
+        let rows = store.read_securities_master().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].symbol, "600519.XSHG");
+
+        let p = read_stock_profile(&store, "600519.XSHG").expect("profile from meta.master");
+        assert_eq!(p.symbol, "600519.XSHG");
+        assert_eq!(p.name, "贵州茅台");
+        assert_eq!(p.board, "主板");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
