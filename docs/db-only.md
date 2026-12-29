@@ -228,3 +228,34 @@ DB-only 模式下二进制快照失效后的重建**不再**依赖原始文件�
 | `crates/qdesk/src/pages/daily_sync.rs:47` | 日线新鲜度检查 DB 优先 |
 | `crates/qcli/src/main.rs:541/579` | CLI 数据根接受 `.db_only`；`data-check` DB 自足模式输出与报错 |
 | `crates/qdesk/src/params.rs:505` | `ensure_data`（滚动验证等使用 `load_snapshot_or_db`，不回退 Parquet） |
+
+## 8. 分钟线按需压缩存储与库体积优化（2026-12-30）
+
+### 8.1 库体积优化
+
+- 旧分片库约 92GB（1699 个 DuckDB 分片），其中 `stock_1m` 1351 个分片 63.9GB、`index_1m` 82 个分片 0.1GB；大量分片存在空闲块。
+- 第一步全量重写分片（`_scratch/compact_shards.py`）：91.09GiB → 67.44GiB（-23.65GiB，0 错误）。
+- 第二步把分钟线改为按需读取的 ZSTD Parquet（`_scratch/minute_to_parquet.py`，1433 个分片）：
+  逐分片 `ATTACH` 旧库 → `COPY ... (FORMAT PARQUET, COMPRESSION ZSTD)` → 校验行数/`min(ts)`/`max(ts)`/`sum(ts)`/`sum(close)`/`sum(volume)`/`sum(amount)` → 原子替换并删除旧 `.duckdb` → 更新 `meta.shards.bytes`。
+  实测 1433/1433 成功、0 失败；分钟线 63.9GB → 39.6GB（约 -38%），整库 67.4GiB → 41.3GB（约 40.3GiB，`data status` 显示 41270.4 MB，最大分片 64.5 MB）。
+- 运行时读取：`qdata::db::Db::read_minute_rows` 优先读取 `{part}.parquet`（仅打开命中月份的压缩分片，`read_parquet` 谓词下推），迁移前旧 `{part}.duckdb` 仍兼容回退；`qengine::intraday::latest_minute_date` 在 DB 可用时按 `stock_1m` 实际最大交易日返回，避免日线新于分钟线时默认区间落到无分钟数据的日期。
+
+### 8.2 代码索引
+
+| 位置 | 内容 |
+|---|---|
+| `crates/qdata/src/db.rs:43` | `is_parquet_minute_dataset`（`stock_1m` / `index_1m`） |
+| `crates/qdata/src/db.rs:1958` | `build_shard` 对分钟线转 `build_parquet_shard` |
+| `crates/qdata/src/db.rs:2015` | `build_parquet_shard`（直接写 ZSTD Parquet，超 100MiB 拆 `__pNN.parquet`） |
+| `crates/qdata/src/db.rs:3124` | `read_minute_rows`（Parquet 优先、旧 DuckDB 回退） |
+| `crates/qdata/src/db.rs:3175` | `query_minute_rows`（谓词/代码过滤 + `(symbol, ts)` 排序） |
+| `crates/qengine/src/intraday.rs:1708` | `latest_minute_date`（DB 实际最大分钟线交易日） |
+
+### 8.3 验证（2026-12-30）
+
+- `rustquant data-check`（DB-only，`RUSTQUANT_DB=rustquant/.cache/db`、`RUSTQUANT_DATA_ROOT=行情/quant_data_v2` 仅含 `.db_only`）：通过；`分片数据库 ... 1699 个分片, 41270.4 MB, 最大分片 64.5 MB, schema v2, 已同步`。
+- `rustquant data status`：分片 1699 个，库大小 41270.4 MB，未同步变更 0。
+- `rustquant data ext`：6 个扩展数据源新鲜度全部从分片库读取正常。
+- `rustquant backtest --strategy momentum --start 2026-01-01 --end 2026-12-28 ...`：正常输出持仓与报告。
+- `cargo test -p qdata --release`：26 passed；`cargo test -p qengine --release --lib`：42 passed（1 ignored）。
+- `cargo test -p qengine --release real_data_smoke -- --ignored --nocapture`（真实 DB-only 数据、2026-12-15..2026-12-25 分钟级回测 + 2026-12-25 盘中预测）：通过，`signals=90 trades=65`，预测 `universe=60 top=10` 来源均为分钟线。

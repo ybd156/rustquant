@@ -39,6 +39,11 @@ pub const CORE_DATASETS: &[&str] = &[
 
 const META_FILE: &str = "meta.duckdb";
 
+/// 分钟线数据集体量大、按时间范围访问，使用按需读取的 ZSTD 压缩 Parquet 分片（而不是常驻 DuckDB 分片）。
+fn is_parquet_minute_dataset(name: &str) -> bool {
+    matches!(name, "stock_1m" | "index_1m")
+}
+
 const META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(k VARCHAR PRIMARY KEY, v VARCHAR);
 CREATE TABLE IF NOT EXISTS source_files(rel VARCHAR PRIMARY KEY, size BIGINT, mtime BIGINT, dataset VARCHAR, part_key VARCHAR, shard VARCHAR);
@@ -1286,7 +1291,10 @@ impl Db {
                     if name == META_FILE {
                         continue;
                     }
-                    if name.ends_with(".duckdb") || name.ends_with(".duckdb.wal") {
+                    if name.ends_with(".duckdb")
+                        || name.ends_with(".duckdb.wal")
+                        || name.ends_with(".parquet")
+                    {
                         let _ = std::fs::remove_file(e.path());
                     }
                 }
@@ -1718,7 +1726,10 @@ impl Db {
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if !name.ends_with(".duckdb") || name == META_FILE {
+                if name == META_FILE || name.starts_with('.') {
+                    continue;
+                }
+                if !name.ends_with(".duckdb") && !name.ends_with(".parquet") {
                     continue;
                 }
                 if let Ok(md) = e.metadata() {
@@ -1944,6 +1955,9 @@ impl Db {
     /// 所有 ATTACH 都复用 `self.meta` 这一个连接：DuckDB 同一进程内不允许用不同配置
     /// 重复打开同一个库文件，因此不再另开连接去 ATTACH `meta.duckdb`。
     fn build_shard(&self, shard: &str, ds: Ds, sources: &[&SrcFile]) -> Result<Vec<PartInfo>> {
+        if is_parquet_minute_dataset(ds.name()) {
+            return self.build_parquet_shard(shard, ds, sources);
+        }
         let tmp = self.dir.join(format!(".tmp_{shard}.duckdb"));
         let _ = self.meta.execute_batch("DETACH build;");
         let _ = std::fs::remove_file(&tmp);
@@ -1996,6 +2010,99 @@ impl Db {
             let _ = std::fs::remove_file(&tmp);
             Err(last_err.unwrap_or_else(|| anyhow!("{shard} 无法拆分")))
         }
+    }
+
+    /// 构建分钟线 ZSTD 压缩 Parquet 分片（`stock_1m` / `index_1m`）。
+    ///
+    /// 直接从源 Parquet 流式写出 `{shard}.parquet`，不生成中间 DuckDB 文件；
+    /// 超过 100MiB 时按行拆为 `{shard}__pNN.parquet`，与 DuckDB 分片拆分规则一致。
+    fn build_parquet_shard(&self, shard: &str, ds: Ds, sources: &[&SrcFile]) -> Result<Vec<PartInfo>> {
+        let tmp = self.dir.join(format!(".tmp_{shard}.parquet"));
+        let _ = std::fs::remove_file(&tmp);
+        let sql = self.shard_sql(ds, sources)?;
+        let select = sql.strip_prefix("CREATE TABLE data AS ").unwrap_or(&sql);
+        let copy_sql = format!(
+            "COPY ({select}) TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD);",
+            sql_path(&tmp)
+        );
+        if let Err(e) = self.meta.execute_batch(&copy_sql) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("构建分钟线 Parquet 分片 {shard} 失败"));
+        }
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("分钟线 Parquet 分片 {shard} 为空");
+        }
+        if size <= MAX_SHARD_BYTES {
+            let final_path = self.dir.join(format!("{shard}.parquet"));
+            std::fs::rename(&tmp, &final_path)
+                .with_context(|| format!("无法落盘分钟线 Parquet 分片 {shard}"))?;
+            let rows = self.count_parquet_rows(&final_path)?;
+            return Ok(vec![PartInfo {
+                stem: shard.to_string(),
+                rows,
+                bytes: size,
+            }]);
+        }
+        let total_rows = self.count_parquet_rows(&tmp)?;
+        let target = MAX_SHARD_BYTES * 85 / 100;
+        let mut parts = ((size + target - 1) / target).max(2) as usize;
+        let mut last_err: Option<anyhow::Error> = None;
+        for _ in 0..8 {
+            let rows_per = ((total_rows + parts as i64 - 1) / parts as i64).max(1);
+            let mut res: Vec<PartInfo> = Vec::new();
+            for i in 0..parts {
+                let stem = format!("{shard}__p{i:02}");
+                let path = self.dir.join(format!("{stem}.parquet"));
+                let _ = std::fs::remove_file(&path);
+                let off = i as i64 * rows_per;
+                let part_sql = format!(
+                    "COPY (SELECT * FROM read_parquet('{}') ORDER BY ALL LIMIT {rows_per} OFFSET {off}) \
+                     TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD);",
+                    sql_path(&tmp),
+                    sql_path(&path)
+                );
+                if let Err(e) = self.meta.execute_batch(&part_sql) {
+                    let _ = std::fs::remove_file(&path);
+                    for p in &res {
+                        let _ = std::fs::remove_file(self.dir.join(format!("{}.parquet", p.stem)));
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("拆分分钟线 Parquet 分片 {shard} 第 {i} 片失败"));
+                }
+                let n = self.count_parquet_rows(&path).unwrap_or(0);
+                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if n == 0 {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    res.push(PartInfo { stem, rows: n, bytes });
+                }
+            }
+            let max = res.iter().map(|p| p.bytes).max().unwrap_or(0);
+            if max <= MAX_SHARD_BYTES {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(res);
+            }
+            for p in &res {
+                let _ = std::fs::remove_file(self.dir.join(format!("{}.parquet", p.stem)));
+            }
+            parts *= 2;
+            last_err = Some(anyhow!(
+                "{shard} 拆分后仍有分片 {max} 字节 > {MAX_SHARD_BYTES}"
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(last_err.unwrap_or_else(|| anyhow!("{shard} 无法拆分")))
+    }
+
+    fn count_parquet_rows(&self, path: &Path) -> Result<i64> {
+        let n: i64 = self.meta.query_row(
+            &format!("SELECT COUNT(*) FROM read_parquet('{}')", sql_path(path)),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n)
     }
 
     /// 把超限分片按行拆成 `parts` 个 `__pNN` 文件（复用 `self.meta` 连接）。
@@ -2059,11 +2166,11 @@ impl Db {
         let new_stems: HashSet<&str> = parts.iter().map(|p| p.stem.as_str()).collect();
         for p in &old {
             if !new_stems.contains(p.as_str()) {
-                let _ = std::fs::remove_file(self.dir.join(format!("{p}.duckdb")));
+                self.remove_shard_files(p);
             }
         }
         if !new_stems.contains(logical) {
-            let _ = std::fs::remove_file(self.dir.join(format!("{logical}.duckdb")));
+            self.remove_shard_files(logical);
         }
         self.meta
             .execute("DELETE FROM shards WHERE logical = ?", [logical])?;
@@ -2086,12 +2193,19 @@ impl Db {
             }
         }
         for p in &old {
-            let _ = std::fs::remove_file(self.dir.join(format!("{p}.duckdb")));
+            self.remove_shard_files(p);
         }
-        let _ = std::fs::remove_file(self.dir.join(format!("{logical}.duckdb")));
+        self.remove_shard_files(logical);
         self.meta
             .execute("DELETE FROM shards WHERE logical = ?", [logical])?;
         Ok(())
+    }
+
+    /// 删除某个逻辑/物理分片名的两种物理格式（旧 DuckDB 与新分钟线 Parquet）。
+    fn remove_shard_files(&self, stem: &str) {
+        for ext in ["duckdb", "parquet"] {
+            let _ = std::fs::remove_file(self.dir.join(format!("{stem}.{ext}")));
+        }
     }
 
     /// 按数据集取分片（part_key, part_name 排序）。
@@ -3016,6 +3130,18 @@ impl Db {
     ) -> Result<Vec<MinuteRow>> {
         let (lo, hi) = month_bounds(start_ms, end_ms);
         let mut out = Vec::new();
+        let mut sym_filter = String::new();
+        if let Some(syms) = symbols {
+            if !syms.is_empty() {
+                let list = syms
+                    .iter()
+                    .map(|s| format!("'{}'", s.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                sym_filter.push_str(&format!(" AND symbol IN ({list})"));
+            }
+        }
+        let mut parquet_conn: Option<Connection> = None;
         for (_logical, part, key) in self.shard_parts(dataset)? {
             if dataset == "stock_1m" {
                 if let Ok(m) = key.replace('-', "").parse::<i32>() {
@@ -3024,45 +3150,59 @@ impl Db {
                     }
                 }
             }
-            let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
-            let mut sql = String::from(
-                "SELECT CAST(symbol AS VARCHAR) AS symbol, CAST(ts AS BIGINT) AS ts, CAST(open AS DOUBLE) AS open, \
-                 CAST(high AS DOUBLE) AS high, CAST(low AS DOUBLE) AS low, CAST(close AS DOUBLE) AS close, \
-                 CAST(volume AS DOUBLE) AS volume, CAST(amount AS DOUBLE) AS amount \
-                 FROM data WHERE ts >= ? AND ts < ?",
-            );
-            if let Some(syms) = symbols {
-                if !syms.is_empty() {
-                    let list = syms
-                        .iter()
-                        .map(|s| format!("'{}'", s.replace('\'', "''")))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    sql.push_str(&format!(" AND symbol IN ({list})"));
+            let parquet_path = self.dir.join(format!("{part}.parquet"));
+            if parquet_path.is_file() {
+                // 分钟线分片为 ZSTD Parquet：按月份粗过滤后只打开命中月份的压缩文件，
+                // 用 read_parquet 的谓词/行组下推按需读取，不把全库加载进内存。
+                if parquet_conn.is_none() {
+                    parquet_conn = Some(Connection::open_in_memory()?);
                 }
-            }
-            sql.push_str(" ORDER BY symbol, ts");
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(duckdb::params![start_ms, end_ms], |r| {
-                Ok(MinuteRow {
-                    symbol: r.get::<_, String>(0)?,
-                    ts: r.get::<_, i64>(1)?,
-                    open: r.get::<_, Option<f64>>(2)?.unwrap_or(f64::NAN),
-                    high: r.get::<_, Option<f64>>(3)?.unwrap_or(f64::NAN),
-                    low: r.get::<_, Option<f64>>(4)?.unwrap_or(f64::NAN),
-                    close: r.get::<_, Option<f64>>(5)?.unwrap_or(f64::NAN),
-                    volume: r.get::<_, Option<f64>>(6)?.unwrap_or(f64::NAN),
-                    amount: r.get::<_, Option<f64>>(7)?.unwrap_or(f64::NAN),
-                })
-            })?;
-            for r in rows {
-                out.push(r?);
+                let conn = parquet_conn.as_ref().expect("in-memory connection");
+                let from = format!("read_parquet('{}')", sql_path(&parquet_path));
+                query_minute_rows(conn, &from, start_ms, end_ms, &sym_filter, &mut out)?;
+            } else {
+                // 兼容迁移前尚未转换的旧 DuckDB 分钟线分片；新构建/迁移后均走上面的 Parquet 路径。
+                let conn = open_ro(&self.dir.join(format!("{part}.duckdb")))?;
+                query_minute_rows(&conn, "data", start_ms, end_ms, &sym_filter, &mut out)?;
             }
         }
         // 跨分片合并后按 (symbol, ts) 排序，保证调用方按 (symbol, date) 分组时时间有序。
         out.sort_by(|a, b| a.symbol.cmp(&b.symbol).then(a.ts.cmp(&b.ts)));
         Ok(out)
     }
+}
+
+fn query_minute_rows(
+    conn: &Connection,
+    from_sql: &str,
+    start_ms: i64,
+    end_ms: i64,
+    sym_filter: &str,
+    out: &mut Vec<MinuteRow>,
+) -> Result<()> {
+    let sql = format!(
+        "SELECT CAST(symbol AS VARCHAR) AS symbol, CAST(ts AS BIGINT) AS ts, CAST(open AS DOUBLE) AS open, \
+         CAST(high AS DOUBLE) AS high, CAST(low AS DOUBLE) AS low, CAST(close AS DOUBLE) AS close, \
+         CAST(volume AS DOUBLE) AS volume, CAST(amount AS DOUBLE) AS amount \
+         FROM {from_sql} WHERE ts >= ? AND ts < ?{sym_filter} ORDER BY symbol, ts"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(duckdb::params![start_ms, end_ms], |r| {
+        Ok(MinuteRow {
+            symbol: r.get::<_, String>(0)?,
+            ts: r.get::<_, i64>(1)?,
+            open: r.get::<_, Option<f64>>(2)?.unwrap_or(f64::NAN),
+            high: r.get::<_, Option<f64>>(3)?.unwrap_or(f64::NAN),
+            low: r.get::<_, Option<f64>>(4)?.unwrap_or(f64::NAN),
+            close: r.get::<_, Option<f64>>(5)?.unwrap_or(f64::NAN),
+            volume: r.get::<_, Option<f64>>(6)?.unwrap_or(f64::NAN),
+            amount: r.get::<_, Option<f64>>(7)?.unwrap_or(f64::NAN),
+        })
+    })?;
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(())
 }
 
 /// SQL 文本日期（`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS`）→ `Date`。

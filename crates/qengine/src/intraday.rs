@@ -1706,10 +1706,24 @@ pub fn default_backtest_range(root: &Path, n: usize) -> Option<(Date, Date)> {
 /// 最近一个有分钟线数据（通过文件名/日历推断）的交易日：用日线日历中最后一个存在分钟线目录
 /// 且不晚于日线最新日期的日期近似（读取分钟文件头成本较高，这里用日历与日线最新日期的较小值）。
 pub fn latest_minute_date(root: &Path) -> Option<Date> {
-    // 找到最近一个有日线的日期；若当天的分钟线文件月份不存在则回退一天
     let store = Store::new(root);
     let cal = store.read_calendar().ok()?;
     let last_daily = latest_daily_date(root).ok()?;
+    // 分片库可用时以 stock_1m 的实际最大交易日为准（日线可能比分钟线更新）。
+    if let Some(db) = db_fresh(root) {
+        if db.has_dataset("stock_1m") {
+            for back in 0..16 {
+                let d = last_daily - back;
+                if let Ok(rows) = db.read_minute_rows("stock_1m", ts_of(d, 0), ts_of(d + 1, 0), None) {
+                    if let Some(max_ts) = rows.iter().map(|r| r.ts).max() {
+                        return Some(date_of_ts_ms(max_ts));
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    // 原始 Parquet 回退：日历中不晚于日线最新日的最后一天（原近似行为）。
     let mut cand: Vec<Date> = cal.into_iter().filter(|d| *d <= last_daily).collect();
     cand.sort();
     cand.dedup();
