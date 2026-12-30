@@ -1165,6 +1165,7 @@ impl crate::App {
             let mut reset_this = false;
             let mut delete_this = false;
             let mut exec_fill = false;
+            let insight = pool_insight(d);
 
             card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1218,17 +1219,17 @@ impl crate::App {
                     });
                 });
                 ui.add_space(10.0);
-                ui.columns(5, |cols| {
+                ui.columns(6, |cols| {
                     kpi_card(
                         &mut cols[0],
                         "总资产(元)",
                         &fmt_money(s.total_equity),
                         TEXT,
-                        &format!("现金 {}", fmt_money(p.cash)),
+                        &format!("现金 {} · 持仓市值 {}", fmt_money(p.cash), fmt_money(insight.market_value)),
                     );
                     kpi_card(
                         &mut cols[1],
-                        "收益率",
+                        "总收益率",
                         &fmt_pct(s.total_return),
                         sign_color(s.total_return),
                         &format!("超额 vs {} {}", bench_name, fmt_pct(s.excess_return)),
@@ -1242,20 +1243,24 @@ impl crate::App {
                     );
                     kpi_card(
                         &mut cols[3],
-                        "净值",
-                        &fmt_num(s.nav, 4),
-                        TEXT,
-                        &format!("{} {}", bench_name, fmt_num(s.bench_nav, 4)),
+                        "持仓浮动盈亏",
+                        &fmt_signed_money(insight.unrealized_pnl),
+                        sign_color(insight.unrealized_pnl),
+                        &format!("{} 只持仓 · 市值 {}", s.n_positions, fmt_money(insight.market_value)),
                     );
                     kpi_card(
                         &mut cols[4],
-                        "持仓 / 账本",
-                        &format!("{} 只", s.n_positions),
+                        "已实现盈亏",
+                        &fmt_signed_money(insight.stats.realized_pnl),
+                        sign_color(insight.stats.realized_pnl),
+                        &format!("累计费用 {} · 成交 {} 笔", fmt_yuan(insight.stats.fees), insight.stats.n_filled),
+                    );
+                    kpi_card(
+                        &mut cols[5],
+                        "净值",
+                        &fmt_num(s.nav, 4),
                         TEXT,
-                        &format!(
-                            "委托 {} · 成交 {} · 净值 {} 日",
-                            s.n_orders, s.n_trades, s.n_nav
-                        ),
+                        &format!("{} {} · 委托 {} 成交 {}", bench_name, fmt_num(s.bench_nav, 4), s.n_orders, s.n_trades),
                     );
                 });
                 ui.add_space(8.0);
@@ -1309,6 +1314,111 @@ impl crate::App {
                 self.exec.fill_from_pool(&pid, capital, &start, held);
                 self.tab = 17;
             }
+            ui.add_space(10.0);
+
+            // ---------- 最近一次调仓结果（醒目：买了什么/没买什么/为什么/买多少） ----------
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    section_title(ui, "最近一次调仓结果");
+                    ui.label(mono(
+                        format!(
+                            "{} · 每 {} 个交易日调仓（收盘选股 → 次日开盘撮合）· 信号日 {} · 最近执行日 {}",
+                            strategy_display(&c.strategy),
+                            c.rebalance,
+                            if insight.latest_signal_date.is_empty() { "-" } else { insight.latest_signal_date.as_str() },
+                            if insight.latest_execute_date.is_empty() { "-" } else { insight.latest_execute_date.as_str() },
+                        ),
+                        FS_MICRO,
+                        FAINT,
+                    ));
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(strategy_basis(c)).size(FS_SMALL).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&insight.headline)
+                        .size(FS_BODY)
+                        .color(if insight.actions.iter().any(|a| a.kind.is_bought()) { sign_color(1.0) } else { TEXT })
+                        .strong(),
+                );
+                if !insight.actions.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("paper_latest_actions_grid")
+                        .num_columns(10)
+                        .spacing([10.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in [
+                                "排名", "代码", "得分", "目标权重", "状态", "成交/委托(股)", "成交价", "成交金额(元)", "占池%", "依据与原因",
+                            ] {
+                                th(ui, h);
+                            }
+                            ui.end_row();
+                            for a in &insight.actions {
+                                ui.label(mono(format!("{}", a.rank_no), FS_SMALL, MUTED));
+                                ui.label(mono(&a.symbol, FS_SMALL, TEXT));
+                                let score = d.signals.iter().find(|s| s.symbol == a.symbol).map(|s| s.score).unwrap_or(0.0);
+                                ui.label(mono(fmt_num(score, 4), FS_SMALL, TEXT));
+                                ui.label(mono(fmt_pct_plain(a.weight_pct), FS_SMALL, MUTED));
+                                ui.label(RichText::new(a.kind.label()).size(FS_SMALL).color(a.kind.color()).strong());
+                                if a.qty > 0 {
+                                    ui.label(mono(format!("成交 {} / 委托 {}", a.qty, a.order_qty), FS_SMALL, TEXT));
+                                } else if a.order_qty > 0 {
+                                    ui.label(mono(format!("委托 {}", a.order_qty), FS_SMALL, MUTED));
+                                } else {
+                                    ui.label(mono("—", FS_SMALL, FAINT));
+                                }
+                                ui.label(mono(if a.qty > 0 { fmt_num(a.price, 3) } else { "—".into() }, FS_SMALL, TEXT));
+                                ui.label(mono(if a.amount > 0.0 { fmt_yuan(a.amount) } else { "—".into() }, FS_SMALL, TEXT));
+                                ui.label(mono(if a.amount > 0.0 { fmt_pct_plain(a.actual_pct) } else { "—".into() }, FS_SMALL, MUTED));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&a.basis).size(FS_MICRO).color(FAINT));
+                                    if !a.reason.is_empty() {
+                                        ui.label(RichText::new(&a.reason).size(FS_MICRO).color(if a.kind.is_not_bought() { UP } else { MUTED }));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                }
+                if !insight.sells.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("最近信号日卖出动作（{} 笔）", insight.sells.len())).size(FS_SMALL).color(MUTED));
+                    egui::Grid::new("paper_latest_sells_grid")
+                        .num_columns(8)
+                        .spacing([10.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in ["代码", "方向", "状态", "成交/委托(股)", "成交价", "成交金额(元)", "占池%", "依据与原因"] {
+                                th(ui, h);
+                            }
+                            ui.end_row();
+                            for a in &insight.sells {
+                                ui.label(mono(&a.symbol, FS_SMALL, TEXT));
+                                ui.label(RichText::new(side_cn(&a.side)).size(FS_SMALL).color(DOWN));
+                                ui.label(RichText::new(a.kind.label()).size(FS_SMALL).color(a.kind.color()).strong());
+                                ui.label(mono(if a.qty > 0 { format!("成交 {} / 委托 {}", a.qty, a.order_qty) } else { format!("委托 {}", a.order_qty) }, FS_SMALL, TEXT));
+                                ui.label(mono(if a.qty > 0 { fmt_num(a.price, 3) } else { "—".into() }, FS_SMALL, TEXT));
+                                ui.label(mono(if a.amount > 0.0 { fmt_yuan(a.amount) } else { "—".into() }, FS_SMALL, TEXT));
+                                ui.label(mono(if a.amount > 0.0 { fmt_pct_plain(a.actual_pct) } else { "—".into() }, FS_SMALL, MUTED));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&a.basis).size(FS_MICRO).color(FAINT));
+                                    if !a.reason.is_empty() {
+                                        ui.label(RichText::new(&a.reason).size(FS_MICRO).color(MUTED));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("说明：目标权重 = 可用仓位 / TopN（等权）；买入按次日开盘价并受 100 股最小手数、资金、涨跌停、停牌、T+1 约束；未买入原因逐只列在上表。")
+                        .size(FS_MICRO)
+                        .color(FAINT),
+                );
+            });
             ui.add_space(10.0);
 
             // ---------- 样本外跟踪 ----------
@@ -1428,9 +1538,9 @@ impl crate::App {
                 ui.add_space(8.0);
                 match self.paper.detail_tab {
                     0 => {
-                        if d.positions.is_empty() {
+                        if insight.positions.is_empty() {
                             ui.label(
-                                RichText::new("当前空仓（尚未建仓，或指数择时触发空仓）。")
+                                RichText::new("当前空仓（尚未建仓，或指数择时/Regime 触发空仓）。")
                                     .size(FS_SMALL)
                                     .color(MUTED),
                             );
@@ -1438,8 +1548,8 @@ impl crate::App {
                             let mut total_mv = 0.0;
                             let mut total_pnl = 0.0;
                             egui::Grid::new("paper_pos_grid")
-                                .num_columns(8)
-                                .spacing([14.0, 6.0])
+                                .num_columns(11)
+                                .spacing([12.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     for h in [
@@ -1450,44 +1560,51 @@ impl crate::App {
                                         "最新价",
                                         "市值(元)",
                                         "浮动盈亏(元)",
-                                        "更新日",
+                                        "收益率",
+                                        "占池%",
+                                        "买入日期 / 成交",
+                                        "买入依据",
                                     ] {
                                         th(ui, h);
                                     }
                                     ui.end_row();
-                                    for pos in &d.positions {
-                                        total_mv += pos.market_value;
-                                        total_pnl += pos.unrealized_pnl;
-                                        let pct = if pos.avg_cost > 0.0 && pos.qty > 0 {
-                                            pos.unrealized_pnl / (pos.avg_cost * pos.qty as f64)
-                                        } else {
-                                            0.0
-                                        };
-                                        ui.label(mono(&pos.symbol, FS_SMALL, TEXT));
-                                        ui.label(mono(format!("{}", pos.qty), FS_SMALL, TEXT));
-                                        ui.label(mono(format!("{}", pos.available), FS_SMALL, MUTED));
-                                        ui.label(mono(fmt_num(pos.avg_cost, 3), FS_SMALL, TEXT));
-                                        ui.label(mono(fmt_num(pos.last_price, 3), FS_SMALL, TEXT));
-                                        ui.label(mono(fmt_yuan(pos.market_value), FS_SMALL, TEXT));
+                                    for pv in &insight.positions {
+                                        total_mv += pv.market_value;
+                                        total_pnl += pv.unrealized_pnl;
+                                        ui.label(mono(&pv.symbol, FS_SMALL, TEXT));
+                                        ui.label(mono(format!("{}", pv.qty), FS_SMALL, TEXT));
+                                        ui.label(mono(format!("{}", pv.available), FS_SMALL, MUTED));
+                                        ui.label(mono(fmt_num(pv.avg_cost, 3), FS_SMALL, TEXT));
+                                        ui.label(mono(fmt_num(pv.last_price, 3), FS_SMALL, TEXT));
+                                        ui.label(mono(fmt_yuan(pv.market_value), FS_SMALL, TEXT));
                                         ui.label(mono(
                                             format!(
                                                 "{} ({})",
-                                                fmt_signed_money(pos.unrealized_pnl),
-                                                fmt_pct(pct)
+                                                fmt_signed_money(pv.unrealized_pnl),
+                                                fmt_pct(pv.pnl_pct)
                                             ),
                                             FS_SMALL,
-                                            sign_color(pos.unrealized_pnl),
+                                            sign_color(pv.unrealized_pnl),
                                         ));
-                                        ui.label(mono(&pos.updated_date, FS_MICRO, FAINT));
+                                        ui.label(mono(fmt_pct(pv.pnl_pct), FS_SMALL, sign_color(pv.pnl_pct)));
+                                        ui.label(mono(fmt_pct_plain(pv.weight_pct), FS_SMALL, MUTED));
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&pv.buy_info).size(FS_MICRO).color(TEXT));
+                                            ui.label(RichText::new(format!("持仓更新 {}", pv.updated_date)).size(FS_MICRO).color(FAINT));
+                                        });
+                                        ui.label(RichText::new(&pv.basis).size(FS_MICRO).color(MUTED));
                                         ui.end_row();
                                     }
                                 });
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "合计市值 {} 元 · 浮动盈亏 {} 元",
+                                    "合计市值 {} 元 · 浮动盈亏 {} 元 · 占池 {} · 已实现盈亏 {} 元（累计费用 {} 元）",
                                     fmt_yuan(total_mv),
-                                    fmt_signed_money(total_pnl)
+                                    fmt_signed_money(total_pnl),
+                                    fmt_pct_plain(if insight.total_equity > 0.0 { total_mv / insight.total_equity } else { 0.0 }),
+                                    fmt_signed_money(insight.stats.realized_pnl),
+                                    fmt_yuan(insight.stats.fees)
                                 ))
                                 .size(FS_SMALL)
                                 .color(MUTED),
@@ -1495,61 +1612,50 @@ impl crate::App {
                         }
                     }
                     1 => {
-                        if d.orders.is_empty() {
+                        let order_actions = order_action_rows(d);
+                        if order_actions.is_empty() {
                             ui.label(
                                 RichText::new("尚无委托：调仓日收盘后会按目标名单生成委托，次日开盘撮合。")
                                     .size(FS_SMALL)
                                     .color(MUTED),
                             );
                         } else {
-                            let tmap: HashMap<&str, &qpaper::TradeRow> = d
-                                .trades
-                                .iter()
-                                .map(|t| (t.order_id.as_str(), t))
-                                .collect();
                             egui::Grid::new("paper_orders_grid")
-                                .num_columns(7)
+                                .num_columns(10)
                                 .spacing([12.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     for h in [
                                         "信号日",
+                                        "执行日",
                                         "代码",
                                         "方向",
-                                        "数量(股)",
-                                        "参考价",
+                                        "委托(股)",
+                                        "成交(股)",
+                                        "成交价",
+                                        "金额(元)",
                                         "状态",
-                                        "原因",
+                                        "依据与原因",
                                     ] {
                                         th(ui, h);
                                     }
                                     ui.end_row();
-                                    for o in &d.orders {
-                                        let (st, col) = match tmap.get(o.order_id.as_str()) {
-                                            Some(t) if t.status == "filled" => (
-                                                format!("已成交 @{}", fmt_num(t.price, 3)),
-                                                sign_color(1.0),
-                                            ),
-                                            Some(t) => (
-                                                format!(
-                                                    "未成交{}",
-                                                    if t.note.is_empty() {
-                                                        String::new()
-                                                    } else {
-                                                        format!("：{}", t.note)
-                                                    }
-                                                ),
-                                                UP,
-                                            ),
-                                            None => ("待撮合".to_string(), MUTED),
-                                        };
-                                        ui.label(mono(&o.signal_date, FS_SMALL, MUTED));
-                                        ui.label(mono(&o.symbol, FS_SMALL, TEXT));
-                                        ui.label(RichText::new(side_cn(&o.side)).size(FS_SMALL).color(if o.side == "buy" { UP } else { DOWN }));
-                                        ui.label(mono(format!("{}", o.qty), FS_SMALL, TEXT));
-                                        ui.label(mono(fmt_num(o.ref_price, 3), FS_SMALL, MUTED));
-                                        ui.label(RichText::new(st).size(FS_SMALL).color(col));
-                                        ui.label(RichText::new(&o.reason).size(FS_MICRO).color(MUTED));
+                                    for a in &order_actions {
+                                        ui.label(mono(&a.signal_date, FS_SMALL, MUTED));
+                                        ui.label(mono(if a.execute_date.is_empty() { "-" } else { a.execute_date.as_str() }, FS_SMALL, MUTED));
+                                        ui.label(mono(&a.symbol, FS_SMALL, TEXT));
+                                        ui.label(RichText::new(side_cn(&a.side)).size(FS_SMALL).color(if a.side == "buy" { UP } else { DOWN }));
+                                        ui.label(mono(format!("{}", a.order_qty), FS_SMALL, TEXT));
+                                        ui.label(mono(if a.qty > 0 { format!("{}", a.qty) } else { "0".into() }, FS_SMALL, if a.qty > 0 { TEXT } else { FAINT }));
+                                        ui.label(mono(if a.qty > 0 { fmt_num(a.price, 3) } else { "—".into() }, FS_SMALL, TEXT));
+                                        ui.label(mono(if a.amount > 0.0 { fmt_yuan(a.amount) } else { "—".into() }, FS_SMALL, TEXT));
+                                        ui.label(RichText::new(a.kind.label()).size(FS_SMALL).color(a.kind.color()).strong());
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&a.basis).size(FS_MICRO).color(FAINT));
+                                            if !a.reason.is_empty() {
+                                                ui.label(RichText::new(&a.reason).size(FS_MICRO).color(if a.kind.is_not_bought() || a.kind == ActionKind::SellRejected { UP } else { MUTED }));
+                                            }
+                                        });
                                         ui.end_row();
                                     }
                                 });
@@ -1563,13 +1669,15 @@ impl crate::App {
                                     .color(MUTED),
                             );
                         } else {
+                            let eq = if insight.total_equity > 0.0 { insight.total_equity } else { c.initial_capital };
                             egui::Grid::new("paper_trades_grid")
-                                .num_columns(9)
+                                .num_columns(11)
                                 .spacing([12.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     for h in [
                                         "成交日",
+                                        "记账时间",
                                         "信号日",
                                         "代码",
                                         "方向",
@@ -1577,7 +1685,8 @@ impl crate::App {
                                         "价格",
                                         "金额(元)",
                                         "费用(元)",
-                                        "状态",
+                                        "占池%",
+                                        "状态与原因",
                                     ] {
                                         th(ui, h);
                                     }
@@ -1585,6 +1694,7 @@ impl crate::App {
                                     for t in &d.trades {
                                         let filled = t.status == "filled";
                                         ui.label(mono(&t.trade_date, FS_SMALL, MUTED));
+                                        ui.label(mono(&t.created_at, FS_MICRO, FAINT));
                                         ui.label(mono(&t.signal_date, FS_MICRO, FAINT));
                                         ui.label(mono(&t.symbol, FS_SMALL, TEXT));
                                         ui.label(RichText::new(side_cn(&t.side)).size(FS_SMALL).color(if t.side == "buy" { UP } else { DOWN }));
@@ -1592,14 +1702,15 @@ impl crate::App {
                                         ui.label(mono(fmt_num(t.price, 3), FS_SMALL, TEXT));
                                         ui.label(mono(fmt_yuan(t.amount), FS_SMALL, TEXT));
                                         ui.label(mono(fmt_yuan(t.fee), FS_SMALL, MUTED));
+                                        ui.label(mono(if eq > 0.0 { fmt_pct_plain(t.amount / eq) } else { "—".into() }, FS_SMALL, MUTED));
                                         ui.label(
                                             RichText::new(if filled {
-                                                "已成交".to_string()
+                                                format!("已{}", side_cn(&t.side))
                                             } else {
-                                                format!("未成交：{}", t.note)
+                                                format!("未{}：{}", side_cn(&t.side), if t.note.is_empty() { "无回报说明" } else { t.note.as_str() })
                                             })
                                             .size(FS_SMALL)
-                                            .color(if filled { TEXT } else { UP }),
+                                            .color(if filled { sign_color(1.0) } else { UP }),
                                         );
                                         ui.end_row();
                                     }
@@ -1609,26 +1720,27 @@ impl crate::App {
                     3 => {
                         if d.signals.is_empty() {
                             ui.label(
-                                RichText::new("尚无信号：调仓日收盘后按当时可得数据打分，生成等权目标名单（权重 = 1/top）。")
+                                RichText::new("尚无信号：调仓日收盘后按当时可得数据打分，生成等权目标名单（权重 = 可用仓位 / top）。")
                                     .size(FS_SMALL)
                                     .color(MUTED),
                             );
                         } else {
                             ui.label(
                                 RichText::new(format!(
-                                    "最近信号日 {} 的目标名单（等权）；若「待撮合信号」非空，将在下一交易日开盘按名单撮合。",
-                                    d.signals[0].signal_date
+                                    "最近信号日 {} 的目标名单（等权，权重 = 可用仓位 / Top{}）；「状态与原因」显示是否已买入、成交多少及未买入原因。",
+                                    d.signals[0].signal_date, c.top
                                 ))
                                 .size(FS_SMALL)
                                 .color(MUTED),
                             );
                             ui.add_space(6.0);
+                            let amap: HashMap<&str, &ActionRow> = insight.actions.iter().map(|a| (a.symbol.as_str(), a)).collect();
                             egui::Grid::new("paper_sig_grid")
-                                .num_columns(6)
+                                .num_columns(7)
                                 .spacing([14.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
-                                    for h in ["信号日", "排名", "代码", "得分", "权重", "收盘价"] {
+                                    for h in ["信号日", "排名", "代码", "得分", "权重", "收盘价", "状态与原因"] {
                                         th(ui, h);
                                     }
                                     ui.end_row();
@@ -1639,6 +1751,14 @@ impl crate::App {
                                         ui.label(mono(fmt_num(sg.score, 4), FS_SMALL, TEXT));
                                         ui.label(mono(fmt_pct_plain(sg.weight), FS_SMALL, MUTED));
                                         ui.label(mono(fmt_num(sg.close_price, 3), FS_SMALL, MUTED));
+                                        if let Some(a) = amap.get(sg.symbol.as_str()) {
+                                            ui.vertical(|ui| {
+                                                ui.label(RichText::new(a.kind.label()).size(FS_SMALL).color(a.kind.color()).strong());
+                                                ui.label(RichText::new(&a.reason).size(FS_MICRO).color(if a.kind.is_not_bought() { UP } else { MUTED }));
+                                            });
+                                        } else {
+                                            ui.label(RichText::new("未买入（详情窗口未覆盖）").size(FS_SMALL).color(FAINT));
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -1655,6 +1775,15 @@ impl crate::App {
                             (
                                 "调仓周期",
                                 format!("每 {} 个交易日（收盘选股 → 次日开盘撮合）", c.rebalance),
+                            ),
+                            ("策略买入依据", strategy_basis(c)),
+                            (
+                                "最近信号日",
+                                if insight.latest_signal_date.is_empty() { "-".to_string() } else { insight.latest_signal_date.clone() },
+                            ),
+                            (
+                                "最近执行日",
+                                if insight.latest_execute_date.is_empty() { "-".to_string() } else { insight.latest_execute_date.clone() },
                             ),
                             (
                                 "指数择时",
@@ -1744,6 +1873,8 @@ impl crate::App {
                                     .color(MUTED),
                             );
                         } else {
+                            ui.label(RichText::new(&insight.headline).size(FS_SMALL).color(TEXT));
+                            ui.add_space(6.0);
                             egui::Grid::new("paper_runs_grid")
                                 .num_columns(11)
                                 .spacing([10.0, 6.0])
@@ -1917,6 +2048,706 @@ impl crate::App {
     }
 }
 
+// ==================== 页面可读性纯函数（单测覆盖） ====================
+
+/// 成交账本统计：已实现盈亏（移动加权成本，含买卖费用）、费用、买卖金额。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TradeStats {
+    pub realized_pnl: f64,
+    pub fees: f64,
+    pub buy_amount: f64,
+    pub sell_amount: f64,
+    pub n_filled: usize,
+    pub n_rejected: usize,
+}
+
+/// 按时间顺序回放已成交记录，计算移动加权成本下的已实现盈亏（卖出净额 − 卖出部分成本）。
+pub(crate) fn trade_stats(trades: &[qpaper::TradeRow]) -> TradeStats {
+    let mut sorted: Vec<&qpaper::TradeRow> = trades.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.trade_date.as_str(), a.trade_id.as_str()).cmp(&(b.trade_date.as_str(), b.trade_id.as_str()))
+    });
+    let mut st = TradeStats::default();
+    let mut qty: HashMap<String, f64> = HashMap::new();
+    let mut avg: HashMap<String, f64> = HashMap::new();
+    for t in sorted {
+        if t.status != "filled" {
+            st.n_rejected += 1;
+            continue;
+        }
+        if t.qty <= 0 {
+            continue;
+        }
+        st.n_filled += 1;
+        st.fees += t.fee;
+        let q0 = *qty.get(&t.symbol).unwrap_or(&0.0);
+        let a0 = *avg.get(&t.symbol).unwrap_or(&0.0);
+        if t.side == "buy" {
+            st.buy_amount += t.amount;
+            let nq = q0 + t.qty as f64;
+            let na = if nq > 0.0 { (q0 * a0 + t.amount + t.fee) / nq } else { 0.0 };
+            qty.insert(t.symbol.clone(), nq);
+            avg.insert(t.symbol.clone(), na);
+        } else if t.side == "sell" {
+            st.sell_amount += t.amount;
+            let sold = (t.qty as f64).min(q0);
+            st.realized_pnl += (t.amount - t.fee) - a0 * sold;
+            let nq = (q0 - sold).max(0.0);
+            qty.insert(t.symbol.clone(), nq);
+            if nq <= 0.0 {
+                avg.insert(t.symbol.clone(), 0.0);
+            }
+        }
+    }
+    st
+}
+
+/// 持仓可读视图：浮动盈亏率、占池比例、买入依据与买入日期时间。
+#[derive(Clone, Debug)]
+pub(crate) struct PositionView {
+    pub symbol: String,
+    pub qty: i64,
+    pub available: i64,
+    pub avg_cost: f64,
+    pub last_price: f64,
+    pub market_value: f64,
+    pub unrealized_pnl: f64,
+    pub pnl_pct: f64,
+    pub weight_pct: f64,
+    pub updated_date: String,
+    pub buy_info: String,
+    pub basis: String,
+}
+
+pub(crate) fn position_views(d: &PoolDetail) -> Vec<PositionView> {
+    let equity = if d.summary.total_equity > 0.0 {
+        d.summary.total_equity
+    } else {
+        d.summary.pool.config.initial_capital
+    };
+    let c = &d.summary.pool.config;
+    let sig_map: HashMap<&str, &qpaper::SignalRow> =
+        d.signals.iter().map(|s| (s.symbol.as_str(), s)).collect();
+    let mut trades: Vec<&qpaper::TradeRow> = d.trades.iter().collect();
+    trades.sort_by(|a, b| {
+        (a.trade_date.as_str(), a.trade_id.as_str()).cmp(&(b.trade_date.as_str(), b.trade_id.as_str()))
+    });
+    let mut last_buy: HashMap<&str, &qpaper::TradeRow> = HashMap::new();
+    for t in trades {
+        if t.status == "filled" && t.side == "buy" && t.qty > 0 {
+            last_buy.insert(t.symbol.as_str(), t);
+        }
+    }
+    let mut out: Vec<PositionView> = d
+        .positions
+        .iter()
+        .map(|p| {
+            let cost = p.avg_cost * p.qty as f64;
+            let pnl_pct = if cost > 0.0 {
+                p.unrealized_pnl / cost
+            } else {
+                0.0
+            };
+            let weight_pct = if equity > 0.0 {
+                p.market_value / equity
+            } else {
+                0.0
+            };
+            let basis = match sig_map.get(p.symbol.as_str()) {
+                Some(sg) => format!(
+                    "{} · 信号日 {} · 排名 {} · 得分 {:.4} · 目标权重 {} · 收盘 {}",
+                    strategy_display(&c.strategy),
+                    sg.signal_date,
+                    sg.rank_no,
+                    sg.score,
+                    fmt_pct_plain(sg.weight),
+                    fmt_num(sg.close_price, 3)
+                ),
+                None => format!(
+                    "{} · 原目标名单（不在最近信号日名单，可能为后续调仓日选入）",
+                    strategy_display(&c.strategy)
+                ),
+            };
+            let buy_info = match last_buy.get(p.symbol.as_str()) {
+                Some(t) => format!(
+                    "{} 买入 @{} · {} 股 · {} 元（费用 {} 元）",
+                    t.trade_date,
+                    fmt_num(t.price, 3),
+                    t.qty,
+                    fmt_yuan(t.amount),
+                    fmt_yuan(t.fee)
+                ),
+                None => format!("持仓自 {}（成交明细窗口已截断）", p.updated_date),
+            };
+            PositionView {
+                symbol: p.symbol.clone(),
+                qty: p.qty,
+                available: p.available,
+                avg_cost: p.avg_cost,
+                last_price: p.last_price,
+                market_value: p.market_value,
+                unrealized_pnl: p.unrealized_pnl,
+                pnl_pct,
+                weight_pct,
+                updated_date: p.updated_date.clone(),
+                buy_info,
+                basis,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.market_value
+            .partial_cmp(&a.market_value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionKind {
+    Bought,
+    PartialBought,
+    Rejected,
+    Pending,
+    AlreadyHeld,
+    BelowLot,
+    NoPrice,
+    NoTarget,
+    NoOrder,
+    Sold,
+    PartialSold,
+    SellRejected,
+    SellPending,
+}
+
+impl ActionKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ActionKind::Bought => "已买入",
+            ActionKind::PartialBought => "部分买入",
+            ActionKind::Rejected => "未买入",
+            ActionKind::Pending => "待撮合",
+            ActionKind::AlreadyHeld => "未买入（已持有）",
+            ActionKind::BelowLot => "未买入（低于最小手数）",
+            ActionKind::NoPrice => "未买入（无价格）",
+            ActionKind::NoTarget => "未买入（目标为空）",
+            ActionKind::NoOrder => "未买入",
+            ActionKind::Sold => "已卖出",
+            ActionKind::PartialSold => "部分卖出",
+            ActionKind::SellRejected => "未卖出",
+            ActionKind::SellPending => "待撮合",
+        }
+    }
+    pub(crate) fn color(self) -> Color32 {
+        match self {
+            ActionKind::Bought | ActionKind::PartialBought | ActionKind::Sold | ActionKind::PartialSold => sign_color(1.0),
+            ActionKind::Pending | ActionKind::SellPending => MUTED,
+            ActionKind::AlreadyHeld => MUTED,
+            ActionKind::Rejected | ActionKind::SellRejected => UP,
+            _ => FAINT,
+        }
+    }
+    pub(crate) fn is_bought(self) -> bool {
+        matches!(self, ActionKind::Bought | ActionKind::PartialBought)
+    }
+    pub(crate) fn is_not_bought(self) -> bool {
+        matches!(
+            self,
+            ActionKind::Rejected
+                | ActionKind::AlreadyHeld
+                | ActionKind::BelowLot
+                | ActionKind::NoPrice
+                | ActionKind::NoTarget
+                | ActionKind::NoOrder
+        )
+    }
+}
+
+/// 一行「候选 / 委托」动作，供最新调仓卡、委托表、信号名单状态列共用。
+#[derive(Clone, Debug)]
+pub(crate) struct ActionRow {
+    pub signal_date: String,
+    pub execute_date: String,
+    pub rank_no: i32,
+    pub symbol: String,
+    pub side: String,
+    pub kind: ActionKind,
+    pub qty: i64,
+    pub order_qty: i64,
+    pub price: f64,
+    pub amount: f64,
+    pub fee: f64,
+    pub weight_pct: f64,
+    pub actual_pct: f64,
+    pub basis: String,
+    pub reason: String,
+    pub trade_time: String,
+}
+
+fn order_action_row(
+    d: &PoolDetail,
+    o: &qpaper::OrderRow,
+    tmap: &HashMap<&str, &qpaper::TradeRow>,
+    equity: f64,
+) -> ActionRow {
+    let c = &d.summary.pool.config;
+    let pending = !d.summary.pool.pending_signal_date.is_empty();
+    let is_buy = o.side == "buy";
+    let mut row = ActionRow {
+        signal_date: o.signal_date.clone(),
+        execute_date: if pending { "待下一交易日开盘".into() } else { "待撮合".into() },
+        rank_no: 0,
+        symbol: o.symbol.clone(),
+        side: o.side.clone(),
+        kind: if is_buy { ActionKind::Pending } else { ActionKind::SellPending },
+        qty: 0,
+        order_qty: o.qty,
+        price: o.ref_price,
+        amount: 0.0,
+        fee: 0.0,
+        weight_pct: 0.0,
+        actual_pct: 0.0,
+        basis: format!("{} · 委托依据：{}", strategy_display(&c.strategy), o.reason),
+        reason: String::new(),
+        trade_time: String::new(),
+    };
+    match tmap.get(o.order_id.as_str()) {
+        Some(t) if t.status == "filled" && t.qty > 0 => {
+            let partial = t.qty < o.qty || t.note.contains("部分成交");
+            row.kind = match (is_buy, partial) {
+                (true, false) => ActionKind::Bought,
+                (true, true) => ActionKind::PartialBought,
+                (false, false) => ActionKind::Sold,
+                (false, true) => ActionKind::PartialSold,
+            };
+            row.qty = t.qty;
+            row.price = t.price;
+            row.amount = t.amount;
+            row.fee = t.fee;
+            row.actual_pct = if equity > 0.0 { t.amount / equity } else { 0.0 };
+            row.weight_pct = row.actual_pct;
+            row.execute_date = t.trade_date.clone();
+            row.trade_time = t.created_at.clone();
+            let core = format!(
+                "成交 {} 股 @{}，金额 {} 元（费用 {} 元），占池 {}",
+                t.qty,
+                fmt_num(t.price, 3),
+                fmt_yuan(t.amount),
+                fmt_yuan(t.fee),
+                fmt_pct_plain(row.actual_pct)
+            );
+            row.reason = if t.note.is_empty() {
+                core
+            } else {
+                format!("{}；{}", t.note, core)
+            };
+        }
+        Some(t) if t.status == "rejected" => {
+            row.kind = if is_buy { ActionKind::Rejected } else { ActionKind::SellRejected };
+            if t.price > 0.0 {
+                row.price = t.price;
+            }
+            row.execute_date = t.trade_date.clone();
+            row.trade_time = t.created_at.clone();
+            row.reason = if t.note.is_empty() {
+                "委托未成交（无回报说明）".into()
+            } else {
+                t.note.clone()
+            };
+        }
+        Some(t) => {
+            row.kind = if is_buy { ActionKind::Rejected } else { ActionKind::SellRejected };
+            row.execute_date = t.trade_date.clone();
+            row.trade_time = t.created_at.clone();
+            row.reason = if t.note.is_empty() {
+                format!("回报状态：{}", t.status)
+            } else {
+                t.note.clone()
+            };
+        }
+        None => {
+            row.reason = format!(
+                "已生成委托 {} 股 @参考价 {}，等待下一交易日开盘撮合",
+                o.qty,
+                fmt_num(o.ref_price, 3)
+            );
+        }
+    }
+    row
+}
+
+/// 全部委托 → 动作行（保持最新在前，与 `d.orders` 一致）。
+pub(crate) fn order_action_rows(d: &PoolDetail) -> Vec<ActionRow> {
+    let equity = if d.summary.total_equity > 0.0 {
+        d.summary.total_equity
+    } else {
+        d.summary.pool.config.initial_capital
+    };
+    let tmap: HashMap<&str, &qpaper::TradeRow> =
+        d.trades.iter().map(|t| (t.order_id.as_str(), t)).collect();
+    d.orders
+        .iter()
+        .map(|o| order_action_row(d, o, &tmap, equity))
+        .collect()
+}
+
+/// 最近信号日（优先 `d.signals`，否则从 runs 的新信号日回退）。
+pub(crate) fn latest_signal_date(d: &PoolDetail) -> String {
+    if let Some(s) = d.signals.first() {
+        return s.signal_date.clone();
+    }
+    d.runs
+        .iter()
+        .find(|r| !r.new_signal_date.is_empty())
+        .map(|r| r.new_signal_date.clone())
+        .unwrap_or_default()
+}
+
+/// 最近信号日的卖出动作（清仓 / 超配减仓）。
+pub(crate) fn sell_actions(d: &PoolDetail) -> Vec<ActionRow> {
+    let sdate = latest_signal_date(d);
+    if sdate.is_empty() {
+        return Vec::new();
+    }
+    order_action_rows(d)
+        .into_iter()
+        .filter(|r| r.side == "sell" && r.signal_date == sdate)
+        .collect()
+}
+
+/// 最近信号日候选名单逐只给出：已买入 / 未买入（及原因） / 待撮合，并解释买入依据。
+pub(crate) fn candidate_actions(d: &PoolDetail) -> Vec<ActionRow> {
+    if d.signals.is_empty() {
+        return Vec::new();
+    }
+    let c = &d.summary.pool.config;
+    let sdate = d.signals[0].signal_date.clone();
+    let equity = if d.summary.total_equity > 0.0 {
+        d.summary.total_equity
+    } else {
+        c.initial_capital
+    };
+    let tmap: HashMap<&str, &qpaper::TradeRow> =
+        d.trades.iter().map(|t| (t.order_id.as_str(), t)).collect();
+    let orders: Vec<&qpaper::OrderRow> = d
+        .orders
+        .iter()
+        .filter(|o| o.side == "buy" && o.signal_date == sdate)
+        .collect();
+    let mut held: HashMap<&str, i64> = HashMap::new();
+    for p in &d.positions {
+        held.insert(p.symbol.as_str(), p.qty);
+    }
+    let comm = c.commission_rate.max(0.0);
+    let mut out = Vec::with_capacity(d.signals.len());
+    for sg in &d.signals {
+        let cur_qty = *held.get(sg.symbol.as_str()).unwrap_or(&0);
+        let target_val = sg.weight * equity;
+        let basis = format!(
+            "{} · 排名 {} · 得分 {:.4} · 目标权重 {} · 收盘 {}",
+            strategy_display(&c.strategy),
+            sg.rank_no,
+            sg.score,
+            fmt_pct_plain(sg.weight),
+            fmt_num(sg.close_price, 3)
+        );
+        let mut row = ActionRow {
+            signal_date: sdate.clone(),
+            execute_date: "-".into(),
+            rank_no: sg.rank_no,
+            symbol: sg.symbol.clone(),
+            side: "buy".into(),
+            kind: ActionKind::NoOrder,
+            qty: 0,
+            order_qty: 0,
+            price: sg.close_price,
+            amount: 0.0,
+            fee: 0.0,
+            weight_pct: sg.weight,
+            actual_pct: 0.0,
+            basis: basis.clone(),
+            reason: String::new(),
+            trade_time: String::new(),
+        };
+        if let Some(o) = orders.iter().find(|o| o.symbol == sg.symbol) {
+            let mut act = order_action_row(d, o, &tmap, equity);
+            act.signal_date = sdate.clone();
+            act.rank_no = sg.rank_no;
+            act.weight_pct = sg.weight;
+            act.basis = format!("{} · 委托依据：{}", basis, o.reason);
+            out.push(act);
+            continue;
+        }
+        if sg.close_price <= 0.0 {
+            row.kind = ActionKind::NoPrice;
+            row.reason = "停牌/无收盘价，无法计算目标股数，未生成委托".into();
+        } else if cur_qty > 0 {
+            let cur_val = cur_qty as f64 * sg.close_price;
+            let per = sg.close_price * (1.0 + comm);
+            let diff = (target_val - cur_val).max(0.0);
+            let lots = ((diff / per) / 100.0).floor() as i64 * 100;
+            if target_val <= 0.0 || cur_val >= target_val {
+                row.kind = ActionKind::AlreadyHeld;
+                row.reason = format!(
+                    "已持有 {} 股（市值约 {} 元），已达到/超过目标 {} 元，无需加仓",
+                    cur_qty,
+                    fmt_yuan(cur_val),
+                    fmt_yuan(target_val)
+                );
+            } else if lots < 100 {
+                row.kind = ActionKind::BelowLot;
+                row.reason = format!(
+                    "已持有 {} 股但补仓不足最小手数：目标 {} 元 − 现市值约 {} 元 = {} 元，买不起 100 股（1 手约需 {} 元，含佣金）",
+                    cur_qty,
+                    fmt_yuan(target_val),
+                    fmt_yuan(cur_val),
+                    fmt_yuan(diff),
+                    fmt_yuan(per * 100.0)
+                );
+            } else {
+                row.kind = ActionKind::NoOrder;
+                row.reason = format!(
+                    "已持有 {} 股，理论可补 {} 股，但未生成买入委托（资金不足或现有调仓逻辑未触发）",
+                    cur_qty, lots
+                );
+            }
+        } else if target_val <= 0.0 {
+            row.kind = ActionKind::NoTarget;
+            row.reason = "目标权重/仓位为 0（Regime 降仓或空仓），未生成委托".into();
+        } else {
+            let per = sg.close_price * (1.0 + comm);
+            let lots = ((target_val / per) / 100.0).floor() as i64 * 100;
+            if lots < 100 {
+                row.kind = ActionKind::BelowLot;
+                row.reason = format!(
+                    "低于最小手数：目标金额 {} 元（权重 {} × 总资产 {} 元）买不起 100 股（1 手约需 {} 元，含佣金），故未生成委托",
+                    fmt_yuan(target_val),
+                    fmt_pct_plain(sg.weight),
+                    fmt_yuan(equity),
+                    fmt_yuan(per * 100.0)
+                );
+            } else {
+                row.kind = ActionKind::NoOrder;
+                row.reason = format!(
+                    "目标金额 {} 元，理论可买 {} 股，但未生成委托（资金不足或现有逻辑未触发）",
+                    fmt_yuan(target_val),
+                    lots
+                );
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// 策略购买依据说明（固定规则来自 qpaper 引擎，不改变交易逻辑）。
+pub(crate) fn strategy_basis(c: &PoolConfig) -> String {
+    let filter = if c.market_filter.trim().is_empty() {
+        "不择时".to_string()
+    } else {
+        format!("指数择时 {}（指数收盘 < SMA 时空仓）", c.market_filter)
+    };
+    let regime = match c.regime_overlay.as_str() {
+        "hmm3_p50_zero" => "；HMM3 高波概率>0.5 时调仓日空仓",
+        "hmm3_p50_half" => "；HMM3 高波概率>0.5 时调仓日半仓",
+        _ => "",
+    };
+    let base = match c.strategy.as_str() {
+        "b_all5" => format!(
+            "B_all5 多因子打分（回看 {} 日，Top{}）：综合得分 = 5 因子加权，按得分从高到低取前 {} 只，等权目标权重 = 可用仓位 / {}",
+            c.lookback, c.top, c.top, c.top
+        ),
+        "etf3" => format!(
+            "ETF 三资产 40/30/30：沪深300ETF/中证500ETF/红利ETF 固定目标权重，每 {} 个交易日检查偏离并再平衡（{}）",
+            c.rebalance, filter
+        ),
+        "cb_low" => format!(
+            "可转债低价：按低价/溢价等规则打分取 Top{}，等权目标权重 = 可用仓位 / {}（每 {} 个交易日调仓）",
+            c.top, c.top, c.rebalance
+        ),
+        "lowvol" | "microcap" | "momentum" | "reversal" => format!(
+            "{}（回看 {} 日）：按策略因子排序取 Top{}，等权目标权重 = 可用仓位 / {}（每 {} 个交易日调仓）",
+            strategy_display(&c.strategy),
+            c.lookback,
+            c.top,
+            c.top,
+            c.rebalance
+        ),
+        _ => format!("{}：取 Top{}，等权 / 可用仓位", strategy_display(&c.strategy), c.top),
+    };
+    format!(
+        "{}；{}；{}；费用：佣金 {} / 最低 {} 元 / 印花税 {}（卖出）/ 过户费 {} / 滑点 {}bp。",
+        base,
+        filter,
+        regime.trim_start_matches('；'),
+        format!("万分之 {}", fmt_num(c.commission_rate * 10000.0, 2)),
+        fmt_num(c.commission_min, 2),
+        format!("千分之 {}", fmt_num(c.stamp_duty_rate * 1000.0, 2)),
+        format!("万分之 {}", fmt_num(c.transfer_fee_rate * 10000.0, 2)),
+        fmt_num(c.slippage_bps, 2)
+    )
+}
+
+/// 从成交/未成交说明中提取原因类别（单测覆盖，页面用于分组摘要）。
+pub(crate) fn reason_category(note: &str) -> &'static str {
+    if note.contains("停牌") || note.contains("无开盘价") {
+        "停牌/无开盘价"
+    } else if note.contains("涨停") {
+        "涨停不买"
+    } else if note.contains("跌停") {
+        "跌停不卖"
+    } else if note.contains("T+1") || note.contains("可卖数量为 0") {
+        "T+1 不可卖"
+    } else if note.contains("资金不足") {
+        "资金不足"
+    } else if note.contains("最小手数") || note.contains("买不起 100 股") {
+        "低于最小手数"
+    } else if note.contains("已持有") || note.contains("已达到/超过目标") {
+        "已持有达标"
+    } else if note.contains("不在目标名单") || note.contains("清仓") {
+        "调出名单清仓"
+    } else if note.contains("超配") || note.contains("减仓") {
+        "超配减仓"
+    } else if note.contains("目标权重") || note.contains("目标金额") {
+        "目标权重买入"
+    } else if note.is_empty() {
+        "未成交"
+    } else {
+        "其他原因"
+    }
+}
+
+/// 页面聚合结果：KPI、最新调仓结果与各表共用，避免重复计算。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PoolInsight {
+    pub stats: TradeStats,
+    pub unrealized_pnl: f64,
+    pub market_value: f64,
+    pub total_equity: f64,
+    pub total_return: f64,
+    pub today_pnl: f64,
+    pub latest_signal_date: String,
+    pub latest_execute_date: String,
+    pub headline: String,
+    pub actions: Vec<ActionRow>,
+    pub sells: Vec<ActionRow>,
+    pub positions: Vec<PositionView>,
+}
+
+fn rebalance_headline(d: &PoolDetail, actions: &[ActionRow], sells: &[ActionRow]) -> String {
+    let c = &d.summary.pool.config;
+    if actions.is_empty() {
+        if let Some(r) = d.runs.first() {
+            let mut s = format!("最近执行日 {}：", r.trade_date);
+            if !r.executed_signal_date.is_empty() {
+                s.push_str(&format!("按信号日 {} 撮合，", r.executed_signal_date));
+            }
+            s.push_str(&format!(
+                "委托 {} 笔、成交 {} 笔、未成交 {} 笔。",
+                r.n_orders, r.n_filled, r.n_rejected
+            ));
+            if !r.new_signal_date.is_empty() {
+                s.push_str(&format!(
+                    "生成新信号 {}（详情窗口仅保留最近信号日名单，当前名单为空）。",
+                    r.new_signal_date
+                ));
+            } else {
+                s.push_str(&format!(
+                    "非调仓日（每 {} 个交易日调仓：收盘选股 → 次日开盘撮合），无新信号。",
+                    c.rebalance
+                ));
+            }
+            return s;
+        }
+        return format!(
+            "尚无调仓记录：将在起始日后的调仓日收盘选股（Top{}），次日开盘撮合。",
+            c.top
+        );
+    }
+    let sig_date = &actions[0].signal_date;
+    let exec_date = actions
+        .iter()
+        .find(|a| !a.execute_date.is_empty() && a.execute_date != "-" && !a.execute_date.starts_with("待"))
+        .map(|a| a.execute_date.clone())
+        .unwrap_or_else(|| {
+            if d.summary.pool.pending_signal_date == *sig_date {
+                "下一交易日开盘（待撮合）".to_string()
+            } else {
+                "-".to_string()
+            }
+        });
+    let n = actions.len();
+    let bought: Vec<&ActionRow> = actions.iter().filter(|a| a.kind.is_bought()).collect();
+    let pending = actions.iter().filter(|a| a.kind == ActionKind::Pending).count();
+    let mut cats: Vec<(&'static str, usize)> = Vec::new();
+    for a in actions.iter().filter(|a| a.kind.is_not_bought()) {
+        let cat = reason_category(&a.reason);
+        if let Some(e) = cats.iter_mut().find(|e| e.0 == cat) {
+            e.1 += 1;
+        } else {
+            cats.push((cat, 1));
+        }
+    }
+    cats.sort_by(|a, b| b.1.cmp(&a.1));
+    let bought_amt: f64 = bought.iter().map(|a| a.amount).sum();
+    let mut s = format!(
+        "信号日 {}（收盘选股）→ 执行日 {}：目标 {} 只；已买入 {} 只（{} 只成交，合计 {} 元，占池 {}），未买入 {} 只，待撮合 {} 只。",
+        sig_date,
+        exec_date,
+        n,
+        bought.len(),
+        bought.iter().filter(|a| a.kind == ActionKind::Bought).count(),
+        fmt_yuan(bought_amt),
+        fmt_pct_plain(if d.summary.total_equity > 0.0 { bought_amt / d.summary.total_equity } else { 0.0 }),
+        actions.iter().filter(|a| a.kind.is_not_bought()).count(),
+        pending
+    );
+    if !cats.is_empty() {
+        s.push_str("未买入原因：");
+        for (i, (cat, cnt)) in cats.iter().enumerate() {
+            if i > 0 {
+                s.push_str("、");
+            }
+            s.push_str(&format!("{} {} 只", cat, cnt));
+        }
+        s.push('。');
+    }
+    if !sells.is_empty() {
+        let sold = sells.iter().filter(|a| matches!(a.kind, ActionKind::Sold | ActionKind::PartialSold)).count();
+        s.push_str(&format!("另有卖出动作 {} 笔（成交 {} 笔）。", sells.len(), sold));
+    }
+    s
+}
+
+pub(crate) fn pool_insight(d: &PoolDetail) -> PoolInsight {
+    let s = &d.summary;
+    let stats = trade_stats(&d.trades);
+    let unrealized_pnl: f64 = d.positions.iter().map(|p| p.unrealized_pnl).sum();
+    let market_value: f64 = d.positions.iter().map(|p| p.market_value).sum();
+    let actions = candidate_actions(d);
+    let sells = sell_actions(d);
+    let headline = rebalance_headline(d, &actions, &sells);
+    let latest_execute_date = d
+        .runs
+        .first()
+        .map(|r| r.trade_date.clone())
+        .unwrap_or_default();
+    PoolInsight {
+        stats,
+        unrealized_pnl,
+        market_value,
+        total_equity: s.total_equity,
+        total_return: s.total_return,
+        today_pnl: s.today_pnl,
+        latest_signal_date: latest_signal_date(d),
+        latest_execute_date,
+        headline,
+        actions,
+        sells,
+        positions: position_views(d),
+    }
+}
+
 fn side_cn(side: &str) -> &'static str {
     if side == "buy" {
         "买入"
@@ -1932,5 +2763,255 @@ fn trigger_cn(t: &str) -> &str {
         "manual" => "手动",
         "cli" => "CLI",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool_detail() -> PoolDetail {
+        let mut cfg = qpaper::PoolConfig::default();
+        cfg.strategy = "b_all5".into();
+        cfg.top = 2;
+        cfg.lookback = 250;
+        cfg.rebalance = 5;
+        cfg.initial_capital = 10_000.0;
+        let pool = qpaper::Pool {
+            pool_id: "pool-001".into(),
+            config: cfg,
+            status: "running".into(),
+            day_index: 2,
+            last_date: "2026-12-29".into(),
+            last_signal_date: "2026-12-28".into(),
+            pending_signal_date: String::new(),
+            cash: 9824.92,
+            created_at: "2026-12-28 09:00:00".into(),
+            updated_at: "2026-12-30 06:43:14".into(),
+        };
+        let mut s = qpaper::PoolSummary::default();
+        s.pool = pool;
+        s.total_equity = 9994.92;
+        s.nav = 0.999492;
+        s.total_return = -0.000508;
+        s.today_pnl = -5.08;
+        s.latest_nav_date = "2026-12-29".into();
+        let sig = |rank: i32, symbol: &str, score: f64, weight: f64, close: f64| qpaper::SignalRow {
+            pool_id: "pool-001".into(),
+            signal_date: "2026-12-28".into(),
+            rank_no: rank,
+            symbol: symbol.into(),
+            score,
+            weight,
+            close_price: close,
+            created_at: "2026-12-28 15:00:00".into(),
+        };
+        let order = |id: &str, symbol: &str, side: &str, qty: i64, ref_price: f64, reason: &str| qpaper::OrderRow {
+            order_id: id.into(),
+            pool_id: "pool-001".into(),
+            signal_date: "2026-12-28".into(),
+            symbol: symbol.into(),
+            side: side.into(),
+            qty,
+            ref_price,
+            reason: reason.into(),
+            created_at: "2026-12-28 15:01:00".into(),
+        };
+        let trade = |id: &str, oid: &str, symbol: &str, side: &str, qty: i64, price: f64, amount: f64, fee: f64, status: &str, note: &str| qpaper::TradeRow {
+            trade_id: id.into(),
+            order_id: oid.into(),
+            pool_id: "pool-001".into(),
+            signal_date: "2026-12-28".into(),
+            trade_date: "2026-12-29".into(),
+            symbol: symbol.into(),
+            side: side.into(),
+            qty,
+            price,
+            amount,
+            fee,
+            status: status.into(),
+            note: note.into(),
+            created_at: "2026-12-29 09:30:00".into(),
+        };
+        PoolDetail {
+            summary: s,
+            nav: vec![],
+            positions: vec![qpaper::PositionRow {
+                pool_id: "pool-001".into(),
+                symbol: "002936.XSHE".into(),
+                qty: 100,
+                available: 100,
+                avg_cost: 1.75085,
+                last_price: 1.70,
+                market_value: 170.0,
+                unrealized_pnl: -5.08,
+                updated_date: "2026-12-29".into(),
+            }],
+            orders: vec![
+                order("o1", "002936.XSHE", "buy", 100, 1.70, "目标权重 2.0%（200 元）"),
+                order("o2", "000589.XSHE", "buy", 100, 3.92, "目标权重 2.0%（200 元）"),
+                order("o3", "600000.XSHG", "buy", 200, 10.0, "目标权重 20.0%（2000 元）"),
+                order("o4", "000001.XSHE", "sell", 100, 11.0, "调出目标名单，清仓"),
+            ],
+            trades: vec![
+                trade("t1", "o1", "002936.XSHE", "buy", 100, 1.70085, 170.085, 5.0, "filled", ""),
+                trade("t2", "o3", "600000.XSHG", "buy", 100, 10.0, 1000.0, 5.0, "filled", "资金不足，部分成交 100 / 200 股"),
+                trade("t3", "o4", "000001.XSHE", "sell", 0, 11.0, 0.0, 0.0, "rejected", "跌停不卖（开盘价 11.00）"),
+            ],
+            signals: vec![
+                sig(1, "002936.XSHE", 1.2298, 0.02, 1.70),
+                sig(2, "000589.XSHE", 1.35699, 0.02, 3.92),
+                sig(3, "000001.XSHE", 1.2, 0.01, 1.70),
+            ],
+            runs: vec![qpaper::RunRow {
+                pool_id: "pool-001".into(),
+                trade_date: "2026-12-29".into(),
+                executed_signal_date: "2026-12-28".into(),
+                new_signal_date: String::new(),
+                n_orders: 1,
+                n_filled: 1,
+                n_rejected: 0,
+                nav: 0.999492,
+                equity: 9994.92,
+                cash: 9824.92,
+                secs: 0.1,
+                data_source: "db".into(),
+                created_at: "2026-12-30 06:43:14".into(),
+                regime_state: "off".into(),
+                regime_p_high: 0.0,
+                regime_asof: String::new(),
+                target_exposure: 1.0,
+                regime_note: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn trade_stats_tracks_cost_realized_and_fees() {
+        let d = pool_detail();
+        let s = trade_stats(&d.trades);
+        assert_eq!(s.n_filled, 2);
+        assert_eq!(s.n_rejected, 1);
+        assert!((s.fees - 10.0).abs() < 1e-9);
+        assert!((s.buy_amount - 1170.085).abs() < 1e-6);
+        // 卖出 100@2.0 金额 200、费 5：已实现 = (200-5) - 1.75085*100 = 19.915
+        let mut trades = d.trades.clone();
+        trades.push(qpaper::TradeRow {
+            trade_id: "t9".into(),
+            order_id: "o9".into(),
+            pool_id: "pool-001".into(),
+            signal_date: "2026-12-28".into(),
+            trade_date: "2026-12-30".into(),
+            symbol: "002936.XSHE".into(),
+            side: "sell".into(),
+            qty: 100,
+            price: 2.0,
+            amount: 200.0,
+            fee: 5.0,
+            status: "filled".into(),
+            note: String::new(),
+            created_at: "2026-12-30 09:30:00".into(),
+        });
+        let s = trade_stats(&trades);
+        assert!((s.realized_pnl - 19.915).abs() < 1e-6);
+        assert!((s.fees - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn candidate_actions_cover_bought_below_lot_and_held() {
+        let d = pool_detail();
+        let rows = candidate_actions(&d);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].symbol, "002936.XSHE");
+        assert_eq!(rows[0].kind, ActionKind::Bought);
+        assert_eq!(rows[0].kind.label(), "已买入");
+        assert!((rows[0].amount - 170.085).abs() < 1e-6);
+        assert!(rows[0].basis.contains("B_all5 多因子"));
+        assert!(rows[0].basis.contains("目标权重 2.00%"));
+        assert_eq!(rows[1].symbol, "000589.XSHE");
+        assert_eq!(rows[1].kind, ActionKind::Pending);
+        assert_eq!(rows[1].kind.label(), "待撮合");
+        assert!(rows[1].reason.contains("待下一交易日开盘"));
+        assert_eq!(rows[2].symbol, "000001.XSHE");
+        assert_eq!(rows[2].kind, ActionKind::BelowLot);
+        assert!(rows[2].kind.label().contains("未买入"));
+        assert!(rows[2].reason.contains("低于最小手数"));
+        assert!(rows[2].reason.contains("100 股"));
+        // 000001.XSHE 已持仓 100 股？该池持仓只有 002936；改为把信号换成 002936 权重 1% 验证已持有。
+        let mut d2 = d.clone();
+        d2.orders.clear();
+        d2.trades.clear();
+        d2.signals[0].weight = 0.01;
+        let rows = candidate_actions(&d2);
+        assert_eq!(rows[0].kind, ActionKind::AlreadyHeld);
+        assert_eq!(rows[0].kind.label(), "未买入（已持有）");
+        assert!(rows[0].reason.contains("已持有 100 股"));
+    }
+
+    #[test]
+    fn candidate_actions_explain_pending_and_no_target() {
+        let mut d = pool_detail();
+        d.orders.clear();
+        d.trades.clear();
+        d.summary.pool.pending_signal_date = "2026-12-28".into();
+        d.signals[2].weight = 0.0;
+        let rows = candidate_actions(&d);
+        assert_eq!(rows[0].kind, ActionKind::BelowLot);
+        assert_eq!(rows[2].kind, ActionKind::NoTarget);
+        assert!(rows[2].reason.contains("目标权重/仓位为 0"));
+    }
+
+    #[test]
+    fn order_and_sell_actions_explain_status() {
+        let d = pool_detail();
+        let rows = order_action_rows(&d);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, ActionKind::Bought);
+        assert_eq!(rows[0].execute_date, "2026-12-29");
+        assert_eq!(rows[1].kind, ActionKind::Pending); // 已报委托但尚未撮合
+        assert_eq!(rows[2].kind, ActionKind::PartialBought);
+        assert_eq!(rows[2].kind.label(), "部分买入");
+        assert!(rows[2].reason.contains("部分成交"));
+        assert_eq!(rows[3].kind, ActionKind::SellRejected);
+        assert_eq!(rows[3].kind.label(), "未卖出");
+        assert!(rows[3].reason.contains("跌停不卖"));
+        let sells = sell_actions(&d);
+        assert_eq!(sells.len(), 1);
+        assert_eq!(sells[0].symbol, "000001.XSHE");
+    }
+
+    #[test]
+    fn strategy_basis_and_reason_category_cover_known_cases() {
+        let d = pool_detail();
+        let basis = strategy_basis(&d.summary.pool.config);
+        assert!(basis.contains("B_all5 多因子"));
+        assert!(basis.contains("Top2"));
+        let mut c = qpaper::PoolConfig::default();
+        c.strategy = "etf3".into();
+        assert!(strategy_basis(&c).contains("ETF 三资产"));
+        assert_eq!(reason_category("涨停不买（开盘价 11.00）"), "涨停不买");
+        assert_eq!(reason_category("停牌/无开盘价，无法成交"), "停牌/无开盘价");
+        assert_eq!(reason_category("资金不足，部分成交 100 / 200 股"), "资金不足");
+        assert_eq!(reason_category("目标权重 2.0%（200 元）"), "目标权重买入");
+        assert_eq!(reason_category("调出目标名单，清仓"), "调出名单清仓");
+        assert_eq!(reason_category(""), "未成交");
+        assert_eq!(reason_category("未知说明"), "其他原因");
+    }
+
+    #[test]
+    fn position_views_show_cost_basis_and_trade() {
+        let d = pool_detail();
+        let views = position_views(&d);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+        assert_eq!(v.symbol, "002936.XSHE");
+        assert_eq!(v.qty, 100);
+        assert!((v.market_value - 170.0).abs() < 1e-9);
+        assert!((v.unrealized_pnl + 5.08).abs() < 1e-9);
+        assert!((v.pnl_pct + 5.08 / 175.085).abs() < 1e-9);
+        assert!((v.weight_pct - 170.0 / 9994.92).abs() < 1e-9);
+        assert!(v.buy_info.contains("买入 @1.701"));
+        assert!(v.buy_info.contains("100 股"));
+        assert!(v.basis.contains("排名 1"));
     }
 }

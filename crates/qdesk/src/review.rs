@@ -157,6 +157,113 @@ fn num(v: Option<f64>, dec: usize) -> String {
     }
 }
 
+// ==================== 虚拟盘复盘摘要（纯函数，单测覆盖） ====================
+
+#[derive(Clone, Debug)]
+struct ReviewAction {
+    trade_date: String,
+    symbol: String,
+    side: String,
+    qty: i64,
+    price: f64,
+    amount: f64,
+    fee: f64,
+    status_text: String,
+    reason: String,
+    category: String,
+}
+
+fn review_trade_action(t: &serde_json::Value) -> Option<ReviewAction> {
+    let symbol = jstr(t, "symbol");
+    if symbol.is_empty() {
+        return None;
+    }
+    let side = jstr(t, "side");
+    let qty = ji(t, "qty").unwrap_or(0);
+    let price = jf(t, "price").unwrap_or(0.0);
+    let amount = jf(t, "amount").unwrap_or(0.0);
+    let fee = jf(t, "fee").unwrap_or(0.0);
+    let status = jstr(t, "status");
+    let note = jstr(t, "note");
+    let filled = status == "filled";
+    let side_cn = if side == "buy" { "买入" } else { "卖出" };
+    let status_text = if filled {
+        format!("已{}", side_cn)
+    } else {
+        format!(
+            "未{}：{}",
+            side_cn,
+            if note.is_empty() { "无回报说明".to_string() } else { note.clone() }
+        )
+    };
+    Some(ReviewAction {
+        trade_date: jstr(t, "trade_date"),
+        symbol,
+        side,
+        qty,
+        price,
+        amount,
+        fee,
+        status_text,
+        reason: note.clone(),
+        category: crate::paper::reason_category(&note).to_string(),
+    })
+}
+
+fn review_pool_actions(p: &serde_json::Value) -> Vec<ReviewAction> {
+    jarr(p, "recent_trades").iter().filter_map(review_trade_action).collect()
+}
+
+fn review_pool_return(p: &serde_json::Value) -> Option<f64> {
+    jf(p, "cum_ret").or_else(|| jf(p, "nav").map(|n| n - 1.0))
+}
+
+#[derive(Clone, Debug)]
+struct ReviewPositionRow {
+    symbol: String,
+    qty: i64,
+    last_price: Option<f64>,
+    last_trade_date: String,
+    action: String,
+}
+
+fn review_positions(p: &serde_json::Value) -> Vec<ReviewPositionRow> {
+    let trades = jarr(p, "recent_trades");
+    jarr(p, "positions")
+        .iter()
+        .map(|pos| {
+            let symbol = jstr(pos, "symbol");
+            let qty = ji(pos, "qty").unwrap_or(0);
+            let tr = trades
+                .iter()
+                .find(|t| jstr(t, "symbol") == symbol && jstr(t, "status") == "filled");
+            let last_price = tr.and_then(|t| jf(t, "price"));
+            let last_trade_date = tr.map(|t| jstr(t, "trade_date")).unwrap_or_default();
+            let action = tr
+                .map(|t| {
+                    format!(
+                        "{} {} 股 @{}",
+                        if jstr(t, "side") == "buy" { "买入" } else { "卖出" },
+                        ji(t, "qty").unwrap_or(0),
+                        num(jf(t, "price"), 3)
+                    )
+                })
+                .unwrap_or_else(|| "—".to_string());
+            ReviewPositionRow { symbol, qty, last_price, last_trade_date, action }
+        })
+        .collect()
+}
+
+fn review_latest_run(p: &serde_json::Value) -> Option<(String, i64, i64, i64)> {
+    let r = jarr(p, "recent_runs").first()?;
+    Some((
+        jstr(r, "trade_date"),
+        ji(r, "n_orders").unwrap_or(0),
+        ji(r, "n_filled").unwrap_or(0),
+        ji(r, "n_rejected").unwrap_or(0),
+    ))
+}
+
 impl ReviewState {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -963,7 +1070,7 @@ impl ReviewState {
             ui.set_width(ui.available_width());
             let vt = rep.get("virtual").unwrap_or(&serde_json::Value::Null);
             let pools = jarr(vt, "pools");
-            Self::section_header(ui, "虚拟资金池", &format!("{} 个池 · 只追加账本", pools.len()));
+            Self::section_header(ui, "虚拟资金池", &format!("{} 个池 · 只追加账本 · 收益与调仓动作", pools.len()));
             let st = rep.get("paper_auto").and_then(|p| p.get("state")).unwrap_or(&serde_json::Value::Null);
             if jstr(st, "last_status") != "" {
                 ui.label(
@@ -982,33 +1089,114 @@ impl ReviewState {
                 ui.label(RichText::new("尚无虚拟资金池（在『虚拟资金池』页创建）").size(FS_SMALL).color(MUTED));
                 return;
             }
-            egui::Grid::new("review_pools_grid")
-                .num_columns(6)
-                .spacing([18.0, 4.0])
-                .show(ui, |ui| {
-                    for h in ["池", "名称", "策略", "净值", "累计", "持仓"] {
-                        ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
-                    }
-                    ui.end_row();
-                    for p in pools {
-                        ui.label(RichText::new(jstr(p, "pool_id")).size(FS_SMALL).color(TEXT));
-                        ui.label(RichText::new(jstr(p, "name")).size(FS_SMALL).color(TEXT));
-                        ui.label(RichText::new(jstr(p, "strategy")).size(FS_SMALL).color(MUTED));
-                        ui.label(RichText::new(num(jf(p, "nav"), 4)).size(FS_SMALL).color(TEXT));
-                        let c = jf(p, "cum_ret");
-                        ui.label(RichText::new(pct(c)).size(FS_SMALL).color(c.map(sign_color).unwrap_or(MUTED)));
+            ui.add_space(6.0);
+            for p in pools {
+                let pool_id = jstr(p, "pool_id");
+                let name = jstr(p, "name");
+                let strat = jstr(p, "strategy");
+                let equity = jf(p, "equity").unwrap_or(0.0);
+                let cash = jf(p, "cash").unwrap_or(0.0);
+                let mv = jf(p, "market_value").unwrap_or(0.0);
+                let daily = jf(p, "daily_pnl");
+                let nav = jf(p, "nav");
+                let ret = review_pool_return(p);
+                let npos = ji(p, "n_positions").unwrap_or(0);
+                let nav_date = jstr(p, "nav_date");
+                let actions = review_pool_actions(p);
+                let positions = review_positions(p);
+                let latest_run = review_latest_run(p);
+                soft_card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} · {}", pool_id, name)).size(FS_H2).color(TEXT).strong());
+                        ui.label(RichText::new(qpaper::strategy_display(&strat)).size(FS_MICRO).color(ACCENT));
                         ui.label(
-                            RichText::new(format!(
-                                "{} 只 · {}",
-                                ji(p, "n_positions").unwrap_or(0),
-                                jstr(p, "nav_date")
-                            ))
-                            .size(FS_SMALL)
-                            .color(MUTED),
+                            RichText::new(format!("净值日 {} · 持仓 {} 只", if nav_date.is_empty() { "—" } else { nav_date.as_str() }, npos))
+                                .size(FS_MICRO)
+                                .color(FAINT),
                         );
-                        ui.end_row();
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("总资产 {}", fmt_yuan(equity))).size(FS_SMALL).color(TEXT).strong());
+                        ui.label(
+                            RichText::new(format!("总收益 {}", pct(ret)))
+                                .size(FS_SMALL)
+                                .color(ret.map(sign_color).unwrap_or(MUTED))
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!("今日盈亏 {}", daily.map(fmt_yuan).unwrap_or_else(|| "—".into())))
+                                .size(FS_SMALL)
+                                .color(daily.map(sign_color).unwrap_or(MUTED)),
+                        );
+                        ui.label(RichText::new(format!("持仓市值 {}", fmt_yuan(mv))).size(FS_SMALL).color(MUTED));
+                        ui.label(RichText::new(format!("现金 {}", fmt_yuan(cash))).size(FS_SMALL).color(MUTED));
+                        ui.label(RichText::new(format!("净值 {}", num(nav, 4))).size(FS_SMALL).color(TEXT));
+                    });
+                    ui.add_space(4.0);
+                    let action_head = if actions.is_empty() {
+                        match &latest_run {
+                            Some((d, no, nf, nr)) => format!(
+                                "最新调仓：{} 委托 {} 笔 · 成交 {} 笔 · 未成交 {} 笔（暂无成交明细）",
+                                d, no, nf, nr
+                            ),
+                            None => "最新调仓：尚无调仓记录".to_string(),
+                        }
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        for a in actions.iter().take(5) {
+                            parts.push(format!(
+                                "{} {} {} {} 股 @{}（{}）",
+                                a.trade_date,
+                                if a.side == "buy" { "买入" } else { "卖出" },
+                                a.symbol,
+                                a.qty,
+                                num(Some(a.price), 3),
+                                a.status_text
+                            ));
+                        }
+                        let mut s = format!("最新调仓动作（{} 笔）：{}", actions.len(), parts.join("；"));
+                        if let Some((d, no, nf, nr)) = &latest_run {
+                            s.push_str(&format!(" ｜ 最近执行 {}：委托 {} 成交 {} 未成交 {}", d, no, nf, nr));
+                        }
+                        s
+                    };
+                    ui.label(RichText::new(action_head).size(FS_SMALL).color(TEXT));
+                    let reasons: Vec<String> = actions
+                        .iter()
+                        .filter(|a| !a.reason.is_empty() || a.status_text.starts_with("未"))
+                        .map(|a| format!("{} {}：{}", a.symbol, a.category, if a.reason.is_empty() { a.status_text.as_str() } else { a.reason.as_str() }))
+                        .collect();
+                    if !reasons.is_empty() {
+                        ui.label(RichText::new(format!("动作原因：{}", reasons.join("；"))).size(FS_MICRO).color(UP));
+                    }
+                    if !positions.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(RichText::new("持仓简表").size(FS_MICRO).color(MUTED));
+                        egui::Grid::new(format!("review_pool_positions_{}", pool_id))
+                            .num_columns(5)
+                            .spacing([14.0, 3.0])
+                            .show(ui, |ui| {
+                                for h in ["代码", "持仓(股)", "最近成交价", "最近成交日", "最近动作"] {
+                                    ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                                }
+                                ui.end_row();
+                                for row in &positions {
+                                    ui.label(RichText::new(&row.symbol).size(FS_SMALL).color(TEXT));
+                                    ui.label(RichText::new(format!("{}", row.qty)).size(FS_SMALL).color(TEXT));
+                                    ui.label(RichText::new(num(row.last_price, 3)).size(FS_SMALL).color(MUTED));
+                                    ui.label(RichText::new(if row.last_trade_date.is_empty() { "—" } else { row.last_trade_date.as_str() }).size(FS_SMALL).color(FAINT));
+                                    ui.label(RichText::new(&row.action).size(FS_MICRO).color(MUTED));
+                                    ui.end_row();
+                                }
+                            });
+                    } else if npos == 0 {
+                        ui.label(RichText::new("持仓简表：当前空仓").size(FS_MICRO).color(FAINT));
                     }
                 });
+                ui.add_space(6.0);
+            }
         });
     }
 
@@ -1126,7 +1314,10 @@ fn fmt_yi(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{jarr, jf, ji, jstr, num, pct};
+    use super::{
+        jarr, jf, ji, jstr, num, pct, review_pool_actions, review_pool_return, review_positions,
+        review_trade_action,
+    };
 
     #[test]
     fn pct_and_num_format_missing_as_dash() {
@@ -1154,5 +1345,65 @@ mod tests {
         assert_eq!(jarr(&v, "a").len(), 2);
         assert_eq!(jarr(&v, "missing").len(), 0);
         assert_eq!(jarr(&v, "s").len(), 0);
+    }
+
+    #[test]
+    fn review_trade_action_classifies_filled_and_rejected() {
+        let filled: serde_json::Value = serde_json::from_str(
+            r#"{"trade_date":"2026-12-29","symbol":"002936.XSHE","side":"buy","qty":100,"price":1.70085,"amount":170.08,"fee":5.0,"status":"filled","note":""}"#,
+        )
+        .unwrap();
+        let a = review_trade_action(&filled).unwrap();
+        assert_eq!(a.status_text, "已买入");
+        assert_eq!(a.category, "未成交");
+        assert_eq!(a.qty, 100);
+
+        let rej: serde_json::Value = serde_json::from_str(
+            r#"{"trade_date":"2026-12-29","symbol":"000589.XSHE","side":"buy","qty":100,"price":0,"amount":0,"fee":0,"status":"rejected","note":"涨停不买（开盘价 4.31）"}"#,
+        )
+        .unwrap();
+        let b = review_trade_action(&rej).unwrap();
+        assert_eq!(b.status_text, "未买入：涨停不买（开盘价 4.31）");
+        assert_eq!(b.category, "涨停不买");
+        assert_eq!(b.reason, "涨停不买（开盘价 4.31）");
+
+        let sell: serde_json::Value = serde_json::from_str(
+            r#"{"trade_date":"2026-12-29","symbol":"000001.XSHE","side":"sell","qty":100,"price":10.0,"amount":1000.0,"fee":5.0,"status":"rejected","note":"跌停不卖（开盘价 9.00）"}"#,
+        )
+        .unwrap();
+        let c = review_trade_action(&sell).unwrap();
+        assert_eq!(c.status_text, "未卖出：跌停不卖（开盘价 9.00）");
+        assert_eq!(c.category, "跌停不卖");
+    }
+
+    #[test]
+    fn review_pool_summary_reads_returns_actions_and_positions() {
+        let pool: serde_json::Value = serde_json::from_str(
+            r#"{"pool_id":"pool-001","strategy":"b_all5","nav":0.999492,"cum_ret":-0.000508,"equity":9994.92,"cash":9824.92,"market_value":170,"daily_pnl":-5.08,"n_positions":1,"nav_date":"2026-12-29","positions":[{"symbol":"002936.XSHE","qty":100}],"recent_trades":[{"trade_date":"2026-12-29","symbol":"002936.XSHE","side":"buy","qty":100,"price":1.70085,"amount":170.08,"fee":5.0,"status":"filled","note":""}],"recent_runs":[{"trade_date":"2026-12-29","n_orders":1,"n_filled":1,"n_rejected":0}]}"#,
+        )
+        .unwrap();
+        assert!((review_pool_return(&pool).unwrap() + 0.000508).abs() < 1e-9);
+        let acts = review_pool_actions(&pool);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].symbol, "002936.XSHE");
+        assert_eq!(acts[0].status_text, "已买入");
+        let pos = review_positions(&pool);
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].qty, 100);
+        assert_eq!(pos[0].last_price, Some(1.70085));
+        assert_eq!(pos[0].action, "买入 100 股 @1.701");
+    }
+
+    #[test]
+    fn review_pool_return_falls_back_to_nav_and_handles_empty_pool() {
+        let pool: serde_json::Value = serde_json::from_str(
+            r#"{"pool_id":"pool-002","nav":1.01,"positions":[],"recent_trades":[],"recent_runs":[]}"#,
+        )
+        .unwrap();
+        assert!((review_pool_return(&pool).unwrap() - 0.01).abs() < 1e-9);
+        assert!(review_pool_actions(&pool).is_empty());
+        assert!(review_positions(&pool).is_empty());
+        let empty: serde_json::Value = serde_json::from_str("{}").unwrap();
+        assert_eq!(review_pool_return(&empty), None);
     }
 }
