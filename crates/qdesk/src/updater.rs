@@ -1,8 +1,10 @@
-//! 桌面端自动更新：检查 GitHub 最新 Release → 下载 `rustquant-desktop.exe` → 替换自身并重启。
+//! 桌面端自动更新：检查 GitHub 最新 Release → 下载安装包 `RustQuant-Setup-*.exe` → 静默安装并重启。
 //!
 //! 发版约定（见 `.github/workflows/ci.yml` 的 release job）：每次 main 构建成功发布
-//! `v0.1.<run_number>`，资产包含 `rustquant-desktop.exe` 等；发布后删除所有旧 Release 与 tag。
-//! 环境变量：`RUSTQUANT_UPDATE_CHECK=0` 跳过启动检查；`RUSTQUANT_UPDATE_AUTO=0` 只提示不自动安装。
+//! `v0.1.<run_number>`，程序 Release 只保留一个 `RustQuant-Setup-*.exe` 安装包；发布后删除所有旧 Release 与 tag。
+//! Windows 更新时调用 Inno Setup 静默安装（保留现有 rustquant.conf 的 workspace/data_root），安装完成后重新启动桌面端。
+//! 环境变量：`RUSTQUANT_UPDATE_CHECK=0` 跳过启动检查；`RUSTQUANT_UPDATE_AUTO=0` 只提示不自动安装；
+//! `RUSTQUANT_UPDATE_ASSET` 可强制指定资产名（默认 Windows 自动匹配 `RustQuant-Setup-*.exe`）。
 
 use std::fs;
 use std::io::{Read, Write};
@@ -18,8 +20,9 @@ use sha2::{Digest, Sha256};
 use crate::theme::*;
 
 const REPO: &str = "ybd156/rustquant";
+/// Windows 程序 Release 只发布安装包：空串表示自动匹配 `RustQuant-Setup-*.exe`。
 #[cfg(target_os = "windows")]
-const ASSET_NAME: &str = "rustquant-desktop.exe";
+const ASSET_NAME: &str = "";
 #[cfg(not(target_os = "windows"))]
 const ASSET_NAME: &str = "rustquant-desktop-linux-x64";
 const API_URL: &str = "https://api.github.com/repos/ybd156/rustquant/releases/latest";
@@ -201,6 +204,42 @@ fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// 资产名匹配：显式指定则精确匹配；否则 Windows 匹配安装包 `RustQuant-Setup-*.exe`。
+fn asset_matches(name: &str, wanted: &str) -> bool {
+    let wanted = wanted.trim();
+    if wanted.is_empty() || wanted == "*" {
+        return name.starts_with("RustQuant-Setup-") && name.ends_with(".exe");
+    }
+    name == wanted
+}
+
+/// 静默安装参数：保留现有安装目录与 rustquant.conf 中的 workspace/data_root。
+fn installer_args(install_dir: Option<&std::path::Path>, workspace: Option<&str>, data_root: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "/VERYSILENT".into(),
+        "/SUPPRESSMSGBOXES".into(),
+        "/NORESTART".into(),
+        "/CLOSEAPPLICATIONS".into(),
+        "/SP-".into(),
+    ];
+    if let Some(d) = install_dir {
+        if !d.as_os_str().is_empty() {
+            args.push(format!("/DIR={}", d.display()));
+        }
+    }
+    if let Some(w) = workspace {
+        if !w.trim().is_empty() {
+            args.push(format!("/WORKSPACE={}", w.trim()));
+        }
+    }
+    if let Some(d) = data_root {
+        if !d.trim().is_empty() {
+            args.push(format!("/DATAROOT={}", d.trim()));
+        }
+    }
+    args
+}
+
 /// 查询 GitHub 最新 Release；仓库暂无 Release 时返回 `Ok(None)`。
 fn fetch_latest() -> Result<Option<AssetInfo>, String> {
     let client = http_client(30)?;
@@ -234,7 +273,7 @@ fn fetch_latest() -> Result<Option<AssetInfo>, String> {
     let wanted_asset = asset_name();
     let asset = assets
         .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted_asset.as_str()))
+        .find(|a| a.get("name").and_then(|n| n.as_str()).map(|n| asset_matches(n, &wanted_asset)).unwrap_or(false))
         .ok_or_else(|| format!("发布 {tag} 缺少资产 {wanted_asset}"))?;
     let url = asset
         .get("browser_download_url")
@@ -335,7 +374,39 @@ fn download_to_temp(ctx: &egui::Context, info: &AssetInfo) -> Result<PathBuf, St
     Ok(tmp)
 }
 
-/// 用下载好的新程序替换当前可执行文件，并以原参数启动新进程后退出当前进程。
+/// Windows：静默运行安装包，安装完成后由后台 PowerShell 重新启动桌面端；当前进程立即退出。
+#[cfg(target_os = "windows")]
+fn apply_and_restart(tmp: &PathBuf, tag: &str) -> Result<(), String> {
+    fn ps_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("定位当前程序失败：{e}"))?;
+    let ws = qcore::paths::install_config_value("workspace");
+    let dr = qcore::paths::install_config_value("data_root");
+    let args = installer_args(exe.parent(), ws.as_deref(), dr.as_deref());
+    let ps_args = args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(", ");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath {} -ArgumentList @({}) -Wait -PassThru -WindowStyle Hidden; if ($p.ExitCode -eq 0) {{ Remove-Item -LiteralPath {} -ErrorAction SilentlyContinue; $env:RUSTQUANT_UPDATED_TO={}; Start-Process -FilePath {} }}",
+        ps_quote(&tmp.to_string_lossy()),
+        ps_args,
+        ps_quote(&tmp.to_string_lossy()),
+        ps_quote(tag),
+        ps_quote(&exe.to_string_lossy()),
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.spawn().map_err(|e| format!("启动安装程序失败：{e}"))?;
+    set_phase(
+        &state().lock().ok().and_then(|s| s.ctx.clone()).unwrap_or_else(egui::Context::default),
+        Phase::Restarting { tag: tag.to_string() },
+    );
+    std::process::exit(0);
+}
+
+/// 非 Windows（开发环境）：用下载好的新程序替换当前可执行文件，并以原参数启动新进程后退出当前进程。
+#[cfg(not(target_os = "windows"))]
 fn apply_and_restart(tmp: &PathBuf, tag: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("定位当前程序失败：{e}"))?;
     let name = exe
@@ -441,7 +512,7 @@ fn phase_text(phase: &Phase, available: Option<&AssetInfo>) -> (String, egui::Co
                 (format!("正在下载 {tag}：{:.1} MB", *got as f64 / 1_048_576.0), ACCENT)
             }
         }
-        Phase::Installing { tag } => (format!("正在校验并替换程序（{tag}），即将重启…"), ACCENT),
+        Phase::Installing { tag } => (format!("正在下载并静默安装新版本（{tag}），即将重启…"), ACCENT),
         Phase::Restarting { tag } => (format!("已更新到 {tag}，正在重启…"), ACCENT),
         Phase::Error { msg } => (msg.clone(), UP),
     }
@@ -526,6 +597,28 @@ mod tests {
         assert!(!is_newer("v0.1.41", "v0.1.42"));
         assert!(is_newer("v0.2.0", "v0.1.99"));
         assert!(is_newer("v0.1.1", "dev"));
+    }
+
+    #[test]
+    fn installer_asset_selection_matches_setup_exe() {
+        assert!(asset_matches("RustQuant-Setup-v0.1.140.exe", ""));
+        assert!(asset_matches("RustQuant-Setup-v0.1.140.exe", "*"));
+        assert!(!asset_matches("rustquant-desktop.exe", ""));
+        assert!(!asset_matches("RustQuant-Setup-v0.1.140.exe.sha256", ""));
+        assert!(asset_matches("custom.exe", "custom.exe"));
+        assert!(!asset_matches("other.exe", "custom.exe"));
+    }
+
+    #[test]
+    fn installer_args_preserve_workspace_and_data_root() {
+        let args = installer_args(Some(std::path::Path::new("C:/App/RustQuant")), Some("C:/ws/rustquant"), Some("C:/ws/行情/quant_data_v2"));
+        assert!(args.iter().any(|a| a == "/VERYSILENT"));
+        assert!(args.iter().any(|a| a == "/CLOSEAPPLICATIONS"));
+        assert!(args.iter().any(|a| a == "/DIR=C:/App/RustQuant"));
+        assert!(args.iter().any(|a| a == "/WORKSPACE=C:/ws/rustquant"));
+        assert!(args.iter().any(|a| a == "/DATAROOT=C:/ws/行情/quant_data_v2"));
+        let minimal = installer_args(None, Some(""), None);
+        assert_eq!(minimal.len(), 5);
     }
 
     #[test]

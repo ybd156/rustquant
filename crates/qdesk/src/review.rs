@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use egui::RichText;
+use qrealtime::board::{fetch_board_with, MarketBoard};
 use qrealtime::time::{format_beijing, is_trading_session, now_unix};
 use qrealtime::{
     default_watchlist, fetch_news_with, fetch_quotes_with, normalize_code, HttpClient, NewsItem,
@@ -26,6 +27,14 @@ use crate::theme::*;
 enum Msg {
     Report(Result<(serde_json::Value, String, String), String>),
     Live(Result<(Vec<Quote>, Vec<NewsItem>), String>),
+    Market(Result<LiveMarket, String>),
+}
+
+/// 今日复盘「市场概况」的实时盘面（6 大指数 + 全 A 涨跌家数 + 行业板块 + 涨跌停）。
+#[derive(Clone, Default)]
+struct LiveMarket {
+    board: MarketBoard,
+    fetched_at: i64,
 }
 
 pub struct ReviewState {
@@ -47,6 +56,10 @@ pub struct ReviewState {
     last_update: Option<i64>,
     last_check: Instant,
     last_live_fetch: Option<Instant>,
+    live_market: Option<LiveMarket>,
+    loading_market: bool,
+    market_error: Option<String>,
+    last_market_fetch: Option<Instant>,
     refreshes: u32,
 }
 
@@ -166,12 +179,16 @@ impl ReviewState {
             last_update: None,
             last_check: Instant::now(),
             last_live_fetch: None,
+            live_market: None,
+            loading_market: false,
+            market_error: None,
+            last_market_fetch: None,
             refreshes: 0,
         }
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading_report || self.loading_live
+        self.loading_report || self.loading_live || self.loading_market
     }
 
     pub fn ready_for_shot(&self) -> bool {
@@ -261,12 +278,36 @@ impl ReviewState {
         });
     }
 
-    /// 一键刷新：重读报告 + 重抓自选行情与快讯。
+    /// 抓取全市场实时盘面（6 大指数 + 全 A 涨跌家数 + 行业板块 + 涨跌停）。
+    fn start_load_market(&mut self) {
+        if self.loading_market {
+            return;
+        }
+        self.loading_market = true;
+        self.market_error = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let client = HttpClient::default_client();
+            let res = fetch_board_with(&client)
+                .map(|board| LiveMarket {
+                    board,
+                    fetched_at: now_unix(),
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Market(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 一键刷新：重读报告 + 重抓自选行情、快讯与实时盘面。
     pub fn refresh(&mut self) {
         self.refreshes = self.refreshes.saturating_add(1);
         self.last_live_fetch = Some(Instant::now());
+        self.last_market_fetch = Some(Instant::now());
         self.start_load_report();
         self.start_load_live();
+        self.start_load_market();
     }
 
     fn ensure_loaded(&mut self) {
@@ -274,8 +315,10 @@ impl ReviewState {
             return;
         }
         self.last_live_fetch = Some(Instant::now());
+        self.last_market_fetch = Some(Instant::now());
         self.start_load_report();
         self.start_load_live();
+        self.start_load_market();
     }
 
     fn poll(&mut self) {
@@ -310,13 +353,22 @@ impl ReviewState {
                     self.loading_live = false;
                     self.live_error = Some(e);
                 }
+                Msg::Market(Ok(m)) => {
+                    self.loading_market = false;
+                    self.market_error = None;
+                    self.live_market = Some(m);
+                }
+                Msg::Market(Err(e)) => {
+                    self.loading_market = false;
+                    self.market_error = Some(e);
+                }
             }
         }
     }
 
-    /// 自动刷新：每 15 秒检查报告 mtime（变化即重读）；交易时段每 30 秒重抓一次实时。
+    /// 自动刷新：每 5 秒检查报告 mtime（变化即重读）；交易时段每 15 秒重抓实时盘面/自选行情与快讯。
     fn auto_check(&mut self) {
-        if self.last_check.elapsed() < Duration::from_secs(15) {
+        if self.last_check.elapsed() < Duration::from_secs(5) {
             return;
         }
         self.last_check = Instant::now();
@@ -326,11 +378,19 @@ impl ReviewState {
             self.start_load_report();
         }
         if is_trading_session(now_unix()) {
+            let market_due = self
+                .last_market_fetch
+                .map(|t| t.elapsed() >= Duration::from_secs(15))
+                .unwrap_or(true);
+            if market_due && !self.loading_market {
+                self.last_market_fetch = Some(Instant::now());
+                self.start_load_market();
+            }
             let due = self
                 .last_live_fetch
-                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                .map(|t| t.elapsed() >= Duration::from_secs(15))
                 .unwrap_or(true);
-            if due {
+            if due && !self.loading_live {
                 self.last_live_fetch = Some(Instant::now());
                 self.start_load_live();
             }
@@ -356,13 +416,21 @@ impl ReviewState {
                         self.refresh();
                     }
                     if let Some(ts) = self.last_update {
-                        let hm: String = format_beijing(ts).chars().skip(11).take(5).collect();
-                        pill_info(ui, "更新", &hm);
+                        let hms: String = format_beijing(ts).chars().skip(11).take(8).collect();
+                        pill_info(ui, "更新", &hms);
                     }
                     if !self.report_date.is_empty() {
                         pill_info(ui, "报告", &self.report_date);
                     }
-                    pill(ui, "自动刷新 15s", ACCENT);
+                    pill(
+                        ui,
+                        if is_trading_session(now_unix()) {
+                            "交易时段自动刷新 15s"
+                        } else {
+                            "非交易时段 · 可手动刷新"
+                        },
+                        ACCENT,
+                    );
                 });
             });
         });
@@ -449,12 +517,180 @@ impl ReviewState {
     }
 
     fn market_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
+        if let Some(lm) = &self.live_market {
+            if !lm.board.indices.is_empty() || lm.board.breadth.total > 0 {
+                self.live_market_section(ui, lm);
+                return;
+            }
+        }
+        self.static_market_section(ui, rep);
+    }
+
+    /// 实时市场概况：6 大指数、全市场成交、涨跌家数、涨停/跌停、行业领涨领跌，时间精确到秒。
+    fn live_market_section(&self, ui: &mut egui::Ui, lm: &LiveMarket) {
+        let b = &lm.board;
+        let br = &b.breadth;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let quote_time = b
+                .indices
+                .iter()
+                .map(|q| q.time.as_str())
+                .filter(|s| !s.is_empty())
+                .max()
+                .unwrap_or("");
+            let fetched = format_beijing(lm.fetched_at);
+            let trading = is_trading_session(now_unix());
+            let status = if trading {
+                "交易时段 · 每 15 秒自动刷新"
+            } else {
+                "非交易时段 · 收盘快照 · 可点一键刷新"
+            };
+            let qt = if quote_time.is_empty() { fetched.as_str() } else { quote_time };
+            Self::section_header(
+                ui,
+                "市场概况",
+                &format!("实时行情 · 行情时间 {qt} · 抓取 {fetched} · {status}"),
+            );
+            ui.columns(5, |cols| {
+                let sh = b.indices.iter().find(|q| q.code == "sh000001");
+                let (v, c, sub) = match sh {
+                    Some(q) => (
+                        format!("{:.2}", q.price),
+                        sign_color(q.pct),
+                        format!("{:+.2}%", q.pct),
+                    ),
+                    None => ("—".to_string(), MUTED, "—".to_string()),
+                };
+                kpi_card(&mut cols[0], "上证指数", &v, c, &sub);
+                let hs = b.indices.iter().find(|q| q.code == "sh000300");
+                let (v, c, sub) = match hs {
+                    Some(q) => (
+                        format!("{:.2}", q.price),
+                        sign_color(q.pct),
+                        format!("{:+.2}%", q.pct),
+                    ),
+                    None => ("—".to_string(), MUTED, "—".to_string()),
+                };
+                kpi_card(&mut cols[1], "沪深300", &v, c, &sub);
+                let total_amount: f64 = b
+                    .indices
+                    .iter()
+                    .filter(|q| q.code == "sh000001" || q.code == "sz399001")
+                    .map(|q| q.amount.max(0.0))
+                    .sum();
+                kpi_card(
+                    &mut cols[2],
+                    "全市场成交",
+                    &fmt_yi(total_amount),
+                    TEXT,
+                    "沪深两市实时成交额",
+                );
+                let ratio = if br.total > 0 {
+                    br.up as f64 / br.total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                kpi_card(
+                    &mut cols[3],
+                    "涨 / 跌",
+                    &format!("{} / {}", br.up, br.down),
+                    TEXT,
+                    &format!("平 {} · 上涨占比 {:.1}%", br.flat, ratio),
+                );
+                kpi_card(
+                    &mut cols[4],
+                    "涨停 / 跌停",
+                    &format!("{} / {}", br.limit_up, br.limit_down),
+                    TEXT,
+                    &format!("全 A 共 {} 只", br.total),
+                );
+            });
+            ui.add_space(8.0);
+            if !b.indices.is_empty() {
+                egui::Grid::new("review_idx_grid_live")
+                    .num_columns(5)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in ["指数", "现价", "涨跌幅", "成交额", "行情时间"] {
+                            ui.label(RichText::new(h).size(FS_MICRO).color(FAINT));
+                        }
+                        ui.end_row();
+                        for q in &b.indices {
+                            ui.label(RichText::new(&q.name).size(FS_SMALL).color(TEXT));
+                            ui.label(
+                                RichText::new(format!("{:.2}", q.price))
+                                    .size(FS_SMALL)
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:+.2}%", q.pct))
+                                    .size(FS_SMALL)
+                                    .color(sign_color(q.pct)),
+                            );
+                            ui.label(
+                                RichText::new(fmt_yi(q.amount)).size(FS_SMALL).color(MUTED),
+                            );
+                            ui.label(
+                                RichText::new(if q.time.is_empty() { "—" } else { q.time.as_str() })
+                                    .size(FS_SMALL)
+                                    .color(MUTED),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+            if !b.sectors.is_empty() {
+                let mut secs = b.sectors.clone();
+                secs.sort_by(|a, b| b.pct.partial_cmp(&a.pct).unwrap_or(std::cmp::Ordering::Equal));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("行业领涨").size(FS_MICRO).color(FAINT));
+                    for s in secs.iter().take(4) {
+                        pill(
+                            ui,
+                            &format!("{} {:+.2}%", s.name, s.pct),
+                            sign_color(s.pct),
+                        );
+                    }
+                    ui.label(RichText::new("领跌").size(FS_MICRO).color(FAINT));
+                    for s in secs.iter().rev().take(4) {
+                        pill(
+                            ui,
+                            &format!("{} {:+.2}%", s.name, s.pct),
+                            sign_color(s.pct),
+                        );
+                    }
+                });
+            }
+            if !b.errors.is_empty() {
+                ui.add_space(4.0);
+                let msg: String = b.errors.join("；").chars().take(140).collect();
+                ui.label(
+                    RichText::new(format!("部分实时子项失败（其余仍为实时）：{msg}"))
+                        .size(FS_MICRO)
+                        .color(MUTED),
+                );
+            }
+        });
+    }
+
+    /// 静态报告回退：实时盘面尚未返回或全部失败时展示最新每日报告里的市场概况。
+    fn static_market_section(&self, ui: &mut egui::Ui, rep: &serde_json::Value) {
         let m = rep.get("market").unwrap_or(&serde_json::Value::Null);
         let b = m.get("breadth").unwrap_or(&serde_json::Value::Null);
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let date = jstr(m, "date");
-            Self::section_header(ui, "市场概况", &date);
+            let note = if self.loading_market {
+                "实时行情加载中…".to_string()
+            } else if let Some(e) = &self.market_error {
+                format!("实时行情失败：{}", e.chars().take(60).collect::<String>())
+            } else {
+                "实时行情准备中".to_string()
+            };
+            Self::section_header(ui, "市场概况", &format!("静态报告 {date} · {note}"));
             ui.columns(5, |cols| {
                 let sh = jarr(m, "indices")
                     .iter()
@@ -875,6 +1111,16 @@ impl ReviewState {
                 });
             }
         });
+    }
+}
+
+fn fmt_yi(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        "—".to_string()
+    } else if v >= 1e12 {
+        format!("{:.2} 万亿", v / 1e12)
+    } else {
+        format!("{:.0} 亿", v / 1e8)
     }
 }
 

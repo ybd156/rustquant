@@ -1533,6 +1533,7 @@ impl App {
         });
         ui.add_space(10.0);
         crate::updater::settings_card(ui);
+        crate::data_updater::settings_card(ui);
         ui.add_space(10.0);
         self.logs_block(ui);
         ui.add_space(10.0);

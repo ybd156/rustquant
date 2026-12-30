@@ -153,21 +153,18 @@ jobs:
         run: |
           set -euo pipefail
           ls -la dist
-          # 先发布新版本（桌面端 updater 下载的资产名固定为 rustquant-desktop.exe）。
+          # 程序 Release 只保留一个安装包（避免散装 exe/dll 混淆下载）；桌面端 updater 也改为下载安装包静默升级。
           gh release create "$TAG" \
             dist/RustQuant-Setup-*.exe \
-            dist/rustquant-desktop.exe \
-            dist/rustquant.exe \
-            dist/qupstream.exe \
-            dist/duckdb.dll \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "RustQuant $TAG" \
-            --notes "自动构建发布 $TAG（提交 $GITHUB_SHA）。Windows 用户下载并运行 RustQuant-Setup-$TAG.exe 安装；已安装桌面端启动后会自动检查、下载并替换到本版本；旧的 Release 与 tag 已随本次发布清理。"
-          # 有新删旧：删除除本次以外的全部历史 Release（--cleanup-tag 同时删远端 tag）。
+            --notes "自动构建发布 $TAG（提交 $GITHUB_SHA）。Windows 用户下载并运行 RustQuant-Setup-$TAG.exe 安装；已安装桌面端启动后会自动检查、下载并静默安装到本版本；旧的 Release 与 tag 已随本次发布清理。数据更新见单独的 data-latest Release。"
+          # 程序 Release 有新删旧：删除除本次以外的全部历史程序 Release（保留单独的 data-* 数据 Release）。
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | while read -r old; do
             [ -n "$old" ] || continue
             [ "$old" = "$TAG" ] && continue
+            case "$old" in data-*) echo "keep data release $old"; continue ;; esac
             echo "Deleting old release: $old"
             gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           done
