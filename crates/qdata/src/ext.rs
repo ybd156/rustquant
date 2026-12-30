@@ -24,7 +24,7 @@
 //! 数据集给出占位说明、不报错）；库不可用或缺少对应数据集时回退：只投影读取原始 parquet 的「日期列」
 //! （可转债面板另加 conv_value 非空过滤），统计各数据源的最新日期、最新一日条数与累计条数。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -1307,6 +1307,61 @@ pub struct StockProfile {
     pub board: String,
     /// 上市日。
     pub list_date: Option<Date>,
+}
+
+/// 全市场证券目录（代码 → 简称 / 申万一级行业 / 板块），一次读取供市场热力图等全市场视图使用。
+///
+/// 直接读分片库 `master` 与 `sw_member_2021`（申万 2021 在册成员取 `in_date` 最新的一条）；
+/// 分片库不可用时返回空表（调用方以代码兜底显示），不触发逐只股票的 Parquet 回退。
+#[derive(Clone, Debug, Default)]
+pub struct SecurityDirectory {
+    pub name: String,
+    pub industry: String,
+    pub board: String,
+}
+
+pub fn read_security_directory(store: &Store) -> HashMap<String, SecurityDirectory> {
+    let mut out: HashMap<String, SecurityDirectory> = HashMap::new();
+    let Some(db) = db_fresh(store) else {
+        return out;
+    };
+    if let Ok(master) = db.read_master_rows() {
+        for m in master {
+            let sym = m.symbol.trim().to_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            out.insert(
+                sym,
+                SecurityDirectory {
+                    name: m.name_latest.trim().to_string(),
+                    industry: String::new(),
+                    board: m.board.trim().to_string(),
+                },
+            );
+        }
+    }
+    if db.has_dataset("sw_member_2021") {
+        if let Ok(sw) = db.read_sw_members() {
+            let mut best: HashMap<String, (Date, String)> = HashMap::new();
+            for r in sw {
+                if r.out_date.is_some() || r.l1_name.trim().is_empty() {
+                    continue;
+                }
+                let sym = r.symbol.trim().to_uppercase();
+                let d = r.in_date.unwrap_or(Date::MIN);
+                if best.get(&sym).map(|x| d >= x.0).unwrap_or(true) {
+                    best.insert(sym, (d, r.l1_name.trim().to_string()));
+                }
+            }
+            for (sym, (_, ind)) in best {
+                if let Some(e) = out.get_mut(&sym) {
+                    e.industry = ind;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 把用户输入的股票代码归一化为行情库 symbol：

@@ -23,6 +23,7 @@ mod screen_b;
 mod daily;
 mod review;
 mod board;
+mod heatmap;
 mod kline;
 mod ths;
 mod wq;
@@ -149,6 +150,8 @@ pub struct App {
     pub exec: crate::exec_assistant::ExecState,
     /// 今日复盘页状态（tab = 18）：最新每日报告 + 自选实时行情 + 快讯 + 策略信号 + 虚拟盘。
     pub review: crate::review::ReviewState,
+    /// 市场热力图页状态（tab = 19）：本地全 A 日线 + 申万一级行业 + 总市值权重的矩形树图。
+    pub heatmap: crate::heatmap::HeatmapState,
 }
 
 /// 一条运行记录：类型 + 标签 + 摘要 + 关键指标 + 参数快照。
@@ -271,6 +274,7 @@ impl App {
             kline: crate::kline::KlineState::new(cc.egui_ctx.clone()),
             exec: crate::exec_assistant::ExecState::new(),
             review: crate::review::ReviewState::new(cc.egui_ctx.clone()),
+            heatmap: crate::heatmap::HeatmapState::new(),
         };
         // 截屏辅助：仅 --screenshot 模式生效，RUSTQUANT_SHOT_PAPER_TAB=0..5 指定虚拟资金池详情子页
         // （当前持仓 / 委托 / 成交 / 信号名单 / 参数 / 执行记录）。
@@ -379,6 +383,7 @@ impl App {
             16 => self.kline.ready_for_shot(),
             17 => self.exec.loaded,
             18 => self.review.ready_for_shot(),
+            19 => self.heatmap.ready_for_shot(),
             _ => {
                 self.info.is_some()
                     && !self.db_busy
@@ -1364,6 +1369,7 @@ impl App {
             (
                 "行情与连接",
                 vec![
+                    (19usize, NavIcon::Realtime, "市场热力图", None),
                     (8usize, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
                     (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
                     (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
@@ -1473,7 +1479,9 @@ impl App {
                     ),
                     None => "1 万元 ETF 三资产再平衡：调仓清单、费用与年度提醒".to_string(),
                 },
-            ),            18 => ("盘后复盘", self.review.topbar_summary()),
+            ),
+            18 => ("盘后复盘", self.review.topbar_summary()),
+            19 => ("市场热力图", self.heatmap.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -2306,6 +2314,7 @@ impl eframe::App for App {
                                 16 => self.kline.ui(ui, &self.root),
                                 17 => self.exec.ui(ui),
                                 18 => self.review.ui(ui, &self.latest_date),
+                                19 => self.heatmap.ui(ui, &self.root),
                                 _ => self.settings_view(ui),
                             }
                         });
@@ -2415,7 +2424,7 @@ fn main() -> eframe::Result {
             shot_scroll = args[i + 1].parse().unwrap_or(0.0);
             i += 1;
         } else if args[i] == "--tab" && i + 1 < args.len() {
-            tab = args[i + 1].parse().unwrap_or(0).min(18);
+            tab = args[i + 1].parse().unwrap_or(0).min(19);
             i += 1;
         } else if args[i] == "--report-tab" && i + 1 < args.len() {
             report_tab = args[i + 1].parse().unwrap_or(0).min(3);
