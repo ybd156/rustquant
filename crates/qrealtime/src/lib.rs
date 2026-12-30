@@ -63,6 +63,7 @@ pub mod crypto;
 pub mod daily;
 pub mod classify;
 pub mod http;
+pub mod market_snapshot;
 pub mod model;
 pub mod news;
 pub mod policy;
@@ -75,6 +76,12 @@ pub use classify::{
     Category, Classification, CATEGORIES, MAX_TAGS,
 };
 pub use http::{HttpClient, HttpConfig};
+pub use market_snapshot::{
+    fetch_market_snapshot, fetch_market_snapshot_with, fetch_market_snapshot_with_concurrency,
+    format_snapshot_trade_time, normalize_snapshot_code, parse_em_snapshot_page,
+    parse_sina_snapshot_page, parse_sina_snapshot_count, MarketSnapshot, MarketSnapshotRow,
+    SINA_SNAPSHOT_CONCURRENCY,
+};
 pub use calendar::{
     fetch_calendar, fetch_calendar_with, fetch_dividends, fetch_earnings_appoints,
     fetch_econ_calendar, fetch_ipo_applies, fetch_trade_calendar, fetch_trade_calendar_from,
