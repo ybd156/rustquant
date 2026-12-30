@@ -316,14 +316,34 @@ end;
 procedure WriteInstallConfig();
 var
   Path, S: String;
+  FS: TFileStream;
+  I: Integer;
+  B, Lo, Hi: Byte;
 begin
   Path := WithSlash(ExpandConstant('{app}')) + 'rustquant.conf';
   S := '# RustQuant 安装配置（安装程序生成；自动更新不会覆盖）' + #13#10 +
        'workspace=' + GWorkspace + #13#10 +
        'data_root=' + GDataRoot + #13#10 +
        'version=v{#AppVersion}' + #13#10;
-  if not SaveStringToFile(Path, S, False) then
+  { qcore 的配置解析支持 UTF-16 LE；这里按 UTF-16 LE + BOM 写入，保证中文路径无损。 }
+  try
+    FS := TFileStream.Create(Path, fmCreate);
+    try
+      B := $FF; FS.WriteBuffer(B, 1);
+      B := $FE; FS.WriteBuffer(B, 1);
+      for I := 1 to Length(S) do
+      begin
+        Lo := Ord(S[I]) and $FF;
+        Hi := (Ord(S[I]) shr 8) and $FF;
+        FS.WriteBuffer(Lo, 1);
+        FS.WriteBuffer(Hi, 1);
+      end;
+    finally
+      FS.Free;
+    end;
+  except
     MsgBox('写入配置文件失败：' + Path + #13#10 + '请检查目录权限，或手动创建该文件。', mbError, MB_OK);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
