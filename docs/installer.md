@@ -41,6 +41,8 @@ version=v0.1.138
 - **覆盖安装**：再次运行新版安装包会保留原安装目录与快捷方式，并从注册表预填上次工作区；`rustquant.conf` 更新为本次所选。
 - **卸载**：Windows「设置 → 应用」或开始菜单卸载项；移除程序、快捷方式、`HKCU\Software\RustQuant`、`rustquant.conf` 与 `.old-*` 更新残留；**不会删除数据工作区**。
 
-## 本地验证（无 Windows 时）
+## 验证
 
-Inno Setup 只能在 Windows 上编译，安装包由 CI 的 `windows-latest` 构建并上传 artifact / Release；安装逻辑本身由 CI 日志与 Release 资产验证。程序读取 `rustquant.conf` 的路径解析通过 `cargo test -p qcore` 的解析单测与 Linux 桌面端隔离目录实测（把二进制复制到空目录，仅放 `rustquant.conf`，不设置 `RUSTQUANT_DATA_ROOT` / `RUSTQUANT_WORKSPACE`，确认界面加载到正确工作区与 DB-only 数据根）。
+- **CI 静默安装/卸载冒烟**（`.github/workflows/ci.yml` 的 `Smoke test installer` 步骤，每次 `main` 构建）：在 `windows-latest` 上准备临时工作区与含中文路径的 DB-only 数据根 `…\行情\quant_data_v2`，静默安装后校验程序目录文件、`rustquant.conf` 的 `workspace=` / `data_root=` 中文路径与 `HKCU\Software\RustQuant` 注册表值；再静默卸载，确认程序文件、配置、注册表项全部移除，且工作区与数据根未被改动。
+- **程序读取 `rustquant.conf` 的路径解析**：`cargo test -p qcore` 的解析单测（UTF-8 BOM、UTF-16 LE/BE、注释、引号、空值），以及在 Linux 隔离目录只放二进制与 `rustquant.conf`（不设置 `RUSTQUANT_DATA_ROOT` / `RUSTQUANT_WORKSPACE`）运行 `rustquant data-check`，确认自动定位工作区 `.cache/db` 与 DB-only 数据根并显示「分片数据库（DB 自足 · 无原始文件）」。
+- 注意：Inno Setup 的 `SaveStringToFile` 会按系统 ANSI 代码页写入，中文路径会变成 `?`；脚本改用 `SaveStringsToUTF8File` 写带 BOM 的 UTF-8。`.iss` 文件本身也必须是 UTF-8 with BOM，否则向导中的中文文案会被编译成问号。
