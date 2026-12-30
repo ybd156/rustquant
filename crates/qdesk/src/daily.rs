@@ -63,7 +63,8 @@ struct Content {
 }
 
 enum Msg {
-    Index(Result<(IndexData, PathBuf), String>),
+    /// (索引, 目录, 读取前捕获的 index.json mtime)
+    Index(Result<(IndexData, PathBuf, Option<SystemTime>), String>),
     Content(Content),
 }
 
@@ -189,41 +190,50 @@ impl DailyState {
     fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Index(Ok((index, docs_dir))) => {
+                Msg::Index(Ok((index, docs_dir, mtime))) => {
                     self.loading_index = false;
                     self.loaded = true;
                     self.error = None;
-                    self.docs_dir = docs_dir;
-                    self.searched = index.searched.clone();
-                    self.last_mtime = index_mtime(&self.docs_dir);
+                    // 只认「读取前」捕获的 mtime：若读取期间文件又被改写，下一轮 2 秒检查会再次发现变化，
+                    // 不会因为读了新内容却记了旧/新不一致的 mtime 而漏刷新。
+                    self.last_mtime = mtime;
                     let prev_selected = self.selected;
-                    let prev_key = self
+                    let old_keys: Vec<String> = self
                         .index
                         .as_ref()
-                        .and_then(|i| i.reports.get(prev_selected))
-                        .map(|r| r.key.clone());
+                        .map(|i| i.reports.iter().map(|r| r.key.clone()).collect())
+                        .unwrap_or_default();
                     // 若之前选中的是「旧的最新日报」，新索引到来后跟随新最新（index 0）。
-                    let prev_on_latest = match (&prev_key, self.index.as_ref()) {
+                    let prev_on_latest = match (old_keys.get(prev_selected), self.index.as_ref()) {
                         (Some(k), Some(old)) => !old.latest.is_empty() && *k == old.latest,
                         _ => true,
                     };
+                    let new_keys: Vec<String> =
+                        index.reports.iter().map(|r| r.key.clone()).collect();
+                    let plan = plan_index_update(
+                        prev_selected,
+                        &old_keys,
+                        prev_on_latest,
+                        self.content.as_ref().map(|c| c.idx),
+                        &new_keys,
+                    );
+                    self.docs_dir = docs_dir;
+                    self.searched = index.searched.clone();
                     self.index = Some(index);
-                    let n = self.index.as_ref().map(|i| i.reports.len()).unwrap_or(0);
-                    if n == 0 {
-                        self.selected = 0;
-                        self.content = None;
-                        self.loading_content = false;
+                    self.selected = plan.selected;
+                    if plan.keep_content {
+                        // 同一份报告重载（如 index.json 被重写）：保留旧正文直到新正文到达，
+                        // 避免正文区先塌成一行 spinner 再撑开，导致外层滚动位置被钳制而「晃动」。
+                        if let Some(c) = self.content.as_mut() {
+                            c.idx = self.selected;
+                        }
                     } else {
-                        let keys: Vec<String> = self
-                            .index
-                            .as_ref()
-                            .map(|i| i.reports.iter().map(|r| r.key.clone()).collect())
-                            .unwrap_or_default();
-                        let new_sel =
-                            pick_selection(prev_key.as_deref(), prev_on_latest, &keys);
-                        self.selected = new_sel.min(n - 1);
                         self.content = None;
+                    }
+                    if plan.reload_content {
                         self.start_load_content(self.selected);
+                    } else {
+                        self.loading_content = false;
                     }
                 }
                 Msg::Index(Err(e)) => {
@@ -232,8 +242,10 @@ impl DailyState {
                     self.error = Some(e);
                 }
                 Msg::Content(c) => {
-                    self.loading_content = false;
+                    // 只接受当前选中报告的正文；过期请求（用户已切换或索引已前进）直接丢弃，
+                    // 且不清 loading 标记（新的请求仍在路上）。
                     if c.idx == self.selected {
+                        self.loading_content = false;
                         self.content = Some(c);
                     }
                 }
@@ -251,10 +263,10 @@ impl DailyState {
     }
 
     fn refresh(&mut self) {
-        self.loaded = false;
-        self.loading_index = false;
-        self.loading_content = false;
-        self.content = None;
+        if self.loading_index {
+            return;
+        }
+        // 手动刷新同样保留当前正文直到新数据到达（不闪空、不丢滚动位置）。
         self.start_load_index();
     }
 
@@ -270,8 +282,8 @@ impl DailyState {
             self.checked_once = true;
         }
         let m = index_mtime(&self.docs_dir);
-        if m != self.last_mtime {
-            self.last_mtime = m;
+        // 只有 mtime 真正变化才重载；last_mtime 在索引读取完成时按「读取前捕获值」更新。
+        if index_changed(self.last_mtime, m) {
             self.last_auto_reload = Some(SystemTime::now());
             self.auto_reloads = self.auto_reloads.saturating_add(1);
             // 索引变化：后台重载索引；若原本停在最新日报，会自动跟随新最新（见 poll）。
@@ -539,8 +551,8 @@ impl DailyState {
             );
         }
 
-        // 口径提示：数据截至（来自 JSON data_asof，缺省时从 Markdown 的「数据截至」行提取）
-        let content = self.content.as_ref();
+        // 只展示「当前选中报告」的正文；重载期间旧正文（同一份报告）继续显示，避免整块塌陷。
+        let content = self.content.as_ref().filter(|c| c.idx == self.selected);
         let mut asof = content.map(|c| c.asof.clone()).unwrap_or_default();
         if asof.is_empty() {
             if let Some(c) = content {
@@ -605,7 +617,7 @@ impl DailyState {
                         .id_salt("daily_report_body")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            render_markdown(ui, &c.markdown);
+                            render_markdown(ui, &c.markdown, &report.key);
                         });
                 }
             }
@@ -781,14 +793,61 @@ fn index_mtime(docs_dir: &Path) -> Option<SystemTime> {
         .and_then(|m| m.modified().ok())
 }
 
-fn load_index() -> Result<(IndexData, PathBuf), String> {
+/// mtime 是否真正变化（None/None = 文件一直不存在，不算变化）。
+pub(crate) fn index_changed(last: Option<SystemTime>, current: Option<SystemTime>) -> bool {
+    current != last
+}
+
+/// 索引刷新后的处理计划（纯逻辑，便于测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexPlan {
+    /// 新的选中下标（reports 为空时为 0）。
+    pub selected: usize,
+    /// 是否保留当前已显示的正文（仍是同一份报告时保留，避免闪空导致滚动位置丢失）。
+    pub keep_content: bool,
+    /// 是否需要（重新）读取正文。
+    pub reload_content: bool,
+}
+
+/// 新索引到来后的决策：
+/// - 选中项：沿用 `pick_selection`（停在旧「最新」→ 跟随新最新；手动选中的旧报告按 key 找回）；
+/// - 正文：只要旧正文所属报告（按 key）与新选中的是同一份，就保留旧正文继续显示直到新正文到达；
+///   否则清空（由调用方置 None 并显示加载态）。索引为空时不保留也不加载。
+pub(crate) fn plan_index_update(
+    prev_selected: usize,
+    old_keys: &[String],
+    prev_on_latest: bool,
+    content_idx: Option<usize>,
+    new_keys: &[String],
+) -> IndexPlan {
+    if new_keys.is_empty() {
+        return IndexPlan {
+            selected: 0,
+            keep_content: false,
+            reload_content: false,
+        };
+    }
+    let prev_key = old_keys.get(prev_selected).map(String::as_str);
+    let selected = pick_selection(prev_key, prev_on_latest, new_keys).min(new_keys.len() - 1);
+    let content_key = content_idx.and_then(|i| old_keys.get(i)).map(String::as_str);
+    let keep_content = content_key.is_some() && content_key == new_keys.get(selected).map(String::as_str);
+    IndexPlan {
+        selected,
+        keep_content,
+        reload_content: true,
+    }
+}
+
+fn load_index() -> Result<(IndexData, PathBuf, Option<SystemTime>), String> {
     let (docs_dir, searched) = resolve_docs_dir();
     let p = docs_dir.join("index.json");
     if !p.is_file() {
         let mut idx = IndexData::default();
         idx.searched = searched;
-        return Ok((idx, docs_dir));
+        return Ok((idx, docs_dir, None));
     }
+    // 先取 mtime 再读内容：若读取期间文件被改写，下次检查会发现 mtime 又变了而再次刷新。
+    let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
     let text = std::fs::read_to_string(&p)
         .map_err(|e| format!("读取 {} 失败：{e}（已查找：{}）", p.display(), searched.join("；")))?;
     let v: serde_json::Value = serde_json::from_str(&text)
@@ -812,7 +871,7 @@ fn load_index() -> Result<(IndexData, PathBuf), String> {
             });
         }
     }
-    Ok((idx, docs_dir))
+    Ok((idx, docs_dir, mtime))
 }
 
 fn str_of(v: &serde_json::Value, key: &str) -> String {
@@ -951,7 +1010,93 @@ fn is_table_sep(cells: &[String]) -> bool {
             .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '))
 }
 
-fn render_table(ui: &mut egui::Ui, rows: &[Vec<String>]) {
+/// 表格列最小宽度（px）。
+const TABLE_MIN_COL_W: f32 = 44.0;
+/// 表格列最大宽度（px）：超长文本列封顶后列内换行，而不是把整张表撑得无限宽。
+const TABLE_MAX_COL_W: f32 = 300.0;
+
+/// 估算单个字符在给定字号下的显示宽度（px）。
+fn char_width_px(ch: char, fs: f32) -> f32 {
+    match ch {
+        ' ' => fs * 0.30,
+        c if (c as u32) < 0x2E80 => fs * 0.58, // ASCII / 拉丁 / 数字
+        _ => fs * 1.0,                         // CJK、全角标点等宽字符
+    }
+}
+
+/// 估算文本显示宽度（px）。只用于列宽估算，不要求像素级精确。
+fn estimate_text_px(s: &str, fs: f32) -> f32 {
+    s.chars().map(|c| char_width_px(c, fs)).sum()
+}
+
+/// 单元格是否数值型：允许正负号（仅开头）、千分位逗号、小数点、百分号。
+fn is_numeric_cell(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let t = t.strip_suffix('%').unwrap_or(t).trim();
+    let mut has_digit = false;
+    let mut seen_dot = false;
+    for (i, ch) in t.chars().enumerate() {
+        match ch {
+            '+' | '-' if i == 0 => {}
+            ',' => {}
+            '.' if !seen_dot => seen_dot = true,
+            c if c.is_ascii_digit() => has_digit = true,
+            _ => return false,
+        }
+    }
+    has_digit
+}
+
+/// 列是否按数值右对齐：表头之后至少一个有效数值，且所有非空单元格（「—」「-」占位除外）都是数值。
+fn column_is_numeric(rows: &[Vec<String>], col: usize) -> bool {
+    let mut any = false;
+    for r in rows.iter().skip(1) {
+        let Some(c) = r.get(col) else { continue };
+        let t = c.trim();
+        if t.is_empty() || t == "—" || t == "-" {
+            continue;
+        }
+        if !is_numeric_cell(t) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// 根据整张表内容计算固定列宽（px）：只依赖表格文本，与滚动位置、可见行、内存地址无关，
+/// 因此每帧结果完全一致（列宽不会随内容/滚动跳动）。
+fn table_col_widths(rows: &[Vec<String>], ncols: usize, fs: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let mut w = 0.0f32;
+        for r in rows {
+            if let Some(cell) = r.get(c) {
+                w = w.max(estimate_text_px(cell.trim(), fs));
+            }
+        }
+        // 左右各留 6px 内边距，向上取整到 2px 栅格，避免亚像素抖动。
+        let w = ((w + 12.0) / 2.0).ceil() * 2.0;
+        out.push(w.clamp(TABLE_MIN_COL_W, TABLE_MAX_COL_W));
+    }
+    out
+}
+
+/// 表格的稳定 id：只依赖「报告 key + 表格在报告中的序号」，与每帧 Vec 的内存地址无关。
+/// egui 的 Grid 依靠 id 记忆列宽，id 不稳定会导致列宽每帧重新测量、整张表左右晃动。
+fn table_grid_id(doc_key: &str, table_idx: usize) -> egui::Id {
+    egui::Id::unique(("daily_md_grid", doc_key, table_idx))
+}
+
+/// 表格横向滚动区的稳定 id：每张表独立，滚动偏移不会在多张表之间串用。
+fn table_scroll_id(doc_key: &str, table_idx: usize) -> egui::Id {
+    egui::Id::unique(("daily_md_table", doc_key, table_idx))
+}
+
+fn render_table(ui: &mut egui::Ui, rows: &[Vec<String>], doc_key: &str, table_idx: usize) {
     if rows.is_empty() {
         return;
     }
@@ -959,26 +1104,40 @@ fn render_table(ui: &mut egui::Ui, rows: &[Vec<String>]) {
     if ncols == 0 {
         return;
     }
+    let widths = table_col_widths(rows, ncols, FS_SMALL);
+    let numeric: Vec<bool> = (0..ncols).map(|c| column_is_numeric(rows, c)).collect();
     egui::ScrollArea::horizontal()
-        .id_salt("daily_md_table")
+        .id_salt(table_scroll_id(doc_key, table_idx))
         .show(ui, |ui| {
-            egui::Grid::new(format!("daily_md_grid_{:p}", rows.as_ptr()))
+            egui::Grid::new(table_grid_id(doc_key, table_idx))
                 .striped(true)
                 .spacing([14.0, 4.0])
                 .show(ui, |ui| {
                     for (ri, row) in rows.iter().enumerate() {
                         for ci in 0..ncols {
                             let cell = row.get(ci).map(|s| s.as_str()).unwrap_or("");
-                            if ri == 0 {
-                                ui.label(
-                                    RichText::new(cell)
-                                        .size(FS_SMALL)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                            } else {
-                                ui.label(RichText::new(cell).size(FS_SMALL).color(TEXT));
-                            }
+                            let w = widths[ci];
+                            ui.scope(|ui| {
+                                // 固定列宽：min = max = w。文本在列内换行（长文/多段），不会把列撑开。
+                                ui.set_min_width(w);
+                                ui.set_max_width(w);
+                                let mut rt = RichText::new(cell).size(FS_SMALL).color(TEXT);
+                                if ri == 0 {
+                                    rt = rt.strong();
+                                }
+                                let label = egui::Label::new(rt).wrap();
+                                if numeric[ci] {
+                                    // 数值列右对齐，表头与数据同向，便于纵向比较大小。
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(label);
+                                        },
+                                    );
+                                } else {
+                                    ui.add(label);
+                                }
+                            });
                         }
                         ui.end_row();
                     }
@@ -998,9 +1157,10 @@ fn is_special_line(line: &str) -> bool {
         || t.starts_with("```")
 }
 
-fn render_markdown(ui: &mut egui::Ui, md: &str) {
+fn render_markdown(ui: &mut egui::Ui, md: &str, doc_key: &str) {
     let lines: Vec<&str> = md.lines().collect();
     let mut i = 0usize;
+    let mut table_idx = 0usize;
     while i < lines.len() {
         let raw = lines[i];
         let line = raw.trim_end();
@@ -1075,7 +1235,8 @@ fn render_markdown(ui: &mut egui::Ui, md: &str) {
                 }
                 i += 1;
             }
-            render_table(ui, &rows);
+            render_table(ui, &rows, doc_key, table_idx);
+            table_idx += 1;
             ui.add_space(4.0);
             continue;
         }
@@ -1110,7 +1271,12 @@ fn render_markdown(ui: &mut egui::Ui, md: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_selection;
+    use super::{
+        column_is_numeric, estimate_text_px, index_changed, is_numeric_cell, pick_selection,
+        plan_index_update, split_table_row, table_col_widths, table_grid_id, table_scroll_id,
+        IndexPlan, FS_SMALL, TABLE_MAX_COL_W, TABLE_MIN_COL_W,
+    };
+    use std::time::{Duration, SystemTime};
 
     fn keys(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
@@ -1137,5 +1303,190 @@ mod tests {
     #[test]
     fn empty_index_selects_zero() {
         assert_eq!(pick_selection(Some("x"), false, &[]), 0);
+    }
+
+    // ---------- 索引刷新：只有 mtime 真正变化才重载 ----------
+
+    #[test]
+    fn index_changed_only_when_mtime_really_differs() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_millis(1);
+        assert!(!index_changed(None, None)); // 文件一直不存在：不触发重载
+        assert!(!index_changed(Some(t0), Some(t0))); // 未变化：不触发
+        assert!(index_changed(Some(t0), Some(t1))); // 真正改写：触发
+        assert!(index_changed(None, Some(t0))); // 首次出现
+        assert!(index_changed(Some(t0), None)); // 被删除
+    }
+
+    // ---------- 索引刷新：保留选中报告与旧正文（不闪空） ----------
+
+    #[test]
+    fn first_load_plans_latest_without_keeping_anything() {
+        let new = keys(&["2026-12-28", "2026-12-27"]);
+        assert_eq!(
+            plan_index_update(0, &[], true, None, &new),
+            IndexPlan { selected: 0, keep_content: false, reload_content: true }
+        );
+    }
+
+    #[test]
+    fn staying_on_latest_reloads_same_report_and_keeps_body_visible() {
+        // 旧最新 2026-12-28 被原地重写（index.json mtime 变化）：选中仍是它，旧正文保留到新正文到达。
+        let old = keys(&["2026-12-28", "2026-12-27"]);
+        let new = keys(&["2026-12-28", "2026-12-27"]);
+        let plan = plan_index_update(0, &old, true, Some(0), &new);
+        assert_eq!(plan, IndexPlan { selected: 0, keep_content: true, reload_content: true });
+    }
+
+    #[test]
+    fn new_report_appended_while_on_latest_switches_and_drops_old_body() {
+        let old = keys(&["2026-12-28", "2026-12-27"]);
+        let new = keys(&["2026-12-29", "2026-12-28", "2026-12-27"]);
+        let plan = plan_index_update(0, &old, true, Some(0), &new);
+        // 跟随新最新（2026-12-29）；旧正文属于 2026-12-28，不能张冠李戴，清空后加载新报告。
+        assert_eq!(plan, IndexPlan { selected: 0, keep_content: false, reload_content: true });
+    }
+
+    #[test]
+    fn pinned_old_report_keeps_body_even_when_index_shifts() {
+        let old = keys(&["2026-12-28", "2026-12-27", "2026-12-26"]);
+        let new = keys(&["2026-12-29", "2026-12-28", "2026-12-27", "2026-12-26"]);
+        // 用户手动停在 2026-12-26（旧下标 2）；新报告插入后它移到下标 3，仍按 key 找回并保留正文。
+        let plan = plan_index_update(2, &old, false, Some(2), &new);
+        assert_eq!(plan, IndexPlan { selected: 3, keep_content: true, reload_content: true });
+    }
+
+    #[test]
+    fn pinned_report_removed_falls_back_to_latest_without_stale_body() {
+        let old = keys(&["2026-12-28", "2026-12-27"]);
+        let new = keys(&["2026-12-29", "2026-12-28"]);
+        let plan = plan_index_update(1, &old, false, Some(1), &new);
+        assert_eq!(plan, IndexPlan { selected: 0, keep_content: false, reload_content: true });
+    }
+
+    #[test]
+    fn content_for_another_report_is_never_kept() {
+        let old = keys(&["2026-12-28", "2026-12-27"]);
+        let new = keys(&["2026-12-28", "2026-12-27"]);
+        // 旧正文是下标 1（2026-12-27），新选中是下标 0（2026-12-28）→ 不保留。
+        let plan = plan_index_update(1, &old, false, Some(0), &new);
+        assert_eq!(plan, IndexPlan { selected: 1, keep_content: false, reload_content: true });
+        // 无正文（首次/失败后）→ 不保留。
+        let plan = plan_index_update(0, &old, true, None, &new);
+        assert!(!plan.keep_content);
+    }
+
+    #[test]
+    fn empty_index_clears_and_does_not_reload() {
+        let old = keys(&["2026-12-28"]);
+        let plan = plan_index_update(0, &old, true, Some(0), &[]);
+        assert_eq!(plan, IndexPlan { selected: 0, keep_content: false, reload_content: false });
+    }
+
+    // ---------- 表格：固定列宽 / 数值右对齐 / 稳定 id ----------
+
+    #[test]
+    fn numeric_cell_detection() {
+        for ok in ["+1.23%", "-0.11%", "5,205.3", "0.9", "11,410.9", "3,553.67", "-7.60%", "0"] {
+            assert!(is_numeric_cell(ok), "{ok} 应判定为数值");
+        }
+        for no in [
+            "", "—", "-", "34/9", "2026-12-28", "华菱钢铁 +4.89%", "ST南都", "T+0", ".", "+", "1.2.3",
+            "10:05", "53 只",
+        ] {
+            assert!(!is_numeric_cell(no), "{no} 不应判定为数值");
+        }
+    }
+
+    #[test]
+    fn numeric_columns_align_right_and_mixed_columns_do_not() {
+        // 取自 docs/daily/2026-12-28.md「市场概况」的真实表头与两行。
+        let rows: Vec<Vec<String>> = [
+            "| 指数 | 收盘 | 涨跌 | 近5日 | 近20日 | 成交额(亿) |",
+            "|---|---|---|---|---|---|",
+            "| 上证指数 | 3,553.67 | -0.11% | -1.95% | -3.29% | 5,205.3 |",
+            "| 深证成指 | 10,274.88 | -0.34% | -5.15% | -7.88% | 3,027.9 |",
+        ]
+        .iter()
+        .map(|l| split_table_row(l))
+        .filter(|c| !super::is_table_sep(c))
+        .collect();
+        assert_eq!(rows.len(), 3);
+        let flags: Vec<bool> = (0..6).map(|c| column_is_numeric(&rows, c)).collect();
+        assert_eq!(flags, vec![false, true, true, true, true, true]);
+
+        // 行业表：涨/跌 是 "34/9" 形式、领涨股是 "名称 +4.89%"，都不能右对齐。
+        let ind: Vec<Vec<String>> = [
+            "| 行业（申万一级） | 平均涨跌 | 涨/跌 | 成交额(亿) | 领涨股 |",
+            "| 钢铁 | +0.90% | 34/9 | 50.3 | 华菱钢铁 +4.89% |",
+            "| 建筑材料 | +0.43% | 44/31 | 105.6 | 山东玻纤 +10.05% |",
+        ]
+        .iter()
+        .map(|l| split_table_row(l))
+        .collect();
+        let flags: Vec<bool> = (0..5).map(|c| column_is_numeric(&ind, c)).collect();
+        assert_eq!(flags, vec![false, true, false, true, false]);
+
+        // 「—」占位不影响数值判定；只有表头 / 全是占位 → 不算数值列。
+        let dash: Vec<Vec<String>> = [vec!["指标", "数值"], vec!["换手", "—"]]
+            .into_iter()
+            .map(|r| r.into_iter().map(String::from).collect())
+            .collect();
+        assert!(!column_is_numeric(&dash, 1));
+        assert!(!column_is_numeric(&dash[..1], 1));
+        let mixed: Vec<Vec<String>> = [vec!["指标", "数值"], vec!["换手", "1.23"], vec!["备注", "—"]]
+            .into_iter()
+            .map(|r| r.into_iter().map(String::from).collect())
+            .collect();
+        assert!(column_is_numeric(&mixed, 1));
+    }
+
+    #[test]
+    fn column_widths_are_content_based_stable_and_clamped() {
+        let long = "很长的说明文字".repeat(20);
+        let rows: Vec<Vec<String>> = [
+            vec!["指数", "收盘", "备注"],
+            vec!["上证指数", "3,553.67", long.as_str()],
+            vec!["沪深300", "3,899.96", "短"],
+        ]
+        .into_iter()
+        .map(|r| r.into_iter().map(String::from).collect())
+        .collect();
+        let w = table_col_widths(&rows, 3, FS_SMALL);
+        // 每帧重新构造的 rows 得到完全相同的列宽。
+        assert_eq!(w, table_col_widths(&rows, 3, FS_SMALL));
+        // 行顺序不影响列宽（只看整表内容，与可见区域/顺序无关）。
+        let mut rev = rows.clone();
+        rev[1..].reverse();
+        assert_eq!(w, table_col_widths(&rev, 3, FS_SMALL));
+        // 长文本列封顶并允许列内换行；短列不小于最小宽度。
+        assert_eq!(w[2], TABLE_MAX_COL_W);
+        assert!(w.iter().all(|x| *x >= TABLE_MIN_COL_W && *x <= TABLE_MAX_COL_W));
+        // 数值列 "收盘" 比表头宽；名称列 "指数" 足以容纳 "上证指数"。
+        assert!(w[0] >= estimate_text_px("上证指数", FS_SMALL));
+        assert!(w[1] > w[0]); // "3,553.67" + 千分位比 4 个汉字略宽
+        // 空表/缺列不 panic，按最小宽度补齐。
+        assert_eq!(table_col_widths(&[], 2, FS_SMALL), vec![TABLE_MIN_COL_W, TABLE_MIN_COL_W]);
+        assert_eq!(table_col_widths(&rows, 5, FS_SMALL).len(), 5);
+    }
+
+    #[test]
+    fn cjk_chars_are_wider_than_ascii() {
+        assert!(estimate_text_px("指数", FS_SMALL) > estimate_text_px("ab", FS_SMALL));
+        assert_eq!(estimate_text_px("", FS_SMALL), 0.0);
+    }
+
+    #[test]
+    fn table_ids_are_stable_per_report_and_table_index() {
+        // 同一份报告的第 0 张表：任意多次调用都是同一个 id（与每帧 rows 的内存地址无关）。
+        assert_eq!(table_grid_id("2026-12-28", 0), table_grid_id("2026-12-28", 0));
+        assert_eq!(table_scroll_id("2026-12-28", 3), table_scroll_id("2026-12-28", 3));
+        // 同一报告不同表格、不同报告同一序号：都必须互不相同（滚动偏移/列宽记忆互不串用）。
+        assert_ne!(table_grid_id("2026-12-28", 0), table_grid_id("2026-12-28", 1));
+        assert_ne!(table_grid_id("2026-12-28", 0), table_grid_id("2026-12-27", 0));
+        assert_ne!(table_scroll_id("2026-12-28", 0), table_scroll_id("2026-12-28", 1));
+        assert_ne!(table_scroll_id("2026-12-28", 0), table_scroll_id("weekly_2026-W52", 0));
+        // 网格 id 与滚动区 id 命名空间不同。
+        assert_ne!(table_grid_id("2026-12-28", 0), table_scroll_id("2026-12-28", 0));
     }
 }

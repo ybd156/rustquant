@@ -9,6 +9,7 @@
 //! 「一键刷新」= 重读报告 + 重抓自选行情与快讯；此外每 15 秒检查报告文件 mtime，变化时自动重读，
 //! 交易时段每 30 秒自动重抓一次行情（非交易时段不自动抓）。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -61,6 +62,8 @@ pub struct ReviewState {
     market_error: Option<String>,
     last_market_fetch: Option<Instant>,
     refreshes: u32,
+    /// 已展开全文的快讯集合（键为 [`news_key`]，跨刷新稳定；列表重抓后自动清理不存在的键）。
+    expanded: HashSet<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -291,6 +294,7 @@ impl ReviewState {
             market_error: None,
             last_market_fetch: None,
             refreshes: 0,
+            expanded: HashSet::new(),
         }
     }
 
@@ -368,7 +372,7 @@ impl ReviewState {
                     }
                 }
             };
-            let news = match fetch_news_with(&client, 40) {
+            let news = match fetch_news_with(&client, NEWS_FETCH) {
                 Ok(n) => n,
                 Err(e) => {
                     errs.push(format!("快讯：{e:#}"));
@@ -452,6 +456,8 @@ impl ReviewState {
                         self.quotes = quotes;
                     }
                     if !news.is_empty() {
+                        let keys: HashSet<String> = news.iter().map(news_key).collect();
+                        self.expanded.retain(|k| keys.contains(k));
                         self.news = news;
                     }
                     self.last_update = Some(now_unix());
@@ -1259,46 +1265,144 @@ impl ReviewState {
         });
     }
 
-    fn news_section(&self, ui: &mut egui::Ui, news: &[NewsItem], rep: &serde_json::Value) {
+    /// 财经快讯：每条可点击展开/收起。
+    /// - 折叠态：时间（精确到秒）· 来源 · 标题（过长以 … 截断）· 右侧「▸ 展开」提示；
+    /// - 展开态：完整标题 + 完整正文（按换行/多段逐段渲染、自动换行）+ 可选原文链接；
+    /// - 展开集合以 [`news_key`] 为键存放在 `self.expanded`，重抓/滚动/刷新后保持稳定；
+    /// - 卡片内自带限高滚动区（最多显示 [`NEWS_SHOW_MAX`] 条），不影响主页面的整页滚动。
+    fn news_section(&mut self, ui: &mut egui::Ui, news: &[NewsItem], rep: &serde_json::Value) {
+        let mut toggled: Option<String> = None;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let nw = rep.get("news").unwrap_or(&serde_json::Value::Null);
             let cutoff = jstr(nw, "cutoff");
+            let items = visible_news(news, NEWS_SHOW_MAX);
+            let expanded_n = items
+                .iter()
+                .filter(|n| self.expanded.contains(&news_key(n)))
+                .count();
+            let expanded_note = if expanded_n > 0 {
+                format!(" · 已展开 {expanded_n} 条")
+            } else {
+                String::new()
+            };
             Self::section_header(
                 ui,
                 "财经快讯",
                 &format!(
-                    "实时抓取 {} 条 · 报告统计截至 {}",
+                    "实时抓取 {} 条 · 显示 {} 条{} · 点击条目展开/收起全文 · 报告统计截至 {}",
                     news.len(),
+                    items.len(),
+                    expanded_note,
                     if cutoff.is_empty() { "—" } else { &cutoff }
                 ),
             );
-            if news.is_empty() {
+            if items.is_empty() {
                 ui.label(RichText::new("暂无快讯，点击右上角『一键刷新』").size(FS_SMALL).color(MUTED));
                 return;
             }
-            let mut shown = 0usize;
-            for n in news {
-                if shown >= 12 {
-                    break;
-                }
-                let title = if n.title.trim().is_empty() {
-                    n.content.chars().take(60).collect::<String>()
-                } else {
-                    n.title.clone()
-                };
-                if title.trim().is_empty() {
-                    continue;
-                }
-                shown += 1;
-                let hm: String = format_beijing(n.ts).chars().skip(5).take(11).collect();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(hm).size(FS_MICRO).color(FAINT));
-                    ui.label(RichText::new(&n.source).size(FS_MICRO).color(ACCENT));
-                    ui.label(RichText::new(title).size(FS_SMALL).color(TEXT));
+            egui::ScrollArea::vertical()
+                .id_salt("review_news_scroll")
+                .max_height(560.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (i, n) in items.iter().enumerate() {
+                        let key = news_key(n);
+                        let expanded = self.expanded.contains(&key);
+                        let full_title = news_title(n);
+                        ui.push_id(("review_news_item", key.as_str()), |ui| {
+                            // ---- 折叠态头部（整行可点击） ----
+                            let row = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(mono(news_time_hms(n.ts), FS_MICRO, FAINT));
+                                ui.label(
+                                    RichText::new(news_source_label(&n.source))
+                                        .size(FS_MICRO)
+                                        .color(ACCENT),
+                                );
+                                let shown_title = if expanded {
+                                    full_title.clone()
+                                } else {
+                                    collapse_title(&full_title, NEWS_TITLE_COLLAPSED_CHARS)
+                                };
+                                let title_color = if expanded { ACCENT } else { TEXT };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(shown_title)
+                                            .size(FS_SMALL)
+                                            .strong()
+                                            .color(title_color),
+                                    )
+                                    .wrap(),
+                                );
+                                let hint = if expanded { "▾ 收起" } else { "▸ 展开" };
+                                let reserve = 52.0;
+                                let gap = (ui.available_width() - reserve).max(0.0);
+                                ui.add_space(gap);
+                                ui.label(RichText::new(hint).size(FS_MICRO).color(ACCENT));
+                            });
+                            let resp = row.response.interact(egui::Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                toggled = Some(key.clone());
+                            }
+                            // ---- 展开态：完整标题 + 完整正文（多段/长文换行）+ 原文链接 ----
+                            if expanded {
+                                ui.add_space(4.0);
+                                ui.indent(("review_news_body", key.as_str()), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&full_title)
+                                                .size(FS_BODY)
+                                                .strong()
+                                                .color(TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(3.0);
+                                    let paras = news_body_paragraphs(&n.content);
+                                    if paras.is_empty() {
+                                        ui.label(
+                                            RichText::new("（该条快讯没有正文，可查看原文链接）")
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                        );
+                                    } else {
+                                        for p in &paras {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(p).size(FS_SMALL).color(MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                    let url = n.url.trim();
+                                    if !url.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.hyperlink_to(
+                                            RichText::new("查看原文 ↗").size(FS_MICRO).color(ACCENT),
+                                            url,
+                                        );
+                                    }
+                                });
+                            }
+                            if i + 1 < items.len() {
+                                ui.add_space(4.0);
+                                hairline_soft(ui);
+                                ui.add_space(4.0);
+                            }
+                        });
+                    }
                 });
-            }
         });
+        if let Some(k) = toggled {
+            toggle_expanded(&mut self.expanded, &k);
+        }
     }
 }
 
@@ -1312,12 +1416,122 @@ fn fmt_yi(v: f64) -> String {
     }
 }
 
+// ---------- 财经快讯：展开/收起与截断（纯函数，便于测试） ----------
+
+/// 单次向各新闻源请求的条数（`qrealtime::fetch_news_with` 的 clamp 上限为 50）。
+pub(crate) const NEWS_FETCH: usize = 50;
+/// 卡片内最多展示的条数（超出由卡片内滚动区承载，不再只显示 12 条）。
+pub(crate) const NEWS_SHOW_MAX: usize = 50;
+/// 折叠态标题最多显示的字符数（超出以 … 截断，展开后显示完整标题）。
+pub(crate) const NEWS_TITLE_COLLAPSED_CHARS: usize = 44;
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 快讯的稳定键：展开集合与 egui 控件 id 都用它（优先内容哈希，其次 来源+id+时间，最后 来源+时间+标题）。
+pub(crate) fn news_key(n: &NewsItem) -> String {
+    let h = n.hash.trim();
+    if !h.is_empty() {
+        return format!("h:{h}");
+    }
+    let id = n.id.trim();
+    if !id.is_empty() {
+        return format!("{}:{}:{}", n.source, id, n.ts);
+    }
+    format!("{}:{}:{}", n.source, n.ts, n.title.trim())
+}
+
+/// 完整标题：优先 `title`；为空时退化为正文前 60 字；都为空返回空串（该条不展示）。
+pub(crate) fn news_title(n: &NewsItem) -> String {
+    let t = n.title.trim();
+    if !t.is_empty() {
+        return t.to_string();
+    }
+    one_line(&n.content).chars().take(60).collect()
+}
+
+/// 折叠态标题：压成单行；超过 `max_chars` 个字符则截断并追加 `…`。
+pub(crate) fn collapse_title(title: &str, max_chars: usize) -> String {
+    let one = one_line(title);
+    if one.chars().count() <= max_chars {
+        return one;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = one.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// 正文按换行拆成非空段落（统一 \r\n / \r，逐段 trim，不丢任何文字）。
+pub(crate) fn news_body_paragraphs(content: &str) -> Vec<String> {
+    content
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// 展开/收起切换；返回切换后是否处于展开态。
+pub(crate) fn toggle_expanded(set: &mut HashSet<String>, key: &str) -> bool {
+    if set.remove(key) {
+        false
+    } else {
+        set.insert(key.to_string());
+        true
+    }
+}
+
+/// 快讯时间，精确到秒（北京时间 HH:MM:SS）。
+pub(crate) fn news_time_hms(ts: i64) -> String {
+    format_beijing(ts).chars().skip(11).take(8).collect()
+}
+
+/// 来源中文名（未知来源保留原始标识，空则显示「快讯」）。
+pub(crate) fn news_source_label(src: &str) -> String {
+    match src.trim() {
+        "cls" => "财联社".to_string(),
+        "eastmoney" => "东财".to_string(),
+        "sina7x24" => "新浪".to_string(),
+        "" => "快讯".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 可展示的快讯（标题与正文都为空则跳过），最多 `limit` 条。
+pub(crate) fn visible_news(news: &[NewsItem], limit: usize) -> Vec<&NewsItem> {
+    news.iter()
+        .filter(|n| !news_title(n).trim().is_empty())
+        .take(limit)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        jarr, jf, ji, jstr, num, pct, review_pool_actions, review_pool_return, review_positions,
-        review_trade_action,
+        collapse_title, jarr, jf, ji, jstr, news_body_paragraphs, news_key, news_source_label,
+        news_time_hms, news_title, num, pct, review_pool_actions, review_pool_return,
+        review_positions, review_trade_action, toggle_expanded, visible_news, NewsItem,
+        NEWS_SHOW_MAX, NEWS_TITLE_COLLAPSED_CHARS,
     };
+    use std::collections::HashSet;
+
+    fn item(id: &str, ts: i64, source: &str, title: &str, content: &str) -> NewsItem {
+        NewsItem {
+            id: id.to_string(),
+            ts,
+            source: source.to_string(),
+            title: title.to_string(),
+            content: content.to_string(),
+            url: format!("https://example.com/{id}"),
+            hash: format!("h{id}"),
+        }
+    }
+
 
     #[test]
     fn pct_and_num_format_missing_as_dash() {
@@ -1405,5 +1619,126 @@ mod tests {
         assert!(review_positions(&pool).is_empty());
         let empty: serde_json::Value = serde_json::from_str("{}").unwrap();
         assert_eq!(review_pool_return(&empty), None);
+    }
+
+    fn collapse_title_truncates_long_titles_and_flattens_whitespace() {
+        // 不超过上限：原样单行显示。
+        let short = "央行开展 5000 亿元\n逆回购操作";
+        assert_eq!(collapse_title(short, 44), "央行开展 5000 亿元 逆回购操作");
+        // 恰好等于上限：不截断、不加省略号。
+        let exact: String = "字".repeat(NEWS_TITLE_COLLAPSED_CHARS);
+        assert_eq!(collapse_title(&exact, NEWS_TITLE_COLLAPSED_CHARS), exact);
+        // 超过上限：截到上限个字符 + …。
+        let long: String = "财".repeat(NEWS_TITLE_COLLAPSED_CHARS + 10);
+        let out = collapse_title(&long, NEWS_TITLE_COLLAPSED_CHARS);
+        assert_eq!(out.chars().count(), NEWS_TITLE_COLLAPSED_CHARS + 1);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().filter(|c| *c == '…').count(), 1);
+        // 上限为 0：返回空串而不是只输出省略号。
+        assert_eq!(collapse_title("abc", 0), "");
+        // 多字节字符（emoji/生僻字）按字符而非字节截断，不产生非法 UTF-8。
+        let emoji = "📈📉".repeat(30);
+        let cut = collapse_title(&emoji, 10);
+        assert_eq!(cut.chars().count(), 11);
+    }
+
+    #[test]
+    fn news_title_prefers_title_and_falls_back_to_content() {
+        let with_title = item("1", 1, "cls", "  标题 A  ", "正文");
+        assert_eq!(news_title(&with_title), "标题 A");
+        let no_title = item("2", 1, "sina7x24", "  ", "第一行\n第二行 内容");
+        assert_eq!(news_title(&no_title), "第一行 第二行 内容");
+        let very_long = item("3", 1, "cls", "", &"长".repeat(100));
+        assert_eq!(news_title(&very_long).chars().count(), 60);
+        let empty = item("4", 1, "cls", "", "  \n ");
+        assert_eq!(news_title(&empty), "");
+    }
+
+    #[test]
+    fn toggle_expanded_adds_and_removes_stable_keys() {
+        let a = item("1", 100, "cls", "A", "正文");
+        let b = item("2", 100, "cls", "B", "正文");
+        let mut set: HashSet<String> = HashSet::new();
+        let ka = news_key(&a);
+        let kb = news_key(&b);
+        assert_eq!(ka, "h:h1");
+        assert_ne!(ka, kb);
+        // 同内容（hash 相同）重新抓取后 key 不变，展开态得以保留。
+        assert_eq!(ka, news_key(&item("1", 999, "eastmoney", "A 改", "正文改")));
+        // 展开 → 再点收起。
+        assert!(toggle_expanded(&mut set, &ka));
+        assert!(set.contains(&ka));
+        assert!(!set.contains(&kb));
+        assert!(toggle_expanded(&mut set, &kb));
+        assert_eq!(set.len(), 2);
+        assert!(!toggle_expanded(&mut set, &ka));
+        assert!(!set.contains(&ka));
+        assert!(set.contains(&kb));
+        // 列表重抓后清理已消失的条目：b 保留、过期键移除。
+        let fresh: HashSet<String> = [b.clone()].iter().map(news_key).collect();
+        set.retain(|k| fresh.contains(k));
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&kb));
+        // 无 hash 时退化为 来源:id:ts，再退化为 来源:ts:标题。
+        let mut no_hash = item("7", 123, "cls", "T", "C");
+        no_hash.hash.clear();
+        assert_eq!(news_key(&no_hash), "cls:7:123");
+        no_hash.id.clear();
+        assert_eq!(news_key(&no_hash), "cls:123:T");
+    }
+
+    #[test]
+    fn news_body_paragraphs_keeps_full_multiline_content() {
+        let body = "第一段：央行公告。\n\n第二段：市场解读，\r\n第三行含 空格\r末行";
+        assert_eq!(
+            news_body_paragraphs(body),
+            vec![
+                "第一段：央行公告。".to_string(),
+                "第二段：市场解读，".to_string(),
+                "第三行含 空格".to_string(),
+                "末行".to_string(),
+            ]
+        );
+        // 不丢字：所有段落拼回去等于原文去掉空白行。
+        let joined: String = news_body_paragraphs(body).concat();
+        assert!(joined.contains("第一段：央行公告。") && joined.contains("末行"));
+        assert!(news_body_paragraphs("   \n\n  ").is_empty());
+        assert_eq!(news_body_paragraphs("单段无换行"), vec!["单段无换行".to_string()]);
+    }
+
+    #[test]
+    fn news_time_hms_is_second_precision_beijing() {
+        let ts = qrealtime::time::unix_from_beijing(2026, 12, 28, 9, 31, 5);
+        assert_eq!(news_time_hms(ts), "09:31:05");
+        let ts2 = qrealtime::time::unix_from_beijing(2026, 12, 28, 23, 59, 59);
+        assert_eq!(news_time_hms(ts2), "23:59:59");
+        // 同一分钟内相差 1 秒的两条快讯显示不同时间（旧实现只到分钟）。
+        assert_ne!(news_time_hms(ts), news_time_hms(ts + 1));
+        assert_eq!(news_time_hms(ts + 1), "09:31:06");
+    }
+
+    #[test]
+    fn visible_news_skips_empty_items_and_shows_up_to_limit() {
+        let mut list: Vec<NewsItem> = (0..60)
+            .map(|i| item(&i.to_string(), 1000 + i, "cls", &format!("标题{i}"), "正文"))
+            .collect();
+        list.insert(1, item("e1", 5, "cls", "", " "));
+        list.push(item("e2", 6, "cls", "", ""));
+        // 50 条上限（不再只显示 12 条），空标题空正文被跳过。
+        let shown = visible_news(&list, NEWS_SHOW_MAX);
+        assert_eq!(NEWS_SHOW_MAX, 50);
+        assert_eq!(shown.len(), 50);
+        assert!(shown.iter().all(|n| !news_title(n).is_empty()));
+        assert_eq!(visible_news(&list, 12).len(), 12);
+        assert!(visible_news(&[], 50).is_empty());
+    }
+
+    #[test]
+    fn news_source_labels_are_localized() {
+        assert_eq!(news_source_label("cls"), "财联社");
+        assert_eq!(news_source_label("eastmoney"), "东财");
+        assert_eq!(news_source_label("sina7x24"), "新浪");
+        assert_eq!(news_source_label(""), "快讯");
+        assert_eq!(news_source_label("other"), "other");
     }
 }

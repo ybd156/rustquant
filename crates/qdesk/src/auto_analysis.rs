@@ -11,7 +11,7 @@
 //! - 自动调度：启动后立即跑一轮；交易时段按 `trading_secs`（默认 60s）、非交易时段按
 //!   `idle_secs`（默认 300s）定时运行；可开关、可手动「立即分析」。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -268,6 +268,19 @@ fn clip_text(s: &str, max_chars: usize) -> String {
     } else {
         format!("{}…", one.chars().take(max_chars).collect::<String>())
     }
+}
+
+/// 政策动态的稳定键（展开集合 / 控件 id）：优先内容哈希，其次 来源:id:ts，最后 来源:ts:标题。
+fn policy_key(p: &PolicyItem) -> String {
+    let h = p.hash.trim();
+    if !h.is_empty() {
+        return format!("p:{h}");
+    }
+    let id = p.id.trim();
+    if !id.is_empty() {
+        return format!("{}:{}:{}", p.source, id, p.ts);
+    }
+    format!("{}:{}:{}", p.source, p.ts, p.title.trim())
 }
 
 /// 规则抽取摘要要点：按句切分，按关键词/数字/位置打分选前 `max_bullets` 句（保持原文顺序）。
@@ -936,6 +949,8 @@ pub struct AutoState {
     pub policy: Vec<PolicyItem>,
     pub policy_filter: usize,
     pub policy_kw: String,
+    /// 已展开全文的政策动态（键为 [`policy_key`]；政策列表更新后清理不存在的键）。
+    pub policy_expanded: HashSet<String>,
     /// 自动分析卡：全部/政策/快讯 筛选。
     pub kind_filter: usize,
     pub kw: String,
@@ -967,6 +982,7 @@ impl AutoState {
             policy: Vec::new(),
             policy_filter: 0,
             policy_kw: String::new(),
+            policy_expanded: HashSet::new(),
             kind_filter: 0,
             kw: String::new(),
             expanded: false,
@@ -975,6 +991,8 @@ impl AutoState {
 
     pub fn set_policy(&mut self, policy: Vec<PolicyItem>) {
         if !policy.is_empty() {
+            let keys: HashSet<String> = policy.iter().map(policy_key).collect();
+            self.policy_expanded.retain(|k| keys.contains(k));
             self.policy = policy;
         }
     }
@@ -1058,6 +1076,8 @@ impl AutoState {
                     self.last_error = None;
                     self.progress.clear();
                     if !out.policy.is_empty() {
+                        let keys: HashSet<String> = out.policy.iter().map(policy_key).collect();
+                        self.policy_expanded.retain(|k| keys.contains(k));
                         self.policy = out.policy.clone();
                     }
                     self.last = Some(out);
@@ -1086,6 +1106,8 @@ impl AutoState {
         let policies = self.policy.clone();
         let mut filter = self.policy_filter;
         let mut kw_input = self.policy_kw.clone();
+        let mut expanded_set: HashSet<String> = self.policy_expanded.clone();
+        let mut toggled: Option<String> = None;
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1107,7 +1129,7 @@ impl AutoState {
                     kw_input.clear();
                 }
                 ui.label(
-                    RichText::new(format!("展示 {} 条", policies.len()))
+                    RichText::new(format!("展示 {} 条 · 点击条目展开/收起全文", policies.len()))
                         .size(FS_MICRO)
                         .color(FAINT),
                 );
@@ -1147,62 +1169,112 @@ impl AutoState {
                     .max_height(420.0)
                     .show(ui, |ui| {
                         for p in filtered.iter().take(POLICY_SHOW_MAX) {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                                ui.label(mono(hms(p.ts), FS_MICRO, FAINT));
-                                pill(ui, policy_source_label(&p.source), MA20);
-                                pill(ui, p.category.name(), ACCENT);
-                                let imp_color = if p.importance >= 70 {
-                                    UP
-                                } else if p.importance >= 40 {
-                                    ACCENT
-                                } else {
-                                    MUTED
-                                };
-                                pill(ui, &format!("重要度 {}", p.importance), imp_color);
-                                let sent_color = match p.sentiment_label.as_str() {
-                                    "利好" => UP,
-                                    "利空" => DOWN,
-                                    _ => MUTED,
-                                };
-                                pill(ui, &p.sentiment_label, sent_color);
-                                if p.url.is_empty() {
-                                    ui.label(highlighted_policy(&p.title, &kw, TEXT, ACCENT, FS_BODY));
-                                } else {
-                                    ui.hyperlink_to(
-                                        RichText::new(&p.title).size(FS_BODY).color(TEXT),
-                                        &p.url,
+                            let key = policy_key(p);
+                            let expanded = expanded_set.contains(&key);
+                            ui.push_id(("rt_policy_item", key.as_str()), |ui| {
+                                // 头部：时间（精确到秒）· 来源 · 分类 · 重要度 · 情绪 · 标题 · 展开/收起提示；整行可点击。
+                                let header = ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    ui.label(mono(hms(p.ts), FS_MICRO, FAINT));
+                                    pill(ui, policy_source_label(&p.source), MA20);
+                                    pill(ui, p.category.name(), ACCENT);
+                                    let imp_color = if p.importance >= 70 {
+                                        UP
+                                    } else if p.importance >= 40 {
+                                        ACCENT
+                                    } else {
+                                        MUTED
+                                    };
+                                    pill(ui, &format!("重要度 {}", p.importance), imp_color);
+                                    let sent_color = match p.sentiment_label.as_str() {
+                                        "利好" => UP,
+                                        "利空" => DOWN,
+                                        _ => MUTED,
+                                    };
+                                    pill(ui, &p.sentiment_label, sent_color);
+                                    ui.add(
+                                        egui::Label::new(highlighted_policy(
+                                            &p.title, &kw, TEXT, ACCENT, FS_BODY,
+                                        ))
+                                        .wrap(),
                                     );
+                                    ui.label(
+                                        RichText::new(if expanded { "▾ 收起" } else { "▸ 展开" })
+                                            .size(FS_MICRO)
+                                            .color(ACCENT),
+                                    );
+                                });
+                                let resp = header.response.interact(egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            });
-                            if !p.content.is_empty() {
-                                let content = clip_text(&p.content, 180);
-                                ui.label(highlighted_policy(&content, &kw, MUTED, ACCENT, FS_SMALL));
-                            }
-                            if !p.tags.is_empty() || !p.stocks.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    for t in p.tags.iter().take(5) {
-                                        tag(ui, t, Some(ACCENT));
-                                    }
-                                    for code in p.stocks.iter().take(4) {
-                                        let in_watch = watchlist.contains(code);
-                                        if in_watch {
-                                            pill(ui, &format!("{code} · 自选"), MUTED);
-                                        } else if ghost_button(ui, &format!("＋{code}")) {
-                                            to_add = Some(code.clone());
+                                if resp.clicked() {
+                                    toggled = Some(key.clone());
+                                }
+                                // 折叠态：一行摘要（超过 180 字以 … 截断）；展开态：完整正文逐段换行 + 原文链接。
+                                if expanded {
+                                    let paras = crate::review::news_body_paragraphs(&p.content);
+                                    if paras.is_empty() {
+                                        ui.label(
+                                            RichText::new("（该条政策只有标题，可点击下方链接查看原文）")
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                        );
+                                    } else {
+                                        for para in &paras {
+                                            ui.add(
+                                                egui::Label::new(highlighted_policy(
+                                                    para, &kw, MUTED, ACCENT, FS_SMALL,
+                                                ))
+                                                .wrap(),
+                                            );
+                                            ui.add_space(2.0);
                                         }
                                     }
-                                });
-                            }
-                            ui.add_space(4.0);
-                            ui.separator();
+                                    if !p.url.is_empty() {
+                                        ui.hyperlink_to(
+                                            RichText::new("查看原文 ↗").size(FS_MICRO).color(ACCENT),
+                                            &p.url,
+                                        );
+                                    }
+                                } else if !p.content.is_empty() {
+                                    let content = clip_text(&p.content, 180);
+                                    ui.add(
+                                        egui::Label::new(highlighted_policy(
+                                            &content, &kw, MUTED, ACCENT, FS_SMALL,
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
+                                if !p.tags.is_empty() || !p.stocks.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        for t in p.tags.iter().take(5) {
+                                            tag(ui, t, Some(ACCENT));
+                                        }
+                                        for code in p.stocks.iter().take(4) {
+                                            let in_watch = watchlist.contains(code);
+                                            if in_watch {
+                                                pill(ui, &format!("{code} · 自选"), MUTED);
+                                            } else if ghost_button(ui, &format!("＋{code}")) {
+                                                to_add = Some(code.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                ui.separator();
+                            });
+                        }
+                        if let Some(k) = toggled.take() {
+                            crate::review::toggle_expanded(&mut expanded_set, &k);
                         }
                     });
             }
         });
         self.policy_filter = filter;
         self.policy_kw = kw_input;
+        self.policy_expanded = expanded_set;
         to_add
     }
 
@@ -1794,5 +1866,22 @@ mod tests {
         assert_eq!(c2.idle_secs, 3600);
         assert_eq!(c2.universe, 10);
         assert_eq!(c2.top_n, 50);
+    }
+
+    #[test]
+    fn policy_key_prefers_hash_then_id_then_title() {
+        let p = policy("c1", "证监会发布新规", "正文", vec![]);
+        assert_eq!(policy_key(&p), "p:ph-c1");
+        // 同一政策重新抓取（hash 不变、id/ts 可能变化）→ 展开态键保持不变。
+        let mut again = p.clone();
+        again.id = "other-id".to_string();
+        again.ts += 60;
+        assert_eq!(policy_key(&p), policy_key(&again));
+        // 无 hash 退化为 来源:id:ts；无 id 退化为 来源:ts:标题。
+        let mut no_hash = p.clone();
+        no_hash.hash.clear();
+        assert_eq!(policy_key(&no_hash), "csrc:c1:1700000100");
+        no_hash.id.clear();
+        assert_eq!(policy_key(&no_hash), "csrc:1700000100:证监会发布新规");
     }
 }

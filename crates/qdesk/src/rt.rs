@@ -9,6 +9,7 @@
 //! 设置持久化在 `<workspace>/.cache/settings.json` 的 `realtime` 段（与问财 Cookie 共用同一文件，
 //! `qwencai::Settings` 用 `#[serde(flatten)]` 保留其它段）。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -25,6 +26,7 @@ use qrealtime::{
 };
 
 use crate::auto_analysis::AutoState;
+use crate::review::{collapse_title, news_body_paragraphs, news_key, news_title, toggle_expanded};
 use crate::theme::*;
 
 /// 同进程内串行化实时库（realtime.duckdb）的打开与读写：采集线程和自动分析线程若同时
@@ -38,6 +40,10 @@ const NEWS_LIMIT_DEFAULT: usize = 200;
 const NEWS_FETCH: usize = 60;
 /// 新闻界面最多渲染的条数。
 const NEWS_SHOW_MAX: usize = 120;
+/// 实时快讯折叠态标题最多显示的字符数（展开后显示完整标题）。
+const RT_NEWS_TITLE_COLLAPSED: usize = 56;
+/// 实时快讯折叠态摘要最多显示的字符数（展开后显示完整正文）。
+const RT_NEWS_SNIPPET_CHARS: usize = 96;
 
 /// 策略信号行：由最近一次回测持仓 / 选股候选生成，可一键加入自选。
 #[derive(Clone)]
@@ -268,6 +274,8 @@ pub struct RtState {
     pub add_input: String,
     pub news_filter: usize,
     pub news_kw: String,
+    /// 已展开全文的快讯（键为 [`crate::review::news_key`]；抓取轮次更新后自动清理不存在的键）。
+    pub news_expanded: HashSet<String>,
     pub store_path: String,
     /// 自动分析管线 + 政策动态状态（tab = 8 内）。
     pub auto: AutoState,
@@ -342,6 +350,7 @@ impl RtState {
             add_input: String::new(),
             news_filter: 0,
             news_kw: String::new(),
+            news_expanded: HashSet::new(),
             store_path,
             auto,
             codes,
@@ -467,6 +476,8 @@ impl RtState {
                         self.quotes = q;
                     }
                     if let Some(n) = news {
+                        let keys: HashSet<String> = n.iter().map(news_key).collect();
+                        self.news_expanded.retain(|k| keys.contains(k));
                         self.news = n;
                     }
                     if let Some(c) = counts {
@@ -803,6 +814,8 @@ impl RtState {
         let total_news = self.counts.1;
         let mut filter = self.news_filter;
         let mut kw_input = self.news_kw.clone();
+        let mut expanded_set: HashSet<String> = self.news_expanded.clone();
+        let mut toggled: Option<String> = None;
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -823,7 +836,11 @@ impl RtState {
                     kw_input.clear();
                 }
                 ui.label(
-                    RichText::new(format!("展示 {} 条（库内 {} 条）", news.len(), total_news))
+                    RichText::new(format!(
+                        "展示 {} 条（库内 {} 条）· 点击条目展开/收起全文",
+                        news.len(),
+                        total_news
+                    ))
                         .size(FS_MICRO)
                         .color(FAINT),
                 );
@@ -859,52 +876,125 @@ impl RtState {
                 egui::ScrollArea::vertical()
                     .id_salt("rt_news_scroll")
                     .max_height(460.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for n in filtered.iter().take(NEWS_SHOW_MAX) {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                                ui.label(mono(hms(n.ts), FS_MICRO, FAINT));
-                                pill(ui, source_label(&n.source), source_color(&n.source));
-                                if n.url.is_empty() {
-                                    ui.label(highlighted(&n.title, &kw, TEXT, ACCENT, FS_BODY));
-                                } else {
-                                    ui.hyperlink_to(
-                                        RichText::new(&n.title).size(FS_BODY).color(TEXT),
-                                        &n.url,
+                            let key = news_key(n);
+                            let expanded = expanded_set.contains(&key);
+                            let full_title = news_title(n);
+                            ui.push_id(("rt_news_item", key.as_str()), |ui| {
+                                // ---- 头部：时间（精确到秒）· 来源 · 标题 · 展开/收起提示；整行可点击 ----
+                                let header = ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    ui.label(mono(hms(n.ts), FS_MICRO, FAINT));
+                                    pill(ui, source_label(&n.source), source_color(&n.source));
+                                    let title_txt = if expanded {
+                                        full_title.clone()
+                                    } else {
+                                        collapse_title(&full_title, RT_NEWS_TITLE_COLLAPSED)
+                                    };
+                                    if title_txt.is_empty() {
+                                        ui.label(
+                                            RichText::new("（无标题快讯）").size(FS_BODY).color(MUTED),
+                                        );
+                                    } else if kw.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&title_txt)
+                                                    .size(FS_BODY)
+                                                    .strong()
+                                                    .color(TEXT),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(highlighted(
+                                                &title_txt, &kw, TEXT, ACCENT, FS_BODY,
+                                            ))
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(if expanded { "▾ 收起" } else { "▸ 展开" })
+                                            .size(FS_MICRO)
+                                            .color(ACCENT),
                                     );
+                                });
+                                let resp = header.response.interact(egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            });
-                            if !n.content.is_empty() {
-                                let content = clip(&n.content, 180);
-                                ui.label(highlighted(&content, &kw, MUTED, ACCENT, FS_SMALL));
-                            }
-                            let related = related_codes(n, &watchlist, &quotes);
-                            if !related.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    ui.label(RichText::new("关联").size(FS_MICRO).color(FAINT));
-                                    for (code, name) in related {
-                                        let label = if name.is_empty() {
-                                            code.clone()
-                                        } else {
-                                            format!("{name} {code}")
-                                        };
-                                        if watchlist.contains(&code) {
-                                            pill(ui, &label, MUTED);
-                                        } else if ghost_button(ui, &format!("＋{label}")) {
-                                            to_add = Some(code.clone());
+                                if resp.clicked() {
+                                    toggled = Some(key.clone());
+                                }
+                                // ---- 正文：折叠态为一行摘要；展开态为完整正文（逐段换行）+ 原文链接 ----
+                                if expanded {
+                                    let paras = news_body_paragraphs(&n.content);
+                                    if paras.is_empty() {
+                                        ui.label(
+                                            RichText::new("（该条快讯没有正文，可查看原文链接）")
+                                                .size(FS_SMALL)
+                                                .color(MUTED),
+                                        );
+                                    } else {
+                                        for p in &paras {
+                                            ui.add(
+                                                egui::Label::new(highlighted(
+                                                    p, &kw, MUTED, ACCENT, FS_SMALL,
+                                                ))
+                                                .wrap(),
+                                            );
+                                            ui.add_space(2.0);
                                         }
                                     }
-                                });
-                            }
-                            ui.add_space(4.0);
-                            ui.separator();
+                                    if !n.url.is_empty() {
+                                        ui.hyperlink_to(
+                                            RichText::new("查看原文 ↗").size(FS_MICRO).color(ACCENT),
+                                            &n.url,
+                                        );
+                                    }
+                                } else if !n.content.is_empty() {
+                                    let content = clip(&n.content, RT_NEWS_SNIPPET_CHARS);
+                                    ui.add(
+                                        egui::Label::new(highlighted(
+                                            &content, &kw, MUTED, ACCENT, FS_SMALL,
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
+                                let related = related_codes(n, &watchlist, &quotes);
+                                if !related.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        ui.label(RichText::new("关联").size(FS_MICRO).color(FAINT));
+                                        for (code, name) in related {
+                                            let label = if name.is_empty() {
+                                                code.clone()
+                                            } else {
+                                                format!("{name} {code}")
+                                            };
+                                            if watchlist.contains(&code) {
+                                                pill(ui, &label, MUTED);
+                                            } else if ghost_button(ui, &format!("＋{label}")) {
+                                                to_add = Some(code.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                ui.separator();
+                            });
+                        }
+                        if let Some(k) = toggled.take() {
+                            toggle_expanded(&mut expanded_set, &k);
                         }
                     });
             }
         });
         self.news_filter = filter;
         self.news_kw = kw_input;
+        self.news_expanded = expanded_set;
         if let Some(c) = to_add {
             let _ = self.add_code(&c);
         }
