@@ -1826,7 +1826,7 @@ impl App {
             kv(
                 ui,
                 "默认目录",
-                "自动定位（--data-root → RUSTQUANT_DATA_ROOT → 工作目录向上 → 程序目录向上）",
+                "自动定位（--data-root → RUSTQUANT_DATA_ROOT → rustquant.conf 的 data_dir → 旧版 workspace/data_root → 工作目录/程序目录向上）",
             );
             kv(
                 ui,

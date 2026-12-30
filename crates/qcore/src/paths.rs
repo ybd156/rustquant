@@ -95,6 +95,20 @@ pub fn install_config_value(key: &str) -> Option<String> {
     parse_install_config(&install_config_text()?, key)
 }
 
+/// 统一数据目录：安装器只让用户选一次数据目录，写入 `rustquant.conf` 的 `data_dir`。
+///
+/// 该目录同时充当工作区（`.cache/db`、回测输出、文档）与数据根（`.db_only`），
+/// 行情因子、新闻语料、下载临时目录也全部位于其下，不再需要 workspace + data_root 两个路径。
+/// 环境变量 `RUSTQUANT_DATA_DIR` 可覆盖配置（测试/多环境用）。
+pub fn unified_data_dir() -> Option<PathBuf> {
+    if let Some(env) = std::env::var_os("RUSTQUANT_DATA_DIR") {
+        if !env.is_empty() {
+            return Some(normalize_path(Path::new(&env)));
+        }
+    }
+    install_config_value("data_dir").map(|s| normalize_path(Path::new(&s)))
+}
+
 /// 数据根下的 DB-only 标记文件路径。
 pub fn db_only_marker_path(p: &Path) -> PathBuf {
     p.join(DB_ONLY_MARKER)
@@ -221,7 +235,18 @@ pub fn resolve_data_root(explicit: Option<&str>) -> DataRootResolution {
             };
         }
     }
-    // 安装器配置：先读显式 data_root；没有则用配置的 workspace 推导相邻行情目录。
+    // 统一数据目录（新安装器只写 data_dir）：workspace 与 data_root 合二为一。
+    if let Some(p) = unified_data_dir() {
+        let found = is_data_root(&p) || p.is_dir();
+        searched.push(format!("安装配置 data_dir {}", p.display()));
+        return DataRootResolution {
+            path: p,
+            found,
+            source: "安装配置(data_dir)".into(),
+            searched,
+        };
+    }
+    // 旧版安装器配置：先读显式 data_root；没有则用配置的 workspace 推导相邻行情目录。
     if let Some(p) = install_config_value("data_root") {
         let p = normalize_path(Path::new(&p));
         searched.push(format!("安装配置 data_root {}", p.display()));
@@ -312,6 +337,9 @@ pub fn workspace_root() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(p) = unified_data_dir() {
+        return Some(p);
+    }
     if let Some(ws) = install_config_value("workspace") {
         let p = normalize_path(Path::new(&ws));
         if p.is_dir() {
@@ -378,6 +406,14 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn parses_data_dir_from_install_config() {
+        let text = "\u{feff}# RustQuant\r\ndata_dir = \"D:\\RustQuantData\"\r\nversion=v0.1.143\r\n";
+        assert_eq!(parse_install_config(text, "data_dir").as_deref(), Some("D:\\RustQuantData"));
+        assert_eq!(parse_install_config(text, "DATA_DIR").as_deref(), Some("D:\\RustQuantData"));
+        assert_eq!(parse_install_config(text, "workspace"), None);
     }
 
     #[test]

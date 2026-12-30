@@ -213,8 +213,14 @@ fn asset_matches(name: &str, wanted: &str) -> bool {
     name == wanted
 }
 
-/// 静默安装参数：保留现有安装目录与 rustquant.conf 中的 workspace/data_root。
-fn installer_args(install_dir: Option<&std::path::Path>, workspace: Option<&str>, data_root: Option<&str>) -> Vec<String> {
+/// 静默安装参数：保留现有安装目录与数据目录。
+/// 新版统一配置用 `/DATADIR=`；旧版安装仍透传 `/WORKSPACE=`、`/DATAROOT=` 以保持兼容。
+fn installer_args(
+    install_dir: Option<&std::path::Path>,
+    data_dir: Option<&str>,
+    workspace: Option<&str>,
+    data_root: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "/VERYSILENT".into(),
         "/SUPPRESSMSGBOXES".into(),
@@ -225,6 +231,11 @@ fn installer_args(install_dir: Option<&std::path::Path>, workspace: Option<&str>
     if let Some(d) = install_dir {
         if !d.as_os_str().is_empty() {
             args.push(format!("/DIR={}", d.display()));
+        }
+    }
+    if let Some(d) = data_dir {
+        if !d.trim().is_empty() {
+            args.push(format!("/DATADIR={}", d.trim()));
         }
     }
     if let Some(w) = workspace {
@@ -381,9 +392,10 @@ fn apply_and_restart(tmp: &PathBuf, tag: &str) -> Result<(), String> {
         format!("'{}'", s.replace('\'', "''"))
     }
     let exe = std::env::current_exe().map_err(|e| format!("定位当前程序失败：{e}"))?;
+    let dd = qcore::paths::install_config_value("data_dir");
     let ws = qcore::paths::install_config_value("workspace");
     let dr = qcore::paths::install_config_value("data_root");
-    let args = installer_args(exe.parent(), ws.as_deref(), dr.as_deref());
+    let args = installer_args(exe.parent(), dd.as_deref(), ws.as_deref(), dr.as_deref());
     let ps_args = args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(", ");
     let script = format!(
         "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath {} -ArgumentList @({}) -Wait -PassThru -WindowStyle Hidden; if ($p.ExitCode -eq 0) {{ Remove-Item -LiteralPath {} -ErrorAction SilentlyContinue; $env:RUSTQUANT_UPDATED_TO={}; Start-Process -FilePath {} }}",
@@ -610,15 +622,33 @@ mod tests {
     }
 
     #[test]
-    fn installer_args_preserve_workspace_and_data_root() {
-        let args = installer_args(Some(std::path::Path::new("C:/App/RustQuant")), Some("C:/ws/rustquant"), Some("C:/ws/行情/quant_data_v2"));
+    fn installer_args_preserve_unified_data_dir() {
+        let args = installer_args(
+            Some(std::path::Path::new("C:/App/RustQuant")),
+            Some("D:/RustQuantData"),
+            None,
+            None,
+        );
         assert!(args.iter().any(|a| a == "/VERYSILENT"));
         assert!(args.iter().any(|a| a == "/CLOSEAPPLICATIONS"));
         assert!(args.iter().any(|a| a == "/DIR=C:/App/RustQuant"));
+        assert!(args.iter().any(|a| a == "/DATADIR=D:/RustQuantData"));
+        assert!(!args.iter().any(|a| a.starts_with("/WORKSPACE=")));
+        let minimal = installer_args(None, Some(""), None, None);
+        assert_eq!(minimal.len(), 5);
+    }
+
+    #[test]
+    fn installer_args_keep_legacy_workspace_and_data_root() {
+        let args = installer_args(
+            None,
+            None,
+            Some("C:/ws/rustquant"),
+            Some("C:/ws/行情/quant_data_v2"),
+        );
         assert!(args.iter().any(|a| a == "/WORKSPACE=C:/ws/rustquant"));
         assert!(args.iter().any(|a| a == "/DATAROOT=C:/ws/行情/quant_data_v2"));
-        let minimal = installer_args(None, Some(""), None);
-        assert_eq!(minimal.len(), 5);
+        assert!(!args.iter().any(|a| a.starts_with("/DATADIR=")));
     }
 
     #[test]

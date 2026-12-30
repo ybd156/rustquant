@@ -107,6 +107,10 @@ pub fn default_data_root() -> PathBuf {
             return PathBuf::from(p.trim());
         }
     }
+    // 统一数据目录：数据根就是所选数据目录本身（.db_only 标记 + 分片库都在其中）。
+    if let Some(data_dir) = qcore::unified_data_dir() {
+        return data_dir;
+    }
     let repo = qcore::workspace_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     repo.parent().map(|p| p.join("行情").join("quant_data_v2")).unwrap_or_else(|| PathBuf::from("行情/quant_data_v2"))
 }

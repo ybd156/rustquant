@@ -63,6 +63,7 @@ Filename: "{app}\{#AppExe}"; Description: "启动 {#AppDisplayName}"; Flags: now
 
 [Registry]
 Root: HKCU; Subkey: "Software\RustQuant"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\RustQuant"; ValueType: string; ValueName: "DataDir"; ValueData: "{code:GetDataDirValue}"
 Root: HKCU; Subkey: "Software\RustQuant"; ValueType: string; ValueName: "Workspace"; ValueData: "{code:GetWorkspaceValue}"
 Root: HKCU; Subkey: "Software\RustQuant"; ValueType: string; ValueName: "DataRoot"; ValueData: "{code:GetDataRootValue}"
 Root: HKCU; Subkey: "Software\RustQuant"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"
@@ -73,8 +74,9 @@ Type: files; Name: "{app}\*.old-*"
 
 [Code]
 var
-  WorkspacePage: TInputDirWizardPage;
-  GWorkspace, GDataRoot: String;
+  DataPage: TInputDirWizardPage;
+  GDataDir, GWorkspace, GDataRoot: String;
+  GLegacy: Boolean;
 
 function WithSlash(const S: String): String;
 begin
@@ -91,141 +93,156 @@ begin
     Result := Copy(Result, 1, Length(Result) - 1);
 end;
 
-function IsWorkspaceDir(const Dir: String): Boolean;
-begin
-  Result := (Dir <> '') and
-    (FileExists(WithSlash(Dir) + 'Cargo.toml') or DirExists(WithSlash(Dir) + '.cache'));
-end;
-
-function IsDataRootDir(const Dir: String): Boolean;
-begin
-  Result := (Dir <> '') and
-    (FileExists(WithSlash(Dir) + '.db_only') or
-     (FileExists(WithSlash(Dir) + 'manifest.json') and DirExists(WithSlash(Dir) + 'stock')));
-end;
-
-function NormalizeWorkspace(const Dir: String): String;
+function ConfValue(const FileName, Key: String): String;
 var
-  D, Sub: String;
-begin
-  D := StripTrailingSlash(Dir);
-  if D = '' then
-  begin
-    Result := '';
-    Exit;
-  end;
-  if not IsWorkspaceDir(D) then
-  begin
-    Sub := WithSlash(D) + 'rustquant';
-    if DirExists(Sub) and IsWorkspaceDir(Sub) then
-      D := Sub;
-  end;
-  Result := D;
-end;
-
-function FindDataRoot(const WS: String): String;
-var
-  C, Parent: String;
+  Lines: TArrayOfString;
+  I, P: Integer;
+  L, K: String;
 begin
   Result := '';
-  if IsDataRootDir(WS) then
+  if not FileExists(FileName) then Exit;
+  if not LoadStringsFromFile(FileName, Lines) then Exit;
+  K := LowerCase(Trim(Key));
+  for I := 0 to GetArrayLength(Lines) - 1 do
   begin
-    Result := ExpandFileName(WS);
-    Exit;
-  end;
-  C := WithSlash(WS) + '行情\quant_data_v2';
-  if IsDataRootDir(C) then
-  begin
-    Result := ExpandFileName(C);
-    Exit;
-  end;
-  C := WithSlash(WS) + 'quant_data_v2';
-  if IsDataRootDir(C) then
-  begin
-    Result := ExpandFileName(C);
-    Exit;
-  end;
-  Parent := ExtractFileDir(StripTrailingSlash(WS));
-  if Parent <> '' then
-  begin
-    C := WithSlash(Parent) + '行情\quant_data_v2';
-    if IsDataRootDir(C) then
+    L := Trim(Lines[I]);
+    if (L <> '') and (L[1] <> '#') and (L[1] <> ';') and (L[1] <> '[') then
     begin
-      Result := ExpandFileName(C);
-      Exit;
-    end;
-    C := WithSlash(Parent) + 'quant_data_v2';
-    if IsDataRootDir(C) then
-    begin
-      Result := ExpandFileName(C);
-      Exit;
+      P := Pos('=', L);
+      if P > 0 then
+        if LowerCase(Trim(Copy(L, 1, P - 1))) = K then
+        begin
+          Result := Trim(Copy(L, P + 1, Length(L) - P));
+          if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+            Result := Copy(Result, 2, Length(Result) - 2);
+          Exit;
+        end;
     end;
   end;
 end;
 
-function DetectWorkspace(): String;
-var
-  P, ExeDir, Drive: String;
-  I: Integer;
+function DefaultDataDir(): String;
 begin
-  Result := '';
-  if RegQueryStringValue(HKCU, 'Software\RustQuant', 'Workspace', P) then
+  if DirExists('D:\') then
+    Result := 'D:\RustQuantData'
+  else
+    Result := ExpandConstant('{localappdata}\RustQuant\data');
+end;
+
+procedure InitializeWizard();
+var
+  ParamData, ParamWs, ParamDr, Conf, ExistingDd, ExistingWs, ExistingDr: String;
+begin
+  ParamData := StripTrailingSlash(ExpandConstant('{param:DATADIR|}'));
+  ParamWs := StripTrailingSlash(ExpandConstant('{param:WORKSPACE|}'));
+  ParamDr := StripTrailingSlash(ExpandConstant('{param:DATAROOT|}'));
+  Conf := WithSlash(ExpandConstant('{app}')) + 'rustquant.conf';
+
+  GLegacy := False;
+  GWorkspace := '';
+  GDataRoot := '';
+  GDataDir := '';
+
+  if (ParamWs <> '') or (ParamDr <> '') then
   begin
-    P := NormalizeWorkspace(P);
-    if IsWorkspaceDir(P) then
+    // 旧版安装器的静默升级：保留原有 workspace/data_root 布局，不迁移数据。
+    GLegacy := True;
+    GWorkspace := ParamWs;
+    GDataRoot := ParamDr;
+  end
+  else
+  begin
+    ExistingDd := ConfValue(Conf, 'data_dir');
+    ExistingWs := ConfValue(Conf, 'workspace');
+    ExistingDr := ConfValue(Conf, 'data_root');
+    if (ExistingDd = '') and ((ExistingWs <> '') or (ExistingDr <> '')) then
     begin
-      Result := P;
+      GLegacy := True;
+      GWorkspace := ExistingWs;
+      GDataRoot := ExistingDr;
+    end
+    else if ExistingDd <> '' then
+      GDataDir := StripTrailingSlash(ExistingDd)
+    else if ParamData <> '' then
+      GDataDir := ParamData
+    else
+      GDataDir := DefaultDataDir();
+  end;
+
+  DataPage := CreateInputDirPage(wpSelectDir, '选择数据目录', '以后所有数据都保存在这个目录里', '分片数据库、行情因子、新闻语料、下载文件和回测输出全部放在这个目录内。建议选择空间充足的盘。', False, '');
+  DataPage.Add('数据目录：');
+  DataPage.Values[0] := GDataDir;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (DataPage <> nil) and (PageID = DataPage.ID) and GLegacy then
+    Result := True;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  D: String;
+begin
+  Result := True;
+  if (DataPage <> nil) and (CurPageID = DataPage.ID) and not GLegacy then
+  begin
+    D := StripTrailingSlash(DataPage.Values[0]);
+    if D = '' then
+    begin
+      MsgBox('请选择数据目录。', mbError, MB_OK);
+      Result := False;
       Exit;
     end;
-  end;
-  P := ExpandConstant('{userdocs}\量化学习\rustquant');
-  if IsWorkspaceDir(P) then
-  begin
-    Result := P;
-    Exit;
-  end;
-  P := ExpandConstant('{userdocs}\rustquant');
-  if IsWorkspaceDir(P) then
-  begin
-    Result := P;
-    Exit;
-  end;
-  ExeDir := ExtractFileDir(ExpandConstant('{srcexe}'));
-  P := ExpandFileName(WithSlash(ExeDir) + '..\rustquant');
-  if IsWorkspaceDir(P) then
-  begin
-    Result := P;
-    Exit;
-  end;
-  P := ExpandFileName(WithSlash(ExeDir) + '..\..\rustquant');
-  if IsWorkspaceDir(P) then
-  begin
-    Result := P;
-    Exit;
-  end;
-  for I := Ord('C') to Ord('Z') do
-  begin
-    Drive := Chr(I) + ':\';
-    P := Drive + 'Documents\量化学习\rustquant';
-    if IsWorkspaceDir(P) then
+    if Length(D) <= 3 then
     begin
-      Result := P;
+      MsgBox('请选择磁盘下的具体文件夹（例如 D:\RustQuantData），不要直接使用盘符根目录。', mbError, MB_OK);
+      Result := False;
       Exit;
     end;
-    P := Drive + '量化学习\rustquant';
-    if IsWorkspaceDir(P) then
-    begin
-      Result := P;
-      Exit;
-    end;
-    P := Drive + 'rustquant';
-    if IsWorkspaceDir(P) then
-    begin
-      Result := P;
-      Exit;
-    end;
+    GDataDir := D;
+    DataPage.Values[0] := D;
   end;
-  Result := ExpandConstant('{userdocs}\量化学习\rustquant');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Conf, Marker: String;
+  Lines, MLines: TArrayOfString;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  Conf := WithSlash(ExpandConstant('{app}')) + 'rustquant.conf';
+  if GLegacy then
+  begin
+    SetArrayLength(Lines, 4);
+    Lines[0] := '# RustQuant 安装配置（旧版双路径布局，升级保留）';
+    Lines[1] := 'workspace=' + GWorkspace;
+    Lines[2] := 'data_root=' + GDataRoot;
+    Lines[3] := 'version=v{#AppVersion}';
+    SaveStringsToUTF8File(Conf, Lines, False);
+  end
+  else
+  begin
+    ForceDirectories(GDataDir);
+    Marker := WithSlash(GDataDir) + '.db_only';
+    if not FileExists(Marker) then
+    begin
+      SetArrayLength(MLines, 1);
+      MLines[0] := '{"schema":"rustquant.db_only.v1","note":"RustQuant 统一数据目录：分片库、行情因子、新闻语料与下载文件都在本目录内"}';
+      SaveStringsToUTF8File(Marker, MLines, False);
+    end;
+    SetArrayLength(Lines, 3);
+    Lines[0] := '# RustQuant 安装配置：data_dir 是唯一数据目录（分片库 .cache\db、行情因子、新闻语料都在其中）';
+    Lines[1] := 'data_dir=' + GDataDir;
+    Lines[2] := 'version=v{#AppVersion}';
+    SaveStringsToUTF8File(Conf, Lines, False);
+  end;
+end;
+
+function GetDataDirValue(Param: String): String;
+begin
+  Result := GDataDir;
 end;
 
 function GetWorkspaceValue(Param: String): String;
@@ -236,101 +253,4 @@ end;
 function GetDataRootValue(Param: String): String;
 begin
   Result := GDataRoot;
-end;
-
-procedure InitializeWizard();
-var
-  ParamWs, ParamData: String;
-begin
-  WorkspacePage := CreateInputDirPage(wpSelectDir,
-    '选择数据工作区',
-    '请选择已有的 RustQuant 工作区目录（包含 .cache\db 与 docs 等）',
-    '安装程序不会复制或修改你的数据，只在程序目录写入 rustquant.conf 指向所选目录；' +
-    '行情数据目录（.db_only 或原始 quant_data_v2）通常位于工作区的上级目录下的 行情\quant_data_v2。',
-    False, '');
-  WorkspacePage.Add('RustQuant 工作区目录（程序目录，例如 D:\Documents\量化学习\rustquant）：');
-  WorkspacePage.Add('行情数据根目录（DB-only 目录，或含 manifest.json 与 stock 的 quant_data_v2）：');
-  ParamWs := ExpandConstant('{param:WORKSPACE|}');
-  if ParamWs <> '' then
-    GWorkspace := NormalizeWorkspace(ParamWs)
-  else
-    GWorkspace := NormalizeWorkspace(DetectWorkspace());
-  ParamData := ExpandConstant('{param:DATAROOT|}');
-  if ParamData <> '' then
-    GDataRoot := StripTrailingSlash(ParamData)
-  else
-    GDataRoot := FindDataRoot(GWorkspace);
-  WorkspacePage.Values[0] := GWorkspace;
-  WorkspacePage.Values[1] := GDataRoot;
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  W, D: String;
-begin
-  Result := True;
-  if (WorkspacePage <> nil) and (CurPageID = WorkspacePage.ID) then
-  begin
-    W := NormalizeWorkspace(WorkspacePage.Values[0]);
-    if W = '' then
-    begin
-      MsgBox('请填写 RustQuant 工作区目录。', mbError, MB_OK);
-      Result := False;
-      Exit;
-    end;
-    WorkspacePage.Values[0] := W;
-    if not IsWorkspaceDir(W) then
-    begin
-      if MsgBox('目录 "' + W + '" 不是已初始化的 RustQuant 工作区（未找到 Cargo.toml 或 .cache）。' + #13#10 +
-                '仍然继续安装？', mbConfirmation, MB_YESNO) <> IDYES then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end;
-    D := StripTrailingSlash(WorkspacePage.Values[1]);
-    if D = '' then
-      D := FindDataRoot(W);
-    if D = '' then
-    begin
-      MsgBox('请填写行情数据根目录（含 .db_only，或 manifest.json 与 stock 的 quant_data_v2）。', mbError, MB_OK);
-      Result := False;
-      Exit;
-    end;
-    D := StripTrailingSlash(D);
-    WorkspacePage.Values[1] := D;
-    if not IsDataRootDir(D) then
-    begin
-      if MsgBox('目录 "' + D + '" 中没有找到行情数据标记（.db_only，或 manifest.json + stock）。' + #13#10 +
-                '仍然继续安装？程序启动后可能提示未找到数据。', mbConfirmation, MB_YESNO) <> IDYES then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end;
-    GWorkspace := W;
-    GDataRoot := D;
-  end;
-end;
-
-procedure WriteInstallConfig();
-var
-  Path: String;
-  Lines: TArrayOfString;
-begin
-  Path := WithSlash(ExpandConstant('{app}')) + 'rustquant.conf';
-  SetArrayLength(Lines, 4);
-  Lines[0] := '# RustQuant 安装配置（安装程序生成；自动更新不会覆盖）';
-  Lines[1] := 'workspace=' + GWorkspace;
-  Lines[2] := 'data_root=' + GDataRoot;
-  Lines[3] := 'version=v{#AppVersion}';
-  { SaveStringsToUTF8File 写 UTF-8 BOM；qcore 的配置解析兼容 UTF-8 BOM，中文路径无损。 }
-  if not SaveStringsToUTF8File(Path, Lines, False) then
-    MsgBox('写入配置文件失败：' + Path + #13#10 + '请检查目录权限，或手动创建该文件。', mbError, MB_OK);
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-    WriteInstallConfig;
 end;

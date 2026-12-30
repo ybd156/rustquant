@@ -410,7 +410,15 @@ fn fetch_release() -> Result<Option<DataRelease>, String> {
 
 fn dest_dir(dest: &str, workspace: &Path) -> PathBuf {
     match dest {
-        "workspace_parent" => workspace.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| workspace.to_path_buf()),
+        // 统一数据目录模式：workspace == data_dir，行情因子/新闻语料也全部解压到该目录内；
+        // 旧版工作区布局（workspace 与 行情 平级）才回退到 workspace 的上级目录。
+        "workspace_parent" => {
+            if qcore::unified_data_dir().is_some() || qcore::is_db_only_root(workspace) {
+                workspace.to_path_buf()
+            } else {
+                workspace.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| workspace.to_path_buf())
+            }
+        }
         "data_root" => qcore::resolve_data_root(None).path,
         _ => workspace.to_path_buf(),
     }
@@ -841,6 +849,16 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!ws.parent().unwrap().join("行情/level2_factors/daily/date=20261201.parquet").exists());
         assert!(ws.join(".cache/db/daily__2026.duckdb").exists());
+    }
+
+    #[test]
+    fn unified_data_dir_keeps_parent_parts_inside_same_directory() {
+        let data = temp_workspace("unified");
+        fs::write(data.join(".db_only"), "{}").unwrap();
+        assert_eq!(dest_dir("workspace_parent", &data), data);
+        assert_eq!(dest_dir("workspace", &data), data);
+        let legacy = temp_workspace("legacy-layout");
+        assert_eq!(dest_dir("workspace_parent", &legacy), legacy.parent().unwrap().to_path_buf());
     }
 
     #[test]
