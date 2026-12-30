@@ -329,14 +329,14 @@ begin
   try
     FS := TFileStream.Create(Path, fmCreate);
     try
-      B := $FF; FS.WriteBuffer(B, 1);
-      B := $FE; FS.WriteBuffer(B, 1);
+      B := $FF; FS.WriteBuffer(@B, 1);
+      B := $FE; FS.WriteBuffer(@B, 1);
       for I := 1 to Length(S) do
       begin
         Lo := Ord(S[I]) and $FF;
         Hi := (Ord(S[I]) shr 8) and $FF;
-        FS.WriteBuffer(Lo, 1);
-        FS.WriteBuffer(Hi, 1);
+        FS.WriteBuffer(@Lo, 1);
+        FS.WriteBuffer(@Hi, 1);
       end;
     finally
       FS.Free;
