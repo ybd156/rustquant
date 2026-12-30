@@ -1,4 +1,4 @@
-; RustQuant Windows 安装包（Inno Setup 6）
+﻿; RustQuant Windows 安装包（Inno Setup 6）
 ; 构建：ISCC.exe /DAppVersion=0.1.138 installer\rustquant.iss
 ; 产物：dist\RustQuant-Setup-v0.1.138.exe
 #ifndef AppVersion
