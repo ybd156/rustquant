@@ -19,6 +19,8 @@ PR 与 `workflow_dispatch` 只跑构建/测试，不发版。仓库公开，桌�
 
 设置页「软件更新」卡片：当前版本 pill、状态/进度条、错误信息、「检查更新」「立即更新并重启」按钮。
 
+> 通过安装包装到 `%LOCALAPPDATA%\Programs\RustQuant` 的版本同样使用上述更新流程：替换同目录的 `rustquant-desktop.exe`，保留 `rustquant.conf`、快捷方式与数据工作区。安装包本身见 `docs/installer.md`。
+
 ## 环境变量
 
 | 变量 | 作用 |

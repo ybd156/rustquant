@@ -1,0 +1,95 @@
+name: Installer Test
+
+on:
+  push:
+    branches: [feat/installer]
+  workflow_dispatch:
+
+jobs:
+  installer:
+    name: Build & smoke-test installer (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare fake workspace and DB-only data root
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $ws = Join-Path $env:RUNNER_TEMP 'rq_ws\rustquant'
+          $dr = Join-Path $env:RUNNER_TEMP 'rq_ws\行情\quant_data_v2'
+          New-Item -ItemType Directory -Force "$ws\.cache", $dr | Out-Null
+          Set-Content "$ws\Cargo.toml" '[workspace]'
+          Set-Content "$dr\.db_only" '{"schema":"rustquant.db_only.v1"}'
+          "RQ_WS=$ws" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RQ_DR=$dr" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Download v0.1.137 binaries for packaging test
+        shell: pwsh
+        run: |
+          $u = 'https://github.com/ybd156/rustquant/releases/download/v0.1.137'
+          foreach ($a in 'rustquant-desktop.exe', 'rustquant.exe', 'qupstream.exe', 'duckdb.dll') {
+            Invoke-WebRequest "$u/$a" -OutFile "dist\$a"
+          }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          "ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $iscc /? | Select-Object -First 2
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "/DAppVersion=0.1.138" "installer\rustquant.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist\RustQuant-Setup-*.exe | Select-Object Name, Length
+
+      - name: Silent install test
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\RustQuant-Setup-*.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/WORKSPACE=$env:RQ_WS", "/DATAROOT=$env:RQ_DR" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\RustQuant'
+          Get-ChildItem $app | Select-Object Name, Length
+          Write-Host '--- rustquant.conf ---'
+          Get-Content "$app\rustquant.conf"
+          foreach ($f in 'rustquant-desktop.exe', 'rustquant.exe', 'qupstream.exe', 'duckdb.dll', 'rustquant.ico', 'rustquant.conf') {
+            if (!(Test-Path "$app\$f")) { throw "missing installed file: $f" }
+          }
+          $conf = Get-Content "$app\rustquant.conf" -Raw
+          if ($conf -notmatch [regex]::Escape("workspace=$env:RQ_WS")) { throw 'workspace line mismatch in rustquant.conf' }
+          if ($conf -notmatch [regex]::Escape("data_root=$env:RQ_DR")) { throw 'data_root line mismatch in rustquant.conf' }
+          Write-Host '--- shortcuts ---'
+          Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -Filter '*RustQuant*' | Select-Object FullName
+          Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter '*RustQuant*' | Select-Object FullName
+          Write-Host '--- registry ---'
+          Get-ItemProperty 'HKCU:\Software\RustQuant' | Format-List
+
+      - name: Silent uninstall test
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\RustQuant'
+          $un = Get-ChildItem $app -Filter 'unins*.exe' | Select-Object -First 1
+          if (-not $un) { throw 'uninstaller not found' }
+          Start-Process -FilePath $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          Start-Sleep -Seconds 3
+          Write-Host "app dir exists: $(Test-Path $app)"
+          if (Test-Path "$app\rustquant-desktop.exe") { throw 'exe still present after uninstall' }
+          if (Test-Path "$app\rustquant.conf") { throw 'conf still present after uninstall' }
+          if (Test-Path 'HKCU:\Software\RustQuant') { Write-Host 'WARN: registry key remains'; Get-ItemProperty 'HKCU:\Software\RustQuant' }
+          if (!(Test-Path $env:RQ_WS)) { throw 'uninstall removed workspace!' }
+          if (!(Test-Path "$env:RQ_DR\.db_only")) { throw 'uninstall removed data root!' }
+          Write-Host 'UNINSTALL OK'
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test
+          path: dist/RustQuant-Setup-*.exe
+          if-no-files-found: error

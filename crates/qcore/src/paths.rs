@@ -17,6 +17,84 @@ pub const DATA_ROOT_CANDIDATES: &[&str] = &["行情/quant_data_v2", "quant_data_
 /// 其中 `raw_version` 可选（与分片库 `sync_state` 首段一致）。
 pub const DB_ONLY_MARKER: &str = ".db_only";
 
+/// 安装器写入的程序目录配置文件：`<exe目录>/rustquant.conf`。
+///
+/// 安装包把桌面端装到独立目录后，程序目录向上不再能找到开发工作区，
+/// 因此由安装器在 exe 旁写入：
+/// ```text
+/// workspace=D:\Documents\量化学习\rustquant
+/// data_root=D:\Documents\量化学习\行情\quant_data_v2
+/// ```
+/// 用于定位 `.cache/db`、`docs/`、输出目录与 DB-only 行情根目录。
+/// 环境变量 `RUSTQUANT_CONFIG` 可指定其它配置文件（测试/多环境用）。
+pub const INSTALL_CONFIG_FILE: &str = "rustquant.conf";
+
+/// 读取程序目录安装配置的原始文本（兼容 UTF-8（含 BOM）与 UTF-16 LE/BE）。
+pub fn install_config_text() -> Option<String> {
+    let path = if let Some(p) = std::env::var_os("RUSTQUANT_CONFIG") {
+        if p.is_empty() { None } else { Some(PathBuf::from(p)) }
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join(INSTALL_CONFIG_FILE)))
+    }?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(decode_config_bytes(&bytes))
+}
+
+fn decode_config_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 解析安装配置（纯函数）：`key=value` 行，忽略空行、`#`/`;` 注释、`[section]`；
+/// 键名大小写不敏感；值去除首尾空白与成对引号；空值视为未配置。
+pub fn parse_install_config(text: &str, key: &str) -> Option<String> {
+    let want = key.trim();
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if !k.trim().eq_ignore_ascii_case(want) {
+            continue;
+        }
+        let v = v.trim();
+        let v = if v.len() >= 2
+            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+        {
+            &v[1..v.len() - 1]
+        } else {
+            v
+        };
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// 读取安装配置中的一个键（优先 `RUSTQUANT_CONFIG`，否则 exe 旁的 `rustquant.conf`）。
+pub fn install_config_value(key: &str) -> Option<String> {
+    parse_install_config(&install_config_text()?, key)
+}
+
 /// 数据根下的 DB-only 标记文件路径。
 pub fn db_only_marker_path(p: &Path) -> PathBuf {
     p.join(DB_ONLY_MARKER)
@@ -143,6 +221,37 @@ pub fn resolve_data_root(explicit: Option<&str>) -> DataRootResolution {
             };
         }
     }
+    // 安装器配置：先读显式 data_root；没有则用配置的 workspace 推导相邻行情目录。
+    if let Some(p) = install_config_value("data_root") {
+        let p = normalize_path(Path::new(&p));
+        searched.push(format!("安装配置 data_root {}", p.display()));
+        if is_data_root(&p) {
+            return DataRootResolution {
+                path: p,
+                found: true,
+                source: "安装配置".into(),
+                searched,
+            };
+        }
+    }
+    if let Some(ws) = install_config_value("workspace") {
+        let ws = normalize_path(Path::new(&ws));
+        let mut cands = vec![ws.join("行情").join("quant_data_v2"), ws.join("quant_data_v2")];
+        if let Some(parent) = ws.parent() {
+            cands.push(parent.join("行情").join("quant_data_v2"));
+            cands.push(parent.join("quant_data_v2"));
+        }
+        for c in cands {
+            if is_data_root(&c) {
+                return DataRootResolution {
+                    path: c,
+                    found: true,
+                    source: "安装配置(workspace)".into(),
+                    searched,
+                };
+            }
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let cwd = normalize_path(&cwd);
         searched.push(format!("工作目录 {}", cwd.display()));
@@ -195,6 +304,20 @@ pub fn find_workspace_up(start: &Path, max_up: usize) -> Option<PathBuf> {
 
 /// 定位 rustquant 工作区根目录：工作目录向上 → 程序目录向上 → 数据目录旁的 `rustquant/`。
 pub fn workspace_root() -> Option<PathBuf> {
+    if let Some(env) = std::env::var_os("RUSTQUANT_WORKSPACE") {
+        if !env.is_empty() {
+            let p = normalize_path(Path::new(&env));
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(ws) = install_config_value("workspace") {
+        let p = normalize_path(Path::new(&ws));
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         if let Some(p) = find_workspace_up(&cwd, 5) {
             return Some(p);
@@ -366,5 +489,40 @@ mod tests {
             normalize_path(&ws)
         );
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn parse_install_config_handles_bom_sections_comments_and_quotes() {
+        let text = "\u{feff}[Install]\r\n# 安装器写入\r\nworkspace = D:\\Documents\\量化学习\\rustquant \r\n\
+                    ; 注释\r\ndata_root=\"D:\\Documents\\量化学习\\行情\\quant_data_v2\"\r\n\
+                    version=v0.1.138\r\nempty=\r\n";
+        assert_eq!(
+            parse_install_config(text, "workspace").as_deref(),
+            Some("D:\\Documents\\量化学习\\rustquant")
+        );
+        assert_eq!(
+            parse_install_config(text, "DATA_ROOT").as_deref(),
+            Some("D:\\Documents\\量化学习\\行情\\quant_data_v2")
+        );
+        assert_eq!(parse_install_config(text, "version").as_deref(), Some("v0.1.138"));
+        assert_eq!(parse_install_config(text, "empty"), None);
+        assert_eq!(parse_install_config(text, "missing"), None);
+    }
+
+    #[test]
+    fn decode_config_bytes_supports_utf8_bom_and_utf16le() {
+        let s = "workspace=C:\\量化\\rustquant\n";
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(s.as_bytes());
+        assert_eq!(decode_config_bytes(&utf8), s);
+        let mut le = vec![0xFF, 0xFE];
+        for u in s.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_config_bytes(&le), s);
+        assert_eq!(
+            parse_install_config(&decode_config_bytes(&le), "workspace").as_deref(),
+            Some("C:\\量化\\rustquant")
+        );
     }
 }

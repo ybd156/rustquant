@@ -68,6 +68,7 @@
 ## 3. 构建与发布（仅 GitHub CI）
 
 - **只通过 GitHub Actions 编译**（`.github/workflows/ci.yml`，`windows-latest`）：`cargo build --release --workspace` → `cargo test --release --workspace` → 上传 artifact `rustquant-windows-x64`（`rustquant.exe`、`rustquant-desktop.exe`、`qupstream.exe`、`duckdb.dll`；`qupstream.exe` 即上述扩展数据采集 CLI `qupstream ext` 与上游同步/只读查询工具，需与同目录 `duckdb.dll` 一起使用）。本机不执行 cargo/rustc 编译（t87 起允许本机 WSL 原生工具链 cargo 编译/测试用于开发验证；发布产物仍只来自 GitHub CI）。
+- **Windows 安装包**：CI 构建通过后用 Inno Setup 生成 `RustQuant-Setup-v0.1.<run_number>.exe`，随 Release 发布。安装到当前用户 `%LOCALAPPDATA%\Programs\RustQuant`（无需管理员权限），创建开始菜单/桌面快捷方式与卸载项；安装向导选择已有的「数据工作区」与「行情数据根目录」，写入程序目录 `rustquant.conf`（`workspace=` / `data_root=`），桌面端与命令行启动时优先读取它，不复制数据；详见 `docs/installer.md`。
 - 更新本机程序：CI 绿灯后下载 artifact，解压到 `bin/` 替换同名文件。
 - **桌面端自动更新（GitHub Releases，有新删旧）**：`main` 上 CI 构建/测试通过后，`release` job 自动发布 `v0.1.<run_number>`（资产含 `rustquant-desktop.exe`、`rustquant.exe`、`qupstream.exe`、`duckdb.dll`），发布成功后删除除本次外的全部旧 Release 与 tag。桌面端启动时后台查询 GitHub 最新 Release，发现 tag 比自身构建版本新就下载 `rustquant-desktop.exe`（有 SHA-256 时校验）→ 重命名当前程序为 `.old-<pid>` → 写入新程序 → 以原参数重启 → 退出旧进程；下次启动自动清理 `.old-*`。设置页「软件更新」卡片显示当前版本、检查状态与下载进度，可手动「检查更新 / 立即更新并重启」。环境变量 `RUSTQUANT_UPDATE_CHECK=0` 跳过启动检查，`RUSTQUANT_UPDATE_AUTO=0` 只提示不自动安装。详见 `docs/auto-update.md`。
 - 上游自动同步（每周）：`upstream-sync-ths.yml` 更新 `crates/qths/UPSTREAM.json`（luffy953/ths-trade 最新 commit、jyApiZx/thsapi 最新 release 与资产 URL/sha256），不把二进制提交进 git。

@@ -1,0 +1,23 @@
+RustQuant 量化研究平台
+========================
+
+本安装包安装桌面端与命令行工具（rustquant-desktop.exe、rustquant.exe、qupstream.exe、duckdb.dll）。
+安装包不包含行情数据；安装时选择的「数据工作区」与「行情数据根目录」会写入程序目录的 rustquant.conf，
+桌面端与命令行启动时优先读取它。
+
+数据目录说明
+------------
+- 工作区目录：通常是 rustquant 目录（含 .cache\db 分片库、docs、backtest_results 等）。
+- 行情数据根目录：DB-only 模式为仅保留 .db_only 标记与分片库对应的数据目录；
+  传统模式为包含 manifest.json 与 stock\ 的 quant_data_v2 目录。
+- 默认数据位置示例：D:\Documents\量化学习\rustquant 与 D:\Documents\量化学习\行情\quant_data_v2。
+
+卸载
+----
+在 Windows「设置 → 应用 → 已安装的应用」中找到 RustQuant 量化研究平台并卸载，
+或使用开始菜单中的「卸载 RustQuant 量化研究平台」。卸载不会删除你的数据工作区。
+
+自动更新
+--------
+桌面端启动后自动检查 GitHub 最新 Release；发现新版本会下载替换程序并重启。
+设置页「软件更新」可手动检查或立即更新。

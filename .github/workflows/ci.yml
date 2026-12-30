@@ -62,6 +62,37 @@ jobs:
             target/release/duckdb.dll
           if-no-files-found: error
 
+      - name: Stage installer inputs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rustquant-desktop.exe, target/release/rustquant.exe, target/release/qupstream.exe, target/release/duckdb.dll dist -Force
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          "ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $iscc /? | Select-Object -First 1
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $ver = $env:RUSTQUANT_BUILD_TAG.TrimStart('v')
+          & $env:ISCC "/DAppVersion=$ver" "installer\rustquant.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist\RustQuant-Setup-*.exe | Select-Object Name, Length
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustquant-windows-installer
+          path: dist/RustQuant-Setup-*.exe
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release (replace old)
     needs: build
@@ -76,6 +107,12 @@ jobs:
           name: rustquant-windows-x64
           path: dist
 
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: rustquant-windows-installer
+          path: dist
+
       - name: Create release and delete old releases
         shell: bash
         env:
@@ -86,6 +123,7 @@ jobs:
           ls -la dist
           # 先发布新版本（桌面端 updater 下载的资产名固定为 rustquant-desktop.exe）。
           gh release create "$TAG" \
+            dist/RustQuant-Setup-*.exe \
             dist/rustquant-desktop.exe \
             dist/rustquant.exe \
             dist/qupstream.exe \
@@ -93,7 +131,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "RustQuant $TAG" \
-            --notes "自动构建发布 $TAG（提交 $GITHUB_SHA）。桌面端启动后会自动检查、下载并替换到本版本；旧的 Release 与 tag 已随本次发布清理。"
+            --notes "自动构建发布 $TAG（提交 $GITHUB_SHA）。Windows 用户下载并运行 RustQuant-Setup-$TAG.exe 安装；已安装桌面端启动后会自动检查、下载并替换到本版本；旧的 Release 与 tag 已随本次发布清理。"
           # 有新删旧：删除除本次以外的全部历史 Release（--cleanup-tag 同时删远端 tag）。
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | while read -r old; do
             [ -n "$old" ] || continue
