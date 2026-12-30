@@ -24,9 +24,10 @@ PR 与 `workflow_dispatch` 只跑构建/测试，不发版。仓库公开，桌�
 
 ## 数据 Release（单独存放，只保留最新）
 
-- 数据不进 git 仓库，也不与程序安装包混在同一个 Release：`scripts/publish_data_release.py` 把工作区 `.cache/db`（DuckDB 分片库）与 `行情/level2_factors`、`行情/A股财经新闻语料库` 打成若干 **分卷 zip**（每卷 < 2 GiB，manifest 记录 SHA-256），上传到固定 tag **`data-latest`** 的 Release（标记为 prerelease，不会被 `/releases/latest` 当作程序最新版）。
-- 每次发布重建 `data-latest`，并删除其它 `data-*` Release，只保留最新一份数据；CI 的程序 Release 清理循环也会跳过 `data-*`。
-- 桌面端启动时（`RUSTQUANT_DATA_CHECK=0` 可跳过）后台查询 `data-latest` 的 `rustquant-data-manifest.json`；设置页「数据更新」卡片显示本地数据版本与可用更新，点击「下载并更新数据」后按分卷下载、校验 SHA-256、用系统 `tar.exe -xf` 解压到工作区/工作区上级/数据根，最后写入 `.cache/db/.data_release_version` 与 `.db_only` 标记。环境变量 `RUSTQUANT_DATA_API_URL` 可覆盖 API 地址用于本地 mock 测试。
+- 数据不进 git 仓库，也不与程序安装包混在同一个 Release：`scripts/publish_data_release.py` 把工作区 `.cache/db`（DuckDB 分片库）与 `行情/level2_factors`、`行情/A股财经新闻语料库` 按「数据集/周期」分组（如 `db/stock_1m/2026-12`、`db/daily/2026`、`parent/level2_factors/daily/202609`），每组打成一个 **内容寻址分卷 zip**（`rustquant-data-<组>-<内容摘要>.zip`，每卷 < 2 GiB；manifest `rustquant.data_release.v2` 记录组、SHA-256、组内容摘要与归档内文件列表），上传到固定 tag **`data-latest`** 的 Release（标记为 prerelease，不会被 `/releases/latest` 当作程序最新版）。
+- **增量发布**：脚本先读取 `data-latest` 现有 manifest，按 `group + content_sha` 复用未变化分卷（不重新打包、不重新上传），只上传本次新增/变化的分卷，最后更新 manifest 并删除新 manifest 已不再引用的旧分卷资产；因此日常新增一个交易日通常只上传当天的分钟/日线/新闻/Level2 等少量分卷，不会重传全部数据。`--previous-manifest` 可指定旧 manifest 做离线对比，`--dry-run` 只统计分组。
+- 每次发布仍只保留最新一份数据：清理 `data-latest` 中未引用的旧资产，并删除其它 `data-*` Release；CI 的程序 Release 清理循环也会跳过 `data-*`。
+- 桌面端启动时（`RUSTQUANT_DATA_CHECK=0` 可跳过）后台查询 `data-latest` 的 `rustquant-data-manifest.json`，与本地上次安装的 `.cache/db/.data_release_manifest.json` 对比：同名分卷（内容未变）且本地文件齐全则跳过，只下载新增/变化/文件缺失的分卷；设置页「数据更新」卡片显示本地数据版本、变化分卷数与需下载大小。点击「下载并更新数据」后只下载变化分卷、校验 SHA-256、用系统 `tar.exe -xf` 解压到工作区/工作区上级/数据根，并清理新 manifest 中已下线的旧文件，最后写入 `.cache/db/.data_release_manifest.json`、`.cache/db/.data_release_version` 与 `.db_only` 标记。环境变量 `RUSTQUANT_DATA_API_URL` 可覆盖 API 地址用于本地 mock 测试。
 
 ## 环境变量
 

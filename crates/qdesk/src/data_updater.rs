@@ -1,11 +1,13 @@
-//! 数据包下载与更新：从 GitHub 单独的 `data-latest` Release 下载分卷 zip 并解压到本地工作区。
+//! 数据包下载与更新：从 GitHub 单独的 `data-latest` Release 增量下载有变化的分卷并解压到本地工作区。
 //!
 //! 数据 Release 只保留最新一份（由 `scripts/publish_data_release.py` 发布/清理），资产包括
-//! `rustquant-data-manifest.json` 与若干 `rustquant-data-<version>-NNN.zip` 分卷（每个 <2GiB）。
-//! 程序只读取 manifest，按分卷下载、校验 SHA-256、调用系统 tar 解压到工作区/工作区上级/数据根目录，
-//! 全部完成后写入 `.cache/db/.data_release_version` 与数据根 `.db_only` 标记。
+//! `rustquant-data-manifest.json` 与若干按「数据集/周期」内容寻址的 `rustquant-data-<组>-<摘要>.zip`
+//! 分卷（每个 <2GiB）。程序对比本地已安装 manifest 与远端 manifest，只下载新增/变化/缺文件的分卷，
+//! 校验 SHA-256 后解压，并删除已下线的旧文件；全部完成后写入 `.cache/db/.data_release_manifest.json`、
+//! `.cache/db/.data_release_version` 与数据根 `.db_only` 标记。
 //! 环境变量：`RUSTQUANT_DATA_CHECK=0` 跳过启动检查；`RUSTQUANT_DATA_API_URL` 覆盖 Release API 地址（测试用）。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +37,12 @@ pub struct DataPart {
     pub sha256: String,
     /// `workspace` | `workspace_parent` | `data_root`
     pub dest: String,
+    /// 逻辑分组键（如 `db/stock_1m/2026-12`），v1 manifest 为空。
+    pub group: String,
+    /// 组内容摘要（决定分卷名），v1 manifest 为空。
+    pub content_sha: String,
+    /// 该分卷包含的归档内相对路径（相对 dest 根），用于检查本地文件是否齐全和清理旧文件。
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +50,8 @@ pub struct DataRelease {
     pub version: String,
     pub raw_version: Option<String>,
     pub parts: Vec<DataPart>,
+    /// 原始 manifest 文本，安装成功后原样保存为本地 manifest。
+    pub manifest_json: String,
 }
 
 impl DataRelease {
@@ -56,7 +66,7 @@ enum Phase {
     Checking,
     NoRelease,
     UpToDate { version: String },
-    Available { version: String, parts: usize, total: u64 },
+    Available { version: String, parts: usize, changed: usize, total: u64, remove: usize },
     Downloading { version: String, part: usize, parts: usize, got: u64, part_total: u64 },
     Extracting { version: String, part: usize, parts: usize },
     Done { version: String },
@@ -111,6 +121,52 @@ fn local_version() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn local_manifest_path() -> PathBuf {
+    db_dir().join(".data_release_manifest.json")
+}
+
+/// 读取本地已安装的 manifest；不存在或解析失败时视为没有本地记录（首次安装/全量修复）。
+fn load_local_manifest() -> Option<DataRelease> {
+    let text = fs::read_to_string(local_manifest_path()).ok()?;
+    parse_manifest(&text, &|_| Some(String::new())).ok()
+}
+
+fn persist_local_state(rel: &DataRelease) -> Result<(), String> {
+    let db = db_dir();
+    fs::create_dir_all(&db).map_err(|e| format!("创建工作区库目录失败：{e}"))?;
+    fs::write(version_file(), format!("{}\n", rel.version)).map_err(|e| format!("写入数据版本失败：{e}"))?;
+    fs::write(local_manifest_path(), &rel.manifest_json)
+        .map_err(|e| format!("写入本地数据 manifest 失败：{e}"))?;
+    Ok(())
+}
+
+/// 归档内相对路径必须是安全的普通相对路径（禁止绝对路径、`..`、反斜杠、盘符）。
+fn safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains(':')
+        && rel.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UpdatePlan {
+    /// 需要下载的远端分卷下标（新增、内容变化或本地文件缺失）。
+    download: Vec<usize>,
+    /// 需要清理的本地旧文件 (dest, 相对路径)。
+    remove_files: Vec<(String, String)>,
+}
+
+impl UpdatePlan {
+    fn is_empty(&self) -> bool {
+        self.download.is_empty() && self.remove_files.is_empty()
+    }
+
+    fn download_bytes(&self, rel: &DataRelease) -> u64 {
+        self.download.iter().map(|&i| rel.parts[i].size).sum()
+    }
+}
+
 /// 启动时调用：若开启检查则后台查询 data-latest 是否有更新（不自动下载，由用户点击）。
 pub fn init(ctx: &egui::Context) {
     if let Ok(mut s) = state().lock() {
@@ -140,15 +196,26 @@ fn spawn_check(ctx: egui::Context) {
     thread::spawn(move || match fetch_release() {
         Ok(None) => set_phase(&ctx, Phase::NoRelease),
         Ok(Some(rel)) => {
-            let local = local_version();
-            if local.as_deref() == Some(rel.version.as_str()) {
+            let workspace = workspace_dir();
+            let local = load_local_manifest();
+            let plan = plan_update(local.as_ref(), &rel, &workspace);
+            if plan.is_empty() {
+                // 分卷与文件都没有变化（或仅 manifest 版本号更新）：登记为最新，不重新下载。
+                if local_version().as_deref() != Some(rel.version.as_str()) {
+                    if let Err(e) = persist_local_state(&rel) {
+                        set_phase(&ctx, Phase::Error { msg: format!("保存数据版本失败：{e}") });
+                        return;
+                    }
+                }
                 set_phase(&ctx, Phase::UpToDate { version: rel.version.clone() });
                 return;
             }
             let phase = Phase::Available {
                 version: rel.version.clone(),
                 parts: rel.parts.len(),
-                total: rel.total_size(),
+                changed: plan.download.len(),
+                total: plan.download_bytes(&rel),
+                remove: plan.remove_files.len(),
             };
             if let Ok(mut s) = state().lock() {
                 s.available = Some(rel);
@@ -173,7 +240,7 @@ fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
 fn parse_manifest(text: &str, asset_url: &dyn Fn(&str) -> Option<String>) -> Result<DataRelease, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("manifest 不是有效 JSON：{e}"))?;
     let schema = v.get("schema").and_then(|x| x.as_str()).unwrap_or("");
-    if schema != "rustquant.data_release.v1" {
+    if schema != "rustquant.data_release.v1" && schema != "rustquant.data_release.v2" {
         return Err(format!("不支持的 manifest schema：{schema}"));
     }
     let version = v
@@ -212,9 +279,95 @@ fn parse_manifest(text: &str, asset_url: &dyn Fn(&str) -> Option<String>) -> Res
         if !matches!(dest.as_str(), "workspace" | "workspace_parent" | "data_root") {
             return Err(format!("manifest 分卷 {name} 的 dest 不支持：{dest}"));
         }
-        parts.push(DataPart { name, url, size, sha256, dest });
+        let group = p.get("group").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let content_sha = p
+            .get("content_sha")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut files = Vec::new();
+        if let Some(arr) = p.get("files").and_then(|x| x.as_array()) {
+            for f in arr {
+                let rel = f.as_str().unwrap_or("").to_string();
+                if !safe_rel_path(&rel) {
+                    return Err(format!("manifest 分卷 {name} 含非法文件路径：{rel}"));
+                }
+                files.push(rel);
+            }
+        }
+        if schema == "rustquant.data_release.v2" && files.is_empty() {
+            return Err(format!("manifest 分卷 {name} 缺少 files 列表"));
+        }
+        parts.push(DataPart { name, url, size, sha256, dest, group, content_sha, files });
     }
-    Ok(DataRelease { version, raw_version, parts })
+    Ok(DataRelease { version, raw_version, parts, manifest_json: text.to_string() })
+}
+
+fn part_files_exist(part: &DataPart, workspace: &Path) -> bool {
+    if part.files.is_empty() {
+        return false;
+    }
+    let base = dest_dir(&part.dest, workspace);
+    part.files.iter().all(|f| safe_rel_path(f) && base.join(f).is_file())
+}
+
+/// 计算增量更新计划（纯函数，便于单测）：
+/// - 分卷名内容寻址：本地 manifest 已有同名分卷且文件齐全 → 跳过下载；
+/// - 新组、内容变化（名字/摘要不同）或本地文件缺失 → 只下载这些分卷；
+/// - 本地 manifest 有、远端 manifest 不再包含的文件 → 解压完成后清理。
+fn plan_update(local: Option<&DataRelease>, remote: &DataRelease, workspace: &Path) -> UpdatePlan {
+    let mut plan = UpdatePlan::default();
+    let Some(local) = local else {
+        plan.download = (0..remote.parts.len()).collect();
+        return plan;
+    };
+    let local_by_name: HashMap<&str, &DataPart> =
+        local.parts.iter().map(|p| (p.name.as_str(), p)).collect();
+    for (idx, part) in remote.parts.iter().enumerate() {
+        let reusable = local_by_name
+            .get(part.name.as_str())
+            .map(|old| {
+                old.dest == part.dest
+                    && old.sha256.eq_ignore_ascii_case(&part.sha256)
+                    && part_files_exist(old, workspace)
+            })
+            .unwrap_or(false);
+        if !reusable {
+            plan.download.push(idx);
+        }
+    }
+    let remote_files: HashSet<(&str, &str)> = remote
+        .parts
+        .iter()
+        .flat_map(|p| p.files.iter().map(move |f| (p.dest.as_str(), f.as_str())))
+        .collect();
+    for p in &local.parts {
+        for f in &p.files {
+            if safe_rel_path(f) && !remote_files.contains(&(p.dest.as_str(), f.as_str())) {
+                plan.remove_files.push((p.dest.clone(), f.clone()));
+            }
+        }
+    }
+    plan.remove_files.sort();
+    plan.remove_files.dedup();
+    plan
+}
+
+/// 解压全部变化分卷后，删除已下线的旧文件（仅限 dest 根目录内的安全相对路径）。
+fn remove_obsolete_files(plan: &UpdatePlan, workspace: &Path) -> Result<usize, String> {
+    let mut removed = 0usize;
+    for (dest, arc) in &plan.remove_files {
+        if !safe_rel_path(arc) {
+            continue;
+        }
+        let path = dest_dir(dest, workspace).join(arc);
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|e| format!("清理旧数据文件 {arc} 失败：{e}"))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn fetch_release() -> Result<Option<DataRelease>, String> {
@@ -263,7 +416,14 @@ fn dest_dir(dest: &str, workspace: &Path) -> PathBuf {
     }
 }
 
-fn download_part(ctx: &egui::Context, rel: &DataRelease, idx: usize, tmp_dir: &Path) -> Result<PathBuf, String> {
+fn download_part(
+    ctx: &egui::Context,
+    rel: &DataRelease,
+    idx: usize,
+    display_part: usize,
+    display_parts: usize,
+    tmp_dir: &Path,
+) -> Result<PathBuf, String> {
     let part = &rel.parts[idx];
     let path = tmp_dir.join(&part.name);
     let _ = fs::remove_file(&path);
@@ -292,8 +452,8 @@ fn download_part(ctx: &egui::Context, rel: &DataRelease, idx: usize, tmp_dir: &P
         if let Ok(mut s) = state().lock() {
             s.phase = Phase::Downloading {
                 version: rel.version.clone(),
-                part: idx + 1,
-                parts: rel.parts.len(),
+                part: display_part,
+                parts: display_parts,
                 got,
                 part_total: total,
             };
@@ -345,36 +505,51 @@ fn install_worker(ctx: egui::Context, rel: DataRelease) {
     let workspace = workspace_dir();
     let tmp_dir = db_dir().parent().unwrap_or(&workspace).join("data-download");
     let result = (|| -> Result<(), String> {
+        let local = load_local_manifest();
+        let plan = plan_update(local.as_ref(), &rel, &workspace);
+        let total_changed = plan.download.len();
         fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-        for idx in 0..rel.parts.len() {
-            set_phase(
-                &ctx,
-                Phase::Downloading {
-                    version: rel.version.clone(),
-                    part: idx + 1,
-                    parts: rel.parts.len(),
-                    got: 0,
-                    part_total: rel.parts[idx].size,
-                },
-            );
-            let path = download_part(&ctx, &rel, idx, &tmp_dir)?;
+        if total_changed == 0 {
             set_phase(
                 &ctx,
                 Phase::Extracting {
                     version: rel.version.clone(),
-                    part: idx + 1,
-                    parts: rel.parts.len(),
+                    part: 0,
+                    parts: 0,
                 },
             );
-            let dest = dest_dir(&rel.parts[idx].dest, &workspace);
+        }
+        for (pos, &idx) in plan.download.iter().enumerate() {
+            let part = &rel.parts[idx];
+            set_phase(
+                &ctx,
+                Phase::Downloading {
+                    version: rel.version.clone(),
+                    part: pos + 1,
+                    parts: total_changed,
+                    got: 0,
+                    part_total: part.size,
+                },
+            );
+            let path = download_part(&ctx, &rel, idx, pos + 1, total_changed, &tmp_dir)?;
+            set_phase(
+                &ctx,
+                Phase::Extracting {
+                    version: rel.version.clone(),
+                    part: pos + 1,
+                    parts: total_changed,
+                },
+            );
+            let dest = dest_dir(&part.dest, &workspace);
             extract_zip(&path, &dest)?;
             let _ = fs::remove_file(&path);
         }
         let _ = fs::remove_dir(&tmp_dir);
-        // 写入版本标记与 DB-only 数据根标记
+        // 清理新 manifest 中已不存在的旧文件，再写入本地 manifest/版本标记与 DB-only 数据根标记
+        let _removed = remove_obsolete_files(&plan, &workspace)?;
         let db = db_dir();
         fs::create_dir_all(&db).map_err(|e| format!("创建工作区库目录失败：{e}"))?;
-        fs::write(version_file(), format!("{}\n", rel.version)).map_err(|e| format!("写入数据版本失败：{e}"))?;
+        persist_local_state(&rel)?;
         let root = qcore::resolve_data_root(None).path;
         fs::create_dir_all(&root).map_err(|e| format!("创建数据根目录失败：{e}"))?;
         let marker = qcore::db_only_marker_path(&root);
@@ -401,12 +576,23 @@ fn install_now(ctx: &egui::Context) {
             return;
         }
         let Some(rel) = s.available.clone() else { return };
-        s.phase = Phase::Downloading {
-            version: rel.version.clone(),
-            part: 1,
-            parts: rel.parts.len(),
-            got: 0,
-            part_total: rel.parts.first().map(|p| p.size).unwrap_or(0),
+        let workspace = workspace_dir();
+        let local = load_local_manifest();
+        let plan = plan_update(local.as_ref(), &rel, &workspace);
+        s.phase = if plan.download.is_empty() {
+            Phase::Extracting {
+                version: rel.version.clone(),
+                part: 0,
+                parts: 0,
+            }
+        } else {
+            Phase::Downloading {
+                version: rel.version.clone(),
+                part: 1,
+                parts: plan.download.len(),
+                got: 0,
+                part_total: plan.download.first().map(|&i| rel.parts[i].size).unwrap_or(0),
+            }
         };
         rel
     };
@@ -421,26 +607,39 @@ fn phase_text(phase: &Phase) -> (String, egui::Color32) {
         Phase::Checking => ("正在检查数据 Release（data-latest）…".into(), FAINT),
         Phase::NoRelease => ("GitHub 上暂无数据 Release（data-latest）".into(), FAINT),
         Phase::UpToDate { version } => (format!("本地数据已是最新（{version}）"), ACCENT),
-        Phase::Available { version, parts, total } => (
-            format!(
-                "发现数据 {}：{} 个分卷，共 {:.1} GB，点击下载并解压",
-                version,
-                parts,
-                *total as f64 / 1_073_741_824.0
-            ),
-            ACCENT,
-        ),
+        Phase::Available { version, parts, changed, total, remove } => {
+            let mut msg = if *changed > 0 {
+                format!(
+                    "发现数据 {}：共 {} 个分卷，其中 {} 个有变化，只需下载 {:.2} GB",
+                    version,
+                    parts,
+                    changed,
+                    *total as f64 / 1_073_741_824.0
+                )
+            } else {
+                format!("发现数据 {}：{} 个分卷均无变化", version, parts)
+            };
+            if *remove > 0 {
+                msg.push_str(&format!("；将清理 {} 个旧文件", remove));
+            }
+            msg.push_str("，点击下载并解压");
+            (msg, ACCENT)
+        }
         Phase::Downloading { version, part, parts, got, part_total } => (
             format!(
-                "正在下载数据 {version}：分卷 {part}/{parts}（{:.1}/{:.1} MB）",
+                "正在下载数据 {version}：变化分卷 {part}/{parts}（{:.1}/{:.1} MB）",
                 *got as f64 / 1_048_576.0,
                 *part_total as f64 / 1_048_576.0
             ),
             ACCENT,
         ),
-        Phase::Extracting { version, part, parts } => {
-            (format!("正在解压数据 {version}：分卷 {part}/{parts}…"), ACCENT)
+        Phase::Extracting { version, part, parts } if *parts == 0 => {
+            (format!("正在应用数据 {version} 的清理与元数据…"), ACCENT)
         }
+        Phase::Extracting { version, part, parts } => (
+            format!("正在解压数据 {version}：分卷 {part}/{parts}…"),
+            ACCENT,
+        ),
         Phase::Done { version } => (format!("数据已更新到 {version}，重启或刷新页面后生效"), ACCENT),
         Phase::Error { msg } => (msg.clone(), UP),
     }
@@ -485,7 +684,7 @@ pub fn settings_card(ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!(
-                "数据来自单独的数据 Release（{DATA_TAG}），只保留最新一份；分卷 zip 下载并校验 SHA-256 后解压到工作区。"
+                "数据来自单独的数据 Release（{DATA_TAG}），只保留最新一份；按分卷增量更新，只下载有变化的分卷，校验 SHA-256 后解压并清理旧文件。"
             ))
             .size(FS_MICRO)
             .color(FAINT),
@@ -497,36 +696,63 @@ pub fn settings_card(ui: &mut egui::Ui) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_manifest_and_maps_assets() {
-        let text = r#"{
-            "schema": "rustquant.data_release.v1",
-            "version": "20261230-130000",
+    fn v2_manifest() -> &'static str {
+        r#"{
+            "schema": "rustquant.data_release.v2",
+            "version": "20261230-150000",
             "raw_version": "v20261230",
             "parts": [
-                {"name": "rustquant-data-20261230-130000-001.zip", "size": 100, "sha256": "ABCD", "dest": "workspace"},
-                {"name": "rustquant-data-20261230-130000-002.zip", "size": 200, "sha256": "ef01", "dest": "workspace_parent"}
+                {"group": "db/stock_1m/2026-12", "name": "rustquant-data-stock-1m-2026-12-aaaa1111.zip", "size": 100, "sha256": "AAAA", "content_sha": "aaaa1111", "dest": "workspace", "files": [".cache/db/stock_1m__2026-12.part-00.parquet"]},
+                {"group": "db/daily/2026", "name": "rustquant-data-daily-2026-bbbb2222.zip", "size": 200, "sha256": "bbbb", "content_sha": "bbbb2222", "dest": "workspace", "files": [".cache/db/daily__2026.duckdb"]},
+                {"group": "parent/level2_factors/daily/202612", "name": "rustquant-data-level2-202612-cccc3333.zip", "size": 300, "sha256": "cccc", "content_sha": "cccc3333", "dest": "workspace_parent", "files": ["行情/level2_factors/daily/date=20261201.parquet"]}
             ]
-        }"#;
-        let lookup = |n: &str| -> Option<String> {
-            if n.starts_with("rustquant-data-") {
-                Some(format!("https://example.invalid/{n}"))
-            } else {
-                None
+        }"#
+    }
+
+    fn lookup(n: &str) -> Option<String> {
+        if n.starts_with("rustquant-data-") {
+            Some(format!("https://example.invalid/{n}"))
+        } else {
+            None
+        }
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rq-data-updater-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("rustquant");
+        fs::create_dir_all(&ws).unwrap();
+        ws
+    }
+
+    fn seed_local(ws: &Path, rel: &DataRelease) {
+        for part in &rel.parts {
+            let base = dest_dir(&part.dest, ws);
+            for f in &part.files {
+                let p = base.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, b"x").unwrap();
             }
-        };
-        let rel = parse_manifest(text, &lookup).unwrap();
-        assert_eq!(rel.version, "20261230-130000");
+        }
+    }
+
+    #[test]
+    fn parses_v2_manifest_and_maps_assets() {
+        let rel = parse_manifest(v2_manifest(), &lookup).unwrap();
+        assert_eq!(rel.version, "20261230-150000");
         assert_eq!(rel.raw_version.as_deref(), Some("v20261230"));
-        assert_eq!(rel.parts.len(), 2);
-        assert_eq!(rel.total_size(), 300);
-        assert_eq!(rel.parts[0].sha256, "abcd");
-        assert_eq!(rel.parts[1].dest, "workspace_parent");
+        assert_eq!(rel.parts.len(), 3);
+        assert_eq!(rel.total_size(), 600);
+        assert_eq!(rel.parts[0].sha256, "aaaa");
+        assert_eq!(rel.parts[0].group, "db/stock_1m/2026-12");
+        assert_eq!(rel.parts[0].content_sha, "aaaa1111");
+        assert_eq!(rel.parts[0].files, vec![".cache/db/stock_1m__2026-12.part-00.parquet"]);
+        assert_eq!(rel.parts[2].dest, "workspace_parent");
+        assert!(rel.manifest_json.contains("rustquant.data_release.v2"));
     }
 
     #[test]
     fn rejects_bad_manifest() {
-        let lookup = |_n: &str| Some("https://example.invalid/x".to_string());
         assert!(parse_manifest("{}", &lookup).is_err());
         let bad_name = r#"{"schema":"rustquant.data_release.v1","version":"v1","parts":[{"name":"../x.zip","size":1,"sha256":"a"}]}"#;
         assert!(parse_manifest(bad_name, &lookup).is_err());
@@ -534,5 +760,97 @@ mod tests {
         assert!(parse_manifest(missing_asset, &|_| None).is_err());
         let bad_dest = r#"{"schema":"rustquant.data_release.v1","version":"v1","parts":[{"name":"p.zip","size":1,"sha256":"a","dest":"elsewhere"}]}"#;
         assert!(parse_manifest(bad_dest, &lookup).is_err());
+        let v2_no_files = r#"{"schema":"rustquant.data_release.v2","version":"v1","parts":[{"name":"p.zip","size":1,"sha256":"a"}]}"#;
+        assert!(parse_manifest(v2_no_files, &lookup).is_err());
+        let v2_bad_file = r#"{"schema":"rustquant.data_release.v2","version":"v1","parts":[{"name":"p.zip","size":1,"sha256":"a","files":["../evil"]}]}"#;
+        assert!(parse_manifest(v2_bad_file, &lookup).is_err());
+    }
+
+    #[test]
+    fn safe_rel_path_rejects_traversal_and_absolute() {
+        assert!(safe_rel_path(".cache/db/daily__2026.duckdb"));
+        assert!(safe_rel_path("行情/level2_factors/daily/date=20261201.parquet"));
+        assert!(!safe_rel_path(""));
+        assert!(!safe_rel_path("../x"));
+        assert!(!safe_rel_path("a/../../x"));
+        assert!(!safe_rel_path("/abs/x"));
+        assert!(!safe_rel_path("a\\b"));
+        assert!(!safe_rel_path("C:foo"));
+        assert!(!safe_rel_path("a//b"));
+    }
+
+    #[test]
+    fn plan_full_then_incremental_only_changed_part() {
+        let ws = temp_workspace("plan");
+        let remote = parse_manifest(v2_manifest(), &lookup).unwrap();
+        let first = plan_update(None, &remote, &ws);
+        assert_eq!(first.download, vec![0, 1, 2]);
+        assert!(first.remove_files.is_empty());
+        assert_eq!(first.download_bytes(&remote), 600);
+
+        seed_local(&ws, &remote);
+        let same = plan_update(Some(&remote), &remote, &ws);
+        assert!(same.is_empty());
+
+        let newer_text = v2_manifest()
+            .replace("rustquant-data-daily-2026-bbbb2222.zip", "rustquant-data-daily-2027-dddd4444.zip")
+            .replace("\"content_sha\": \"bbbb2222\"", "\"content_sha\": \"dddd4444\"")
+            .replace("\"sha256\": \"bbbb\"", "\"sha256\": \"dddd\"")
+            .replace("\"size\": 200", "\"size\": 250")
+            .replace("\"group\": \"db/daily/2026\"", "\"group\": \"db/daily/2027\"")
+            .replace(".cache/db/daily__2026.duckdb", ".cache/db/daily__2027.duckdb");
+        let newer = parse_manifest(&newer_text, &lookup).unwrap();
+        let plan = plan_update(Some(&remote), &newer, &ws);
+        assert_eq!(plan.download, vec![1]);
+        assert_eq!(plan.download_bytes(&newer), 250);
+        assert_eq!(
+            plan.remove_files,
+            vec![("workspace".to_string(), ".cache/db/daily__2026.duckdb".to_string())]
+        );
+    }
+
+    #[test]
+    fn plan_redownloads_only_part_with_missing_file() {
+        let ws = temp_workspace("missing");
+        let remote = parse_manifest(v2_manifest(), &lookup).unwrap();
+        seed_local(&ws, &remote);
+        fs::remove_file(ws.join(".cache/db/stock_1m__2026-12.part-00.parquet")).unwrap();
+        let plan = plan_update(Some(&remote), &remote, &ws);
+        assert_eq!(plan.download, vec![0]);
+        assert!(plan.remove_files.is_empty());
+    }
+
+    #[test]
+    fn plan_cleans_removed_group_without_redownloading_unchanged() {
+        let ws = temp_workspace("removed");
+        let remote = parse_manifest(v2_manifest(), &lookup).unwrap();
+        seed_local(&ws, &remote);
+        let mut v: serde_json::Value = serde_json::from_str(v2_manifest()).unwrap();
+        v["parts"].as_array_mut().unwrap().pop();
+        let smaller = parse_manifest(&v.to_string(), &lookup).unwrap();
+        let plan = plan_update(Some(&remote), &smaller, &ws);
+        assert!(plan.download.is_empty());
+        assert_eq!(
+            plan.remove_files,
+            vec![(
+                "workspace_parent".to_string(),
+                "行情/level2_factors/daily/date=20261201.parquet".to_string()
+            )]
+        );
+        let removed = remove_obsolete_files(&plan, &ws).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!ws.parent().unwrap().join("行情/level2_factors/daily/date=20261201.parquet").exists());
+        assert!(ws.join(".cache/db/daily__2026.duckdb").exists());
+    }
+
+    #[test]
+    fn legacy_v1_manifest_still_parses_but_forces_download() {
+        let text = r#"{"schema":"rustquant.data_release.v1","version":"v1","parts":[{"name":"rustquant-data-20261230-130000-001.zip","size":100,"sha256":"ABCD","dest":"workspace"}]}"#;
+        let rel = parse_manifest(text, &lookup).unwrap();
+        assert_eq!(rel.parts.len(), 1);
+        assert!(rel.parts[0].files.is_empty());
+        let ws = temp_workspace("v1");
+        let plan = plan_update(Some(&rel), &rel, &ws);
+        assert_eq!(plan.download, vec![0]);
     }
 }
