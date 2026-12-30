@@ -45,7 +45,7 @@ def iter_files(src: Path, arc_prefix: str):
         yield src, arc_prefix
         return
     for dirpath, dirnames, filenames in os.walk(src):
-        dirnames.sort()
+        dirnames[:] = sorted(d for d in dirnames if d not in ("data-download", ".tmp"))
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
             rel = p.relative_to(src).as_posix()
@@ -57,8 +57,10 @@ def build_entries(workspace: Path, root: Path):
     db = workspace / ".cache" / "db"
     if not db.is_dir():
         raise SystemExit(f"未找到分片数据库：{db}")
+    # 排除本机运行态/个人数据：实时行情库、问财选股池、数据版本标记、下载临时文件
+    skip_names = {".data_release_version", "realtime.duckdb", "wencai.duckdb"}
     for p, arc in iter_files(db, ".cache/db"):
-        if p.name == ".data_release_version" or p.name.startswith("data-download"):
+        if p.name in skip_names or p.name.endswith((".wal", ".tmp")):
             continue
         entries.append((p, arc, "workspace"))
     for sub in ("level2_factors", "A股财经新闻语料库"):
