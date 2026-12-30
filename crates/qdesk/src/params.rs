@@ -27,7 +27,7 @@ pub const STRATEGIES: [(&str, &str); 4] = [
     ("microcap", "微盘 Microcap"),
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct BtParams {
     pub strategy: usize,
     pub lookback: usize,
@@ -87,7 +87,7 @@ impl BtParams {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct ScreenParams {
     pub strategy: usize,
     pub lookback: usize,

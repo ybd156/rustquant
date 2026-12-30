@@ -968,6 +968,7 @@ impl App {
         let mut view_report: Option<usize> = None;
         let mut clicked: Option<usize> = None;
         let mut clear = false;
+        let mut delete: Option<usize> = None;
 
         // ---- 顶行：标题 + 清空 ----
         ui.horizontal(|ui| {
@@ -976,18 +977,48 @@ impl App {
             ui.label(serif("实验记录", 20.0, TEXT).strong());
             ui.add_space(4.0);
             ui.label(
-                RichText::new("本次会话完成过的回测 / 选股；选中一条展开净值与最近交易")
+                RichText::new("跨会话保存的回测 / 选股记录；选中一条展开净值、关键指标与最近交易")
                     .size(FS_SMALL)
                     .color(MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ghost_button(ui, "清空记录") && !self.history.is_empty() {
-                    clear = true;
+                    self.hist_clear_confirm = true;
                 }
                 ui.label(mono(format!("{} 条", self.history.len()), FS_MICRO, FAINT));
             });
         });
         ui.add_space(10.0);
+
+        // 「清空记录」二次确认条：避免误清空跨会话历史与最近回测快照。
+        if self.hist_clear_confirm && !self.history.is_empty() {
+            egui::Frame::new()
+                .fill(tint(DOWN, 18))
+                .corner_radius(R_CTRL)
+                .stroke(Stroke::new(1.0, tint(DOWN, 110)))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "确认清空全部 {} 条运行记录？将同时删除跨会话历史文件与最近回测快照，不可恢复。",
+                                self.history.len()
+                            ))
+                            .size(FS_SMALL)
+                            .color(TEXT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "取消") {
+                                self.hist_clear_confirm = false;
+                            }
+                            if primary_button_sized(ui, "确认清空", true, 88.0, 28.0) {
+                                clear = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
 
         if self.history.is_empty() {
             card().show(ui, |ui| {
@@ -996,7 +1027,7 @@ impl App {
                 ui.label(serif("暂无运行记录", FS_H2 + 1.5, TEXT).strong());
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("完成一次回测或选股后，记录会出现在这里；记录保存在当前会话内存中，关闭应用后清空。")
+                    RichText::new("完成一次回测或选股后，记录会出现在这里；记录自动保存到 .cache/run_history.json，关闭应用后仍可查看。")
                         .size(FS_SMALL)
                         .color(MUTED),
                 );
@@ -1110,21 +1141,28 @@ impl App {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(mono(&h.time, FS_MICRO, FAINT));
                                     if h.kind == 0 {
-                                        if let Some(o) = h.out.as_ref() {
-                                            if o.analytics.bench_total.is_finite() {
+                                        let bench_total = h
+                                            .out
+                                            .as_ref()
+                                            .map(|o| o.analytics.bench_total)
+                                            .or_else(|| {
+                                                h.saved
+                                                    .as_ref()
+                                                    .and_then(|s| s.summary.as_ref())
+                                                    .map(|m| m.bench_total)
+                                            });
+                                        if let Some(b) = bench_total {
+                                            if b.is_finite() {
                                                 ui.add_space(2.0);
-                                                tag(
-                                                    ui,
-                                                    &format!(
-                                                        "基准 {}",
-                                                        fmt_pct(o.analytics.bench_total)
-                                                    ),
-                                                    None,
-                                                );
+                                                tag(ui, &format!("基准 {}", fmt_pct(b)), None);
                                             }
                                         }
                                         ui.add_space(2.0);
-                                        tag(ui, "已复现", Some(ACCENT));
+                                        if h.out.is_some() {
+                                            tag(ui, "已复现", Some(ACCENT));
+                                        } else {
+                                            tag(ui, "历史快照", None);
+                                        }
                                     } else {
                                         ui.add_space(2.0);
                                         tag(ui, "选股", None);
@@ -1183,23 +1221,82 @@ impl App {
                                     });
                                 }
                                 None => {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 18.0;
-                                        metric_cell(ui, "结果", &h.short, TEXT);
-                                        metric_cell(
-                                            ui,
-                                            "耗时",
-                                            &format!("{:.2}s", h.secs),
-                                            TEXT,
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(&h.detail)
-                                                    .size(FS_SMALL)
-                                                    .color(MUTED),
+                                    let saved_summary = h
+                                        .saved
+                                        .as_ref()
+                                        .and_then(|s| s.summary.as_ref());
+                                    if let Some(m) = saved_summary {
+                                        // 历史回测快照：用持久化的关键指标渲染（无需重算）。
+                                        let nav: Vec<f64> = h
+                                            .saved
+                                            .as_ref()
+                                            .map(|s| s.nav.clone())
+                                            .unwrap_or_default();
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 18.0;
+                                            metric_cell(
+                                                ui,
+                                                "总收益",
+                                                &fmt_pct(m.total_return),
+                                                sign_color(m.total_return),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "年化",
+                                                &fmt_pct(m.cagr),
+                                                sign_color(m.cagr),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "最大回撤",
+                                                &fmt_pct_plain(m.max_drawdown),
+                                                sign_color(m.max_drawdown),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "夏普",
+                                                &fmt_num(m.sharpe, 2),
+                                                sign_color(m.sharpe),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "胜率",
+                                                &fmt_pct_plain(m.win_rate),
+                                                TEXT,
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if nav.len() >= 2 {
+                                                        charts::sparkline(
+                                                            ui, &nav, 96.0, 28.0, CURVE,
+                                                        );
+                                                    }
+                                                },
                                             );
                                         });
-                                    });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 18.0;
+                                            metric_cell(ui, "结果", &h.short, TEXT);
+                                            metric_cell(
+                                                ui,
+                                                "耗时",
+                                                &format!("{:.2}s", h.secs),
+                                                TEXT,
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(&h.detail)
+                                                            .size(FS_SMALL)
+                                                            .color(MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
                                 }
                             }
 
@@ -1306,6 +1403,182 @@ impl App {
                                             rerun = Some(i);
                                         }
                                     });
+                                } else if let Some(s) = h.saved.as_ref() {
+                                    // 跨会话历史快照：用持久化的摘要 / 净值曲线 / 最近交易渲染。
+                                    if let Some(m) = s.summary.as_ref() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 16.0;
+                                            metric_cell(
+                                                ui,
+                                                "总收益",
+                                                &fmt_pct(m.total_return),
+                                                sign_color(m.total_return),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "年化",
+                                                &fmt_pct(m.cagr),
+                                                sign_color(m.cagr),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "最大回撤",
+                                                &fmt_pct_plain(m.max_drawdown),
+                                                sign_color(m.max_drawdown),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "夏普",
+                                                &fmt_num(m.sharpe, 2),
+                                                sign_color(m.sharpe),
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "胜率",
+                                                &fmt_pct_plain(m.win_rate),
+                                                TEXT,
+                                            );
+                                            if m.bench_total.is_finite() {
+                                                metric_cell(
+                                                    ui,
+                                                    "基准",
+                                                    &fmt_pct(m.bench_total),
+                                                    sign_color(m.bench_total),
+                                                );
+                                            }
+                                            if m.excess.is_finite() {
+                                                metric_cell(
+                                                    ui,
+                                                    "超额",
+                                                    &fmt_pct(m.excess),
+                                                    sign_color(m.excess),
+                                                );
+                                            }
+                                            metric_cell(
+                                                ui,
+                                                "交易",
+                                                &format!("{} 笔", m.n_trades),
+                                                TEXT,
+                                            );
+                                            metric_cell(
+                                                ui,
+                                                "耗时",
+                                                &format!("{:.2}s", h.secs),
+                                                TEXT,
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+                                        hairline_soft(ui);
+                                        ui.add_space(8.0);
+                                        ui.columns(2, |c| {
+                                            c[0].label(
+                                                RichText::new("净值 vs 沪深300（历史快照）")
+                                                    .size(FS_SMALL)
+                                                    .color(MUTED),
+                                            );
+                                            c[0].add_space(4.0);
+                                            if s.nav.len() >= 2 {
+                                                charts::draw_nav(
+                                                    &mut c[0],
+                                                    &s.nav_dates,
+                                                    &s.nav,
+                                                    &s.nav_bench,
+                                                    168.0,
+                                                );
+                                            } else {
+                                                c[0].label(
+                                                    RichText::new("该记录未保存净值曲线")
+                                                        .size(FS_SMALL)
+                                                        .color(FAINT),
+                                                );
+                                            }
+                                            c[1].label(
+                                                RichText::new("最近交易（往返）")
+                                                    .size(FS_SMALL)
+                                                    .color(MUTED),
+                                            );
+                                            c[1].add_space(4.0);
+                                            if s.round_trips.is_empty() {
+                                                c[1].label(
+                                                    RichText::new("本次回测没有完整往返交易")
+                                                        .size(FS_SMALL)
+                                                        .color(FAINT),
+                                                );
+                                            } else {
+                                                egui::Grid::new(("hist_rt_saved", h.id))
+                                                    .num_columns(3)
+                                                    .spacing([10.0, 5.0])
+                                                    .striped(true)
+                                                    .show(&mut c[1], |ui| {
+                                                        for hd in ["卖出日", "证券", "盈亏"] {
+                                                            ui.label(
+                                                                RichText::new(hd)
+                                                                    .size(FS_MICRO)
+                                                                    .color(FAINT),
+                                                            );
+                                                        }
+                                                        ui.end_row();
+                                                        for t in s.round_trips.iter().rev().take(6) {
+                                                            let sd = date_full(t.sell_date);
+                                                            let short =
+                                                                sd.get(5..).unwrap_or(sd.as_str());
+                                                            ui.label(mono(short, FS_MICRO, MUTED));
+                                                            ui.label(mono(&t.symbol, FS_MICRO, TEXT));
+                                                            let sign = if t.pnl >= 0.0 { "+" } else { "-" };
+                                                            ui.label(mono(
+                                                                format!(
+                                                                    "{}{}",
+                                                                    sign,
+                                                                    fmt_money(t.pnl.abs())
+                                                                ),
+                                                                FS_MICRO,
+                                                                sign_color(t.pnl),
+                                                            ));
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                    } else {
+                                        ui.label(RichText::new(&h.detail).size(FS_SMALL).color(MUTED));
+                                        if !s.rows.is_empty() {
+                                            ui.add_space(8.0);
+                                            egui::Grid::new(("hist_rows_saved", h.id))
+                                                .num_columns(6)
+                                                .spacing([12.0, 5.0])
+                                                .striped(true)
+                                                .show(ui, |ui| {
+                                                    for hd in ["排名", "代码", "权重", "收盘", "成交额", "区间涨幅"] {
+                                                        ui.label(
+                                                            RichText::new(hd)
+                                                                .size(FS_MICRO)
+                                                                .color(FAINT),
+                                                        );
+                                                    }
+                                                    ui.end_row();
+                                                    for r in s.rows.iter().take(10) {
+                                                        ui.label(mono(&format!("{}", r.rank), FS_MICRO, MUTED));
+                                                        ui.label(mono(&r.symbol, FS_MICRO, TEXT));
+                                                        ui.label(mono(&fmt_pct_plain(r.weight), FS_MICRO, TEXT));
+                                                        ui.label(mono(&fmt_num(r.close, 2), FS_MICRO, TEXT));
+                                                        ui.label(mono(&fmt_money(r.amount), FS_MICRO, TEXT));
+                                                        ui.label(mono(&fmt_pct(r.ret), FS_MICRO, sign_color(r.ret)));
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                            if s.rows.len() > 10 {
+                                                ui.label(
+                                                    RichText::new(format!("仅展示前 10 条（共保存 {} 条）", s.rows.len()))
+                                                        .size(FS_MICRO)
+                                                        .color(FAINT),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    if ghost_button(ui, "再次运行") && !self.busy {
+                                        rerun = Some(i);
+                                    }
                                 } else {
                                     ui.label(RichText::new(&h.detail).size(FS_SMALL).color(MUTED));
                                     ui.add_space(6.0);
@@ -1429,16 +1702,57 @@ impl App {
                                                 );
                                             }
                                             None => {
-                                                let d = h
-                                                    .sc
+                                                if let Some(m) = h
+                                                    .saved
                                                     .as_ref()
-                                                    .map(|p| p.date.as_str())
-                                                    .unwrap_or("-");
-                                                kv(ui, "标的·交易日", &format!("全市场 / {}", d));
+                                                    .and_then(|s| s.summary.as_ref())
+                                                {
+                                                    kv(
+                                                        ui,
+                                                        "标的·交易日",
+                                                        &format!("{} / {}", m.n_symbols, m.n_days),
+                                                    );
+                                                } else if let Some(s) = h
+                                                    .saved
+                                                    .as_ref()
+                                                    .filter(|s| !s.rows.is_empty())
+                                                {
+                                                    let d = h
+                                                        .sc
+                                                        .as_ref()
+                                                        .map(|p| p.date.clone())
+                                                        .unwrap_or_else(|| "-".into());
+                                                    kv(
+                                                        ui,
+                                                        "标的·交易日",
+                                                        &format!("{} 只入选 / {}", s.rows.len(), d),
+                                                    );
+                                                } else {
+                                                    let d = h
+                                                        .sc
+                                                        .as_ref()
+                                                        .map(|p| p.date.as_str())
+                                                        .unwrap_or("-");
+                                                    kv(ui, "标的·交易日", &format!("全市场 / {}", d));
+                                                }
                                             }
                                         }
                                         kv(ui, "复权方式", "前复权");
                                         kv(ui, "基准", "沪深300");
+                                        kv(
+                                            ui,
+                                            "记录来源",
+                                            if h.out.is_some() {
+                                                "本次会话"
+                                            } else {
+                                                "历史快照（已持久化）"
+                                            },
+                                        );
+                                        if let Some(s) = h.saved.as_ref() {
+                                            if !s.data_version.is_empty() {
+                                                kv(ui, "数据版本", &s.data_version);
+                                            }
+                                        }
                                     });
                             });
                         ui.add_space(12.0);
@@ -1447,6 +1761,10 @@ impl App {
                             ui,
                             "选中另一条实验即可切换查看其净值、回撤与最近交易；参数快照随实验一并保存。",
                         );
+                        ui.add_space(10.0);
+                        if ghost_button(ui, "删除此记录") {
+                            delete = Some(sel);
+                        }
                     });
                 },
             );
@@ -1478,8 +1796,14 @@ impl App {
             }
         }
         if clear {
-            self.history.clear();
-            self.log(0, "已清空运行记录");
+            self.clear_history_store();
+        } else if let Some(i) = delete {
+            if i < self.history.len() {
+                let removed = self.history.remove(i);
+                self.hist_sel = i.min(self.history.len().saturating_sub(1));
+                self.persist_history();
+                self.log(0, format!("已删除运行记录 R-{:04}", removed.id));
+            }
         }
     }
 

@@ -15,6 +15,7 @@ mod auto_analysis;
 mod charts;
 mod pages;
 mod params;
+mod run_history;
 mod paper;
 mod intraday;
 mod exec_assistant;
@@ -90,6 +91,8 @@ pub struct App {
     pub hist_sel: usize,
     /// 运行记录页：策略筛选（None = 全部）。
     pub hist_filter: Option<usize>,
+    /// 运行记录页：「清空记录」二次确认是否展开。
+    pub hist_clear_confirm: bool,
     /// 运行记录编号自增序列（R-0001 起）。
     pub hist_seq: u32,
     pub latest_date: String,
@@ -174,6 +177,9 @@ pub struct HistEntry {
     pub out: Option<Arc<BtOutcome>>,
     pub bt: Option<BtParams>,
     pub sc: Option<ScreenParams>,
+    /// 可持久化内容（跨会话历史）：从 `.cache/run_history.json` 加载的记录 `out` 为 None，
+    /// 展开卡片改用这里的摘要 / 净值曲线 / 最近交易渲染；本次会话新产生的记录也一并保存。
+    pub saved: Option<run_history::SavedRun>,
 }
 
 impl App {
@@ -238,6 +244,7 @@ impl App {
             wb_chart_tab: 0,
             hist_sel: 0,
             hist_filter: None,
+            hist_clear_confirm: false,
             hist_seq: 1,
             latest_date: end_text.clone(),
             last_export: None,
@@ -301,6 +308,38 @@ impl App {
             );
         }
         app.start_info();
+        // 跨会话运行记录：加载 .cache/run_history.json（最新在前），编号从已有最大 id 续接。
+        let cache_dir = app.history_dir();
+        let loaded = run_history::load_history(&cache_dir);
+        if !loaded.is_empty() {
+            let n = loaded.len();
+            app.hist_seq = loaded.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            app.history = loaded.into_iter().map(run_history::to_hist_entry).collect();
+            app.hist_sel = 0;
+            app.log(
+                0,
+                format!(
+                    "已加载 {} 条历史运行记录（{}）",
+                    n,
+                    cache_dir.join(run_history::HISTORY_FILE).display()
+                ),
+            );
+        }
+        // 最近一次回测快照：当前参数与快照一致时直接恢复报告页展示，无需重新计算。
+        if let Some((saved_at, params, outcome)) = run_history::load_last_backtest(&cache_dir) {
+            if params == app.bt && !app.bt.end.trim().is_empty() && !app.bt.start.trim().is_empty() {
+                let label = outcome.label.clone();
+                app.out = Some(outcome);
+                app.report_tab = 0;
+                app.symbol_sel = 0;
+                app.wb_chart_tab = 0;
+                app.status = format!("已恢复上次回测结果 · {label}（保存于 {saved_at}，未重新计算）");
+                app.log(
+                    0,
+                    format!("已恢复上次回测快照（保存于 {saved_at}，参数一致，未重新计算）"),
+                );
+            }
+        }
         // 实时采集：默认按设置自动启动（可在实时页/设置里关闭）；截屏模式访问实时页时也自动启动。
         if app.rt.auto_start || (app.shot.is_some() && tab == 8) {
             app.rt.start();
@@ -323,31 +362,55 @@ impl App {
             // walkforward 启动自动推进：新交易日数据到位时后台 advance，历史只追加；不依赖手动按钮。
             app.start_wf_auto(&cc.egui_ctx);
         }
-        if autorun {
-            match tab {
-                1 => app.start_screen(),
-                4 => app.start_bt(),
-                5 => {
-                    app.wf_auto_checked = true;
-                    app.start_wf();
-                }
-                6 => {
-                    app.ths.auto_test = true;
-                    app.ths.start_test();
-                }
-                7 => {
-                    app.wq.auto_query = true;
-                    app.wq.start_query();
-                }
-                8 => {}
-                14 => app.board.start_refresh(),
-                18 => app.review.refresh(),
-                10 => {}
-                2 | 3 | 9 | 12 | 13 | 15 | 16 | 17 => {}
-                _ => app.start_bt(),
+        // 启动自动动作：普通启动（无 --autorun / 无 --screenshot）恒为 None，绝不自动回测；
+        // --autorun 与截屏模式保留原有页签行为（见 run_history::startup_auto）。
+        match run_history::startup_auto(tab, autorun) {
+            run_history::StartupAuto::None => {}
+            run_history::StartupAuto::Bt => app.start_bt(),
+            run_history::StartupAuto::Screen => app.start_screen(),
+            run_history::StartupAuto::WalkForward => {
+                app.wf_auto_checked = true;
+                app.start_wf();
             }
+            run_history::StartupAuto::Ths => {
+                app.ths.auto_test = true;
+                app.ths.start_test();
+            }
+            run_history::StartupAuto::Wq => {
+                app.wq.auto_query = true;
+                app.wq.start_query();
+            }
+            run_history::StartupAuto::Board => app.board.start_refresh(),
+            run_history::StartupAuto::Review => app.review.refresh(),
         }
         app
+    }
+
+    /// 运行记录缓存目录：`qcore::workspace_root()/.cache`（可用 `RUSTQUANT_CACHE_DIR` 覆盖）。
+    pub fn history_dir(&self) -> PathBuf {
+        run_history::cache_dir(&self.root)
+    }
+
+    /// 把当前运行记录（最新在前）整体写回 `.cache/run_history.json`；失败只记日志、不影响主流程。
+    pub fn persist_history(&mut self) {
+        let dir = self.history_dir();
+        if let Err(e) = run_history::save_from_entries(&dir, &self.history) {
+            self.log(1, format!("保存运行记录失败（仅本次会话有效）: {e}"));
+        }
+    }
+
+    /// 清空跨会话历史：内存记录 + `.cache/run_history.json` + 最近一次回测快照。
+    pub fn clear_history_store(&mut self) {
+        self.history.clear();
+        self.hist_sel = 0;
+        self.hist_filter = None;
+        self.hist_seq = 1;
+        self.hist_clear_confirm = false;
+        let dir = self.history_dir();
+        if let Err(e) = run_history::clear_all(&dir) {
+            self.log(1, format!("清空运行记录文件失败: {e}"));
+        }
+        self.log(0, "已清空运行记录（含跨会话历史与最近回测快照）");
     }
 
     /// 截屏模式：等当前页签数据就绪后请求一次窗口截图，保存 PNG 并退出进程。
@@ -852,6 +915,17 @@ impl App {
                             self.error = None;
                             let id = self.hist_seq;
                             self.hist_seq += 1;
+                            let (_, now_time) = run_history::now_local_datetime();
+                            let saved = run_history::saved_from_bt(&o, &self.latest_date);
+                            // 先落盘最近一次回测快照（供下次启动参数一致时直接恢复展示，无需重算）。
+                            if let Err(e) = run_history::save_last_backtest(
+                                &self.history_dir(),
+                                &now_time,
+                                &self.bt,
+                                &o,
+                            ) {
+                                self.log(1, format!("保存最近回测快照失败（不影响本次结果）: {e}"));
+                            }
                             self.history.insert(
                                 0,
                                 HistEntry {
@@ -872,16 +946,18 @@ impl App {
                                         fmt_num(o.metrics.sharpe, 2)
                                     ),
                                     short: format!("收益 {}", fmt_pct(o.metrics.total_return)),
-                                    time: clock(),
+                                    time: now_time,
                                     secs: o.bt_secs,
                                     out: Some(Arc::new(o.clone())),
                                     bt: Some(self.bt.clone()),
                                     sc: None,
+                                    saved: Some(saved),
                                 },
                             );
-                            if self.history.len() > 40 {
-                                self.history.truncate(40);
+                            if self.history.len() > run_history::MAX_HISTORY {
+                                self.history.truncate(run_history::MAX_HISTORY);
                             }
+                            self.persist_history();
                             self.hist_sel = 0;
                             self.out = Some(o);
                             self.symbol_sel = 0;
@@ -928,6 +1004,8 @@ impl App {
                                 .first()
                                 .map(|r| r.symbol.clone())
                                 .unwrap_or_else(|| "-".into());
+                            let (_, now_time) = run_history::now_local_datetime();
+                            let saved = run_history::saved_from_screen(&o, &self.latest_date);
                             self.history.insert(
                                 0,
                                 HistEntry {
@@ -946,16 +1024,18 @@ impl App {
                                         if o.cached { "（缓存）" } else { "" }
                                     ),
                                     short: format!("入选 {} 只", o.rows.len()),
-                                    time: clock(),
+                                    time: now_time,
                                     secs: o.secs,
                                     out: None,
                                     bt: None,
                                     sc: Some(self.sc.clone()),
+                                    saved: Some(saved),
                                 },
                             );
-                            if self.history.len() > 40 {
-                                self.history.truncate(40);
+                            if self.history.len() > run_history::MAX_HISTORY {
+                                self.history.truncate(run_history::MAX_HISTORY);
                             }
+                            self.persist_history();
                             self.hist_sel = 0;
                             self.scr = Some(o);
                         }
@@ -1435,7 +1515,7 @@ impl App {
             3 => ("策略库", "内置策略模型与因子说明".to_string()),
             4 => (
                 "运行记录",
-                format!("{} 条实验记录 · 本次会话", self.history.len()),
+                format!("{} 条实验记录 · 跨会话保存", self.history.len()),
             ),
             5 => (
                 "滚动验证",
