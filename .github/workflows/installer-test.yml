@@ -58,7 +58,10 @@ jobs:
           $app = Join-Path $env:LOCALAPPDATA 'Programs\RustQuant'
           Get-ChildItem $app | Select-Object Name, Length
           Write-Host '--- rustquant.conf ---'
-          Get-Content "$app\rustquant.conf"
+          $confRaw = Get-Content "$app\rustquant.conf" -Raw
+          Write-Host ("CONF_LEN=" + $confRaw.Length)
+          Write-Host ($confRaw | ConvertTo-Json -Compress)
+          Write-Host ("CONF_BYTES=" + [BitConverter]::ToString([IO.File]::ReadAllBytes("$app\rustquant.conf")[0..([Math]::Min(63, (Get-Item "$app\rustquant.conf").Length - 1))]))
           foreach ($f in 'rustquant-desktop.exe', 'rustquant.exe', 'qupstream.exe', 'duckdb.dll', 'rustquant.ico', 'rustquant.conf') {
             if (!(Test-Path "$app\$f")) { throw "missing installed file: $f" }
           }
