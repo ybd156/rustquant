@@ -120,8 +120,11 @@ pub struct App {
     /// 截屏模式下要保留的页面页签与报告子页签（回测完成时不被重置）。
     pub shot_tab: usize,
     pub shot_report_tab: usize,
-    /// 本帧待立即应用的滚轮像素位移（由 raw_input_hook 把 Line/Page 滚轮换算成像素，跳过 egui 平滑）。
+    /// 本帧新收到的滚轮像素位移（由 raw_input_hook 把 Line/Page 滚轮换算成像素）。
     pub wheel_px: egui::Vec2,
+    /// 尚未消费的平滑滚动余量；由 ui() 按短时常数逐帧释放，避免一格滚轮一帧跳完造成卡顿。
+    pub wheel_pending: egui::Vec2,
+    pub wheel_last: Option<std::time::Instant>,
     /// 同花顺连接页状态（tab = 6）。
     pub ths: crate::ths::ThsState,
     /// 问财选股页状态（tab = 7）。
@@ -182,7 +185,7 @@ impl App {
         report_tab: usize,
     ) -> Self {
         setup_style(&cc.egui_ctx);
-        // 软件自动更新：启动时后台检查 GitHub 最新 Release，发现新版本自动下载替换并重启。
+        // 软件自动更新：启动时后台检查 GitHub 最新 Release，发现新版本自动下载安装包并静默升级重启。
         crate::updater::init(&cc.egui_ctx);
         let (job_tx, msg_rx) = spawn_worker(root.clone(), cc.egui_ctx.clone());
         // 最新交易日取自基准指数日线（Date 是 1970-01-01 起的天数）；
@@ -254,6 +257,8 @@ impl App {
             shot_tab: tab,
             shot_report_tab: report_tab,
             wheel_px: egui::Vec2::ZERO,
+            wheel_pending: egui::Vec2::ZERO,
+            wheel_last: None,
             ths: crate::ths::ThsState::new(cc.egui_ctx.clone()),
             wq: crate::wq::WqState::new(cc.egui_ctx.clone()),
             rt: crate::rt::RtState::new(cc.egui_ctx.clone()),
@@ -1258,26 +1263,25 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(Margin::symmetric(14, 12)),
+                    .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(ui, |ui| {
                 hairline(ui);
-                ui.add_space(10.0);
-                ui.label(RichText::new("数据目录").size(FS_MICRO).color(MUTED));
-                ui.add_space(3.0);
-                ui.add(egui::Label::new(mono(&self.root, 10.0, FAINT)).wrap());
-                ui.add_space(4.0);
+                ui.add_space(5.0);
                 let summary = match &self.info {
                     Some(i) => format!(
-                        "{} 只证券 · {} 个交易日\n日线 {}–{}",
+                        "{} 只 · {} 日 · {}–{}",
                         i.n_securities,
                         i.n_days,
                         i.years.first().copied().unwrap_or(0),
                         i.years.last().copied().unwrap_or(0)
                     ),
-                    None => "读取数据目录…".to_string(),
+                    None => "数据目录读取中…".to_string(),
                 };
-                ui.label(RichText::new(summary).size(FS_MICRO).color(FAINT));
+                ui.label(RichText::new(summary).size(FS_MICRO).color(MUTED));
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(mono(&self.root, 10.0, FAINT)).truncate())
+                    .on_hover_text(self.root.clone());
             });
 
         // 品牌区：深绿圆角方块 RQ + 产品名 + 副标题
@@ -1308,12 +1312,7 @@ impl App {
                 });
             });
         hairline(ui);
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            ui.label(mono("功 能", FS_MICRO, FAINT));
-        });
-        ui.add_space(6.0);
+        ui.add_space(7.0);
 
         // 徽标：数据管理显示最新日期（MM-DD），运行记录显示条数
         let date_badge = if self.latest_date.len() >= 10 {
@@ -1326,61 +1325,83 @@ impl App {
         } else {
             Some(self.history.len().to_string())
         };
-        let nav = [
-            (0usize, NavIcon::Backtest, "回测工作台", None),
-            (1, NavIcon::Screen, "选股扫描", None),
-            (2, NavIcon::Data, "数据管理", date_badge),
-            (3, NavIcon::Library, "策略库", Some(STRATEGIES.len().to_string())),
-            (4, NavIcon::History, "运行记录", hist_badge),
+        let paper_badge = if self.paper.summaries.is_empty() {
+            None
+        } else {
+            Some(self.paper.summaries.len().to_string())
+        };
+        let wf_badge = self.wf.as_ref().map(|o| format!("v{}", o.version));
+        // 按工作流分组，顺序即用户实际使用路径；每个页签只出现一次（修复「实盘执行助手」重复绑定到 K 线页的问题）。
+        let groups: [(&str, Vec<(usize, NavIcon, &str, Option<String>)>); 5] = [
             (
-                5,
-                NavIcon::Forecast,
-                "滚动验证",
-                self.wf.as_ref().map(|o| format!("v{}", o.version)),
+                "研究",
+                vec![
+                    (0usize, NavIcon::Backtest, "回测工作台", None),
+                    (1, NavIcon::Screen, "选股扫描", None),
+                    (15, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
+                    (16, NavIcon::Factor, "个股 K 线", self.kline.nav_badge()),
+                    (3, NavIcon::Library, "策略库", Some(STRATEGIES.len().to_string())),
+                    (5, NavIcon::Forecast, "滚动验证", wf_badge),
+                ],
             ),
-            (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
-            (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
-            (8, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
-            (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
-            (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
-            (13, NavIcon::Daily, "每日总结", self.daily.nav_badge()),
-            (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
-            (15, NavIcon::Factor, "多因子/转债", self.bscreen.nav_badge()),
-            (16, NavIcon::Factor, "个股 K 线", self.kline.nav_badge()),
-            (17, NavIcon::Wallet, "实盘执行助手", None),
-            (18, NavIcon::Daily, "今日复盘", self.review.nav_badge()),
-            (9, NavIcon::Settings, "设置", None),
             (
-                10,
-                NavIcon::Wallet,
-                "虚拟资金池",
-                if self.paper.summaries.is_empty() {
-                    None
-                } else {
-                    Some(self.paper.summaries.len().to_string())
-                },
+                "数据",
+                vec![
+                    (2usize, NavIcon::Data, "数据管理", date_badge),
+                    (12, NavIcon::Calendar, "日历", self.calendar.nav_badge()),
+                    (13, NavIcon::Daily, "每日总结", self.daily.nav_badge()),
+                    (18, NavIcon::Daily, "盘后复盘", self.review.nav_badge()),
+                ],
             ),
-            (16, NavIcon::Wallet, "实盘执行助手", None),
+            (
+                "交易",
+                vec![
+                    (10usize, NavIcon::Wallet, "虚拟资金池", paper_badge),
+                    (17, NavIcon::Wallet, "实盘执行助手", None),
+                    (4, NavIcon::History, "运行记录", hist_badge),
+                ],
+            ),
+            (
+                "行情与连接",
+                vec![
+                    (8usize, NavIcon::Realtime, "实时行情", self.rt.nav_badge()),
+                    (14, NavIcon::Realtime, "实时盘面", self.board.nav_badge()),
+                    (11, NavIcon::Forecast, "盘中预测", self.idt.nav_badge()),
+                    (6, NavIcon::Link, "同花顺连接", self.ths.nav_badge()),
+                    (7, NavIcon::Screen, "问财选股", self.wq.nav_badge()),
+                ],
+            ),
+            ("系统", vec![(9usize, NavIcon::Settings, "设置", None)]),
         ];
         // 导航项放进可滚动区域：窗口较矮（或页面增多）时不会溢出覆盖底部固定的数据目录信息。
         egui::ScrollArea::vertical()
             .id_salt("nav_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 关闭默认 8px 项间距，只保留下面显式的 2px，保证 15 项在默认窗口内全部可见。
+                // 关闭默认 8px 项间距，只保留下面显式的 2px，保证 19 项在默认窗口内全部可见。
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (idx, icon, name, badge) in nav {
-                    if nav_item(ui, icon, name, self.tab == idx, badge.as_deref()) {
-                        self.tab = idx;
+                for (gi, (group, items)) in groups.iter().enumerate() {
+                    if gi > 0 {
+                        ui.add_space(3.0);
                     }
-                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(mono(*group, FS_MICRO, FAINT));
+                    });
+                    ui.add_space(1.0);
+                    for (idx, icon, name, badge) in items {
+                        if nav_item(ui, *icon, name, self.tab == *idx, badge.as_deref()) {
+                            self.tab = *idx;
+                        }
+                        ui.add_space(2.0);
+                    }
                 }
             });
     }
 
     // ==================== 顶栏：面包屑 + 数据截至 + 主行动按钮 ====================
 
-    /// 顶栏：左面包屑（页面名 / 摘要），右「数据截至」胶囊 + 深绿主行动按钮。
+    /// 顶栏：左面包屑（页面名 / 摘要），右「A股行情截至」胶囊 + 深绿主行动按钮。
     fn topbar(&mut self, ui: &mut egui::Ui) {
         let (name, summary) = match self.tab {
             0 => (
@@ -1446,13 +1467,13 @@ impl App {
                 "实盘执行助手",
                 match self.exec.plan.as_ref() {
                     Some(p) => format!(
-                        "ETF 三资产 510300/513100/518880 · 数据截至 {} · 预估费用 {}",
+                        "ETF 三资产 510300/513100/518880 · ETF 行情截至 {}（独立于 A 股行情库）· 预估费用 {}",
                         p.asof,
                         fmt_money(p.est_fee)
                     ),
                     None => "1 万元 ETF 三资产再平衡：调仓清单、费用与年度提醒".to_string(),
                 },
-            ),            18 => ("今日复盘", self.review.topbar_summary()),
+            ),            18 => ("盘后复盘", self.review.topbar_summary()),
             _ => ("设置", "外观、数据目录与命令行参数".to_string()),
         };
         ui.allocate_ui_with_layout(
@@ -1560,7 +1581,9 @@ impl App {
                     } else {
                         self.latest_date.as_str()
                     };
-                    pill_info(ui, "数据截至", latest);
+                    let _ = pill_info_resp(ui, "A股行情截至", latest).on_hover_text(
+                        "A股本地分片库中股票/指数日线的最新交易日。\n每日总结、盘后复盘是盘后生成的文档（按报告日期标注）；\n实盘执行助手使用独立的 ETF 日线库，日期在页内单独标注。",
+                    );
                 });
             },
         );
@@ -2062,11 +2085,36 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let wheel_px = std::mem::take(&mut self.wheel_px);
-        if wheel_px != egui::Vec2::ZERO {
+        // 滚轮平滑：把 raw_input_hook 收集的像素增量先放进 pending，再按约 35ms 时间常数逐帧释放。
+        // 既不像 egui 默认 0.1s 指数平滑那样拖尾，也不会让一格滚轮在一帧内瞬移而显得一卡一卡。
+        let now = std::time::Instant::now();
+        let dt = self
+            .wheel_last
+            .map(|t| (now - t).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        self.wheel_last = Some(now);
+        let incoming = std::mem::take(&mut self.wheel_px);
+        self.wheel_pending += incoming;
+        if self.wheel_pending != egui::Vec2::ZERO {
+            let tau = 0.035f32;
+            let alpha = 1.0 - (-dt / tau).exp();
+            let step = if self.wheel_pending.length() < 0.5 {
+                std::mem::take(&mut self.wheel_pending)
+            } else {
+                let s = self.wheel_pending * alpha;
+                self.wheel_pending -= s;
+                s
+            };
             ui.ctx().input_mut(|i| {
-                i.smooth_scroll_delta += wheel_px;
+                i.smooth_scroll_delta += step;
             });
+            if self.wheel_pending != egui::Vec2::ZERO {
+                ui.ctx().request_repaint();
+            } else {
+                self.wheel_last = None;
+            }
+        } else {
+            self.wheel_last = None;
         }
         self.poll(ui.ctx());
 
@@ -2252,12 +2300,12 @@ impl eframe::App for App {
                                 10 => self.paper_view(ui),
                                 11 => self.idt.ui(ui, &self.root),
                                 12 => self.calendar.ui(ui, &self.root),
-                                13 => self.daily.ui(ui),
+                                13 => self.daily.ui(ui, &self.latest_date),
                                 14 => self.board.ui(ui),
                                 15 => self.bscreen.ui(ui, &self.root),
                                 16 => self.kline.ui(ui, &self.root),
                                 17 => self.exec.ui(ui),
-                                18 => self.review.ui(ui),
+                                18 => self.review.ui(ui, &self.latest_date),
                                 _ => self.settings_view(ui),
                             }
                         });

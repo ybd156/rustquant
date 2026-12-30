@@ -133,6 +133,80 @@ fn fill_columns(
     }
 }
 
+/// 把长序列按像素列做 min/max 抽稀：每列保留极值点，形状与全量折线一致但顶点数从几千降到约 2×列数。
+/// 滚动时每帧只需重新镶嵌这一小批点，是净值/回撤图不掉帧的关键。
+fn decimate_series(plot: Rect, values: &[f64], y_of: &dyn Fn(f64) -> f32) -> Vec<Pos2> {
+    let n = values.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let cols = (plot.width().ceil() as usize).max(2);
+    let x_at = |i: usize| plot.left() + plot.width() * i as f32 / (n - 1) as f32;
+    if n <= cols * 2 {
+        return (0..n)
+            .filter(|&i| values[i].is_finite())
+            .map(|i| Pos2::new(x_at(i), y_of(values[i])))
+            .collect();
+    }
+    let bucket = n as f64 / cols as f64;
+    let mut out = Vec::with_capacity(cols * 2);
+    for c in 0..cols {
+        let start = (c as f64 * bucket).floor() as usize;
+        let end = (((c + 1) as f64 * bucket).ceil() as usize).min(n);
+        if start >= end {
+            continue;
+        }
+        let mut lo_i: Option<usize> = None;
+        let mut hi_i: Option<usize> = None;
+        let mut lo_v = f64::INFINITY;
+        let mut hi_v = f64::NEG_INFINITY;
+        for (i, &v) in values.iter().enumerate().take(end).skip(start) {
+            if !v.is_finite() {
+                continue;
+            }
+            if v < lo_v {
+                lo_v = v;
+                lo_i = Some(i);
+            }
+            if v > hi_v {
+                hi_v = v;
+                hi_i = Some(i);
+            }
+        }
+        match (lo_i, hi_i) {
+            (Some(a), Some(b)) if a == b => out.push(Pos2::new(x_at(a), y_of(values[a]))),
+            (Some(a), Some(b)) if a < b => {
+                out.push(Pos2::new(x_at(a), y_of(values[a])));
+                out.push(Pos2::new(x_at(b), y_of(values[b])));
+            }
+            (Some(a), Some(b)) => {
+                out.push(Pos2::new(x_at(b), y_of(values[b])));
+                out.push(Pos2::new(x_at(a), y_of(values[a])));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 用一条三角带网格填充折线到基线的面积（替代逐列 line_segment，避免每帧几百次描边）。
+fn fill_area_mesh(painter: &egui::Painter, pts: &[Pos2], base_y: f32, color: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for p in pts {
+        mesh.colored_vertex(Pos2::new(p.x, base_y), color);
+        mesh.colored_vertex(*p, color);
+    }
+    for i in 0..pts.len() - 1 {
+        let b = (i * 2) as u32;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 fn legend_item(painter: &egui::Painter, pos: Pos2, color: Color32, text: &str) {
     painter.line_segment(
         [pos, Pos2::new(pos.x + 14.0, pos.y)],
@@ -250,29 +324,13 @@ pub fn draw_nav(
 
     y_grid(&painter, plot, lo, hi, 4, &|v| format!("{:+.0}%", (v - 1.0) * 100.0));
 
-    // 策略面积
-    let fill = tint(CURVE, 20);
-    fill_columns(&painter, plot, n, plot.bottom(), fill, &|i| {
-        if nav[i].is_finite() {
-            Some(y_of(nav[i]))
-        } else {
-            None
-        }
-    });
-
-    // 基准线
-    let bench_pts: Vec<Pos2> = (0..n)
-        .filter(|&i| bench[i].is_finite())
-        .map(|i| Pos2::new(x_of(i), y_of(bench[i])))
-        .collect();
+    // 策略面积 + 基准线 + 策略线：统一先按像素列 min/max 抽稀，滚动时不再每帧镶嵌 8795 个点。
+    let nav_pts = decimate_series(plot, nav, &y_of);
+    let bench_pts = decimate_series(plot, bench, &y_of);
+    fill_area_mesh(&painter, &nav_pts, plot.bottom(), tint(CURVE, 20));
     if bench_pts.len() >= 2 {
         dashed_line(&painter, &bench_pts, Stroke::new(1.4, BENCH), 4.0, 3.0);
     }
-    // 策略线
-    let nav_pts: Vec<Pos2> = (0..n)
-        .filter(|&i| nav[i].is_finite())
-        .map(|i| Pos2::new(x_of(i), y_of(nav[i])))
-        .collect();
     if nav_pts.len() >= 2 {
         painter.add(Shape::line(nav_pts, Stroke::new(2.0, CURVE)));
     }
@@ -323,6 +381,32 @@ pub fn draw_nav(
         }
     }
     hovered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimate_caps_points_and_preserves_extrema() {
+        let plot = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0));
+        let n = 8795usize;
+        let vals: Vec<f64> = (0..n)
+            .map(|i| (i as f64 * 0.013).sin() + i as f64 * 0.0001)
+            .collect();
+        let y_of = |v: f64| 100.0 - v as f32 * 10.0;
+        let pts = decimate_series(plot, &vals, &y_of);
+        assert!(pts.len() >= 2 && pts.len() <= 2 * 201);
+        assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        // 全序列最高点必须保留在抽稀结果中（净值/回撤峰值不会因降采样丢失）。
+        let max_v = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let expected_y = y_of(max_v);
+        assert!(pts.iter().any(|p| (p.y - expected_y).abs() < 1e-3));
+        // 短序列直接全量返回。
+        let short = [1.0, f64::NAN, 1.2, 1.1];
+        let sp = decimate_series(plot, &short, &y_of);
+        assert_eq!(sp.len(), 3);
+    }
 }
 
 // ---------- 分时图 ----------
@@ -546,18 +630,8 @@ pub fn draw_drawdown(ui: &mut Ui, dates: &[Date], dd: &[f64], max_idx: usize, he
 
     y_grid(&painter, plot, lo, hi, 3, &|v| format!("{:.1}%", v * 100.0));
 
-    let fill = tint(UP, 34);
-    fill_columns(&painter, plot, n, y_of(0.0), fill, &|i| {
-        if dd[i].is_finite() {
-            Some(y_of(dd[i]))
-        } else {
-            None
-        }
-    });
-    let pts: Vec<Pos2> = (0..n)
-        .filter(|&i| dd[i].is_finite())
-        .map(|i| Pos2::new(x_of(i), y_of(dd[i])))
-        .collect();
+    let pts = decimate_series(plot, dd, &y_of);
+    fill_area_mesh(&painter, &pts, y_of(0.0), tint(UP, 34));
     if pts.len() >= 2 {
         painter.add(Shape::line(pts, Stroke::new(1.4, UP)));
     }

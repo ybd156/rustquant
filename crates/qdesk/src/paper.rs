@@ -699,7 +699,7 @@ impl crate::App {
                     pill_info(ui, "数据源", &self.paper.data_source);
                 }
                 if !self.paper.latest_data_date.is_empty() {
-                    pill_info(ui, "最新交易日", &self.paper.latest_data_date);
+                    pill_info(ui, "行情最新日", &self.paper.latest_data_date);
                 }
                 if self.paper.secs > 0.0 {
                     pill_info(ui, "耗时", &format!("{:.2}s", self.paper.secs));
@@ -1318,7 +1318,7 @@ impl crate::App {
                     section_title(ui, "样本外跟踪");
                     ui.label(mono(
                         format!(
-                            "自 {} 起 · 数据截至 {}",
+                            "自 {} 起 · 净值截至 {}",
                             c.start_date,
                             if s.latest_nav_date.is_empty() {
                                 "-"

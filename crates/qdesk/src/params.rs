@@ -1048,7 +1048,7 @@ fn do_walkforward(store: &Store, cache: &mut Cache, root: &str) -> Result<WfOutc
     logs.push((
         0,
         format!(
-            "预测账本推进：数据截至 {} · 候选参数 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
+            "预测账本推进：样本数据截至 {} · 候选参数 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
             format_date(end),
             cfg.grid.len(),
             cfg.train_years,

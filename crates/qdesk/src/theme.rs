@@ -500,6 +500,11 @@ pub fn pill_plain(ui: &mut egui::Ui, text: &str) {
 
 /// 信息胶囊：前缀弱字 + 等宽加粗数值（顶栏「数据截至 2026-12-25」）。
 pub fn pill_info(ui: &mut egui::Ui, prefix: &str, value: &str) {
+    let _ = pill_info_resp(ui, prefix, value);
+}
+
+/// 同 [`pill_info`]，但返回可挂 hover 提示的 Response（用于解释日期口径）。
+pub fn pill_info_resp(ui: &mut egui::Ui, prefix: &str, value: &str) -> egui::Response {
     let g1 = ui
         .painter()
         .layout_no_wrap(prefix.to_owned(), FontId::proportional(11.5), MUTED);
@@ -510,7 +515,7 @@ pub fn pill_info(ui: &mut egui::Ui, prefix: &str, value: &str) {
     let gap = 5.0;
     let height = 24.0;
     let width = pad_x * 2.0 + g1.size().x + gap + g2.size().x;
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(R_TAG), CARD);
     painter.rect_stroke(
@@ -527,6 +532,7 @@ pub fn pill_info(ui: &mut egui::Ui, prefix: &str, value: &str) {
         g2.clone(),
         TEXT,
     );
+    resp
 }
 
 /// 标签（tag）：纸面小标签，如「已复现」「基准 -9.80%」。
@@ -768,7 +774,7 @@ pub fn nav_item(
     badge: Option<&str>,
 ) -> bool {
     let w = ui.available_width().max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
     let painter = ui.painter();

@@ -182,7 +182,11 @@ impl ReviewState {
         if self.is_loading() {
             Some("载入".to_string())
         } else {
-            None
+            if self.report_date.len() >= 10 {
+                Some(self.report_date[5..10].to_string())
+            } else {
+                None
+            }
         }
     }
 
@@ -333,14 +337,14 @@ impl ReviewState {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, market_latest: &str) {
         self.ensure_loaded();
         self.poll();
         self.auto_check();
 
         strip_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                section_title(ui, "今日复盘");
+                section_title(ui, "盘后复盘");
                 ui.label(
                     RichText::new("市场概况 · 自选实时行情 · 策略信号 · 虚拟盘 · 关注度与事件 · 快讯")
                         .size(FS_SMALL)
@@ -363,6 +367,26 @@ impl ReviewState {
             });
         });
         ui.add_space(8.0);
+        if !market_latest.is_empty()
+            && !self.report_date.is_empty()
+            && self.report_date.as_str() < market_latest
+        {
+            egui::Frame::new()
+                .fill(tint(MA20, 14))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "日期说明：本页文字报告日期为 {}（早于本地 A 股行情 {}）；「自选实时行情」为当前实时数据，其余模块以各自标注的日期为准。",
+                            self.report_date, market_latest
+                        ))
+                        .size(FS_SMALL)
+                        .color(MA20),
+                    );
+                });
+            ui.add_space(8.0);
+        }
 
         if let Some(e) = &self.error {
             strip_frame().show(ui, |ui| {

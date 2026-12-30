@@ -140,7 +140,7 @@ impl ExecState {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(p) = &self.plan {
-                        pill_info(ui, "数据截至", &p.asof);
+                        pill_info(ui, "ETF 行情截至", &p.asof);
                     }
                     ui.add_space(6.0);
                     if !self.data_source.is_empty() {

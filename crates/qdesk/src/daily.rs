@@ -122,7 +122,12 @@ impl DailyState {
         if self.loading_index || self.loading_content {
             Some("载入".to_string())
         } else {
-            None
+            // 侧栏直接标出最新日报日期，和顶栏「A股行情截至」区分开。
+            self.index
+                .as_ref()
+                .map(|i| i.latest.as_str())
+                .filter(|d| d.len() >= 10)
+                .map(|d| d[5..10].to_string())
         }
     }
 
@@ -274,7 +279,7 @@ impl DailyState {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, market_latest: &str) {
         self.ensure_loaded();
         self.poll();
         self.check_auto_refresh();
@@ -364,6 +369,24 @@ impl DailyState {
                         }
                     }
                 });
+                // 报告是盘后生成的静态文档：明确区分「报告日」与「本地行情库最新日」，避免以为数据出错。
+                if !market_latest.is_empty() && !idx.latest.is_empty() && idx.latest.as_str() < market_latest {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(tint(MA20, 14))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "日期说明：最新日报内容截至 {}；本地 A 股行情库已更新到 {}。日报尚未覆盖最新一个交易日，属于正常时差，不是数据错误。",
+                                    idx.latest, market_latest
+                                ))
+                                .size(FS_SMALL)
+                                .color(MA20),
+                            );
+                        });
+                }
             }
         });
         if refresh {

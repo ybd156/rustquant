@@ -610,7 +610,7 @@ impl App {
                 // ui.columns 的列布局默认 justify，会把换行段落的首行拉散；这里改用非两端对齐的纵向布局。
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("行情数据为日线 parquet 分区（stock/daily、stock/adj_factor、stock/limit、stock/total_mv、stock/st_history、index/daily），回测撮合使用前复权价，涨跌停判断使用原始开盘价。")
+                        RichText::new("行情数据来自分片 DuckDB 库（逻辑分区 stock/daily、stock/adj_factor、stock/limit、stock/total_mv、stock/st_history、index/daily），回测撮合使用前复权价，涨跌停判断使用原始开盘价。")
                             .size(FS_SMALL)
                             .color(FAINT),
                     );
@@ -622,7 +622,12 @@ impl App {
         ui.add_space(10.0);
         let core = self.db_core.clone();
         let all = self.db_all.clone();
-        let shards = self.db_shards.clone();
+        // 1699 个分片的明细只在展开时克隆；收起状态下每帧零拷贝。
+        let shards = if self.db_show_shards {
+            self.db_shards.clone()
+        } else {
+            Vec::new()
+        };
         let db_busy = self.db_busy;
         let db_progress = self.db_progress.clone();
         let db_error = self.db_error.clone();
@@ -768,7 +773,7 @@ impl App {
                 }
                 if show_shards {
                     ui.add_space(4.0);
-                    let mut sorted = shards.clone();
+                    let mut sorted: Vec<&_> = shards.iter().collect();
                     sorted.sort_by(|a, b| b.bytes.cmp(&a.bytes));
                     egui::Grid::new("db_shard_grid")
                         .num_columns(4)
@@ -1680,7 +1685,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
-                            "账本 v{}{} · 数据截至 {} · 候选 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
+                            "账本 v{}{} · 样本数据截至 {} · 候选 {} 组 · 训练{}年 / 测试{}年 / 步长{}年 · 起始年 {}",
                             o.version,
                             if o.changed { "（新版本）" } else { "（数据未推进）" },
                             l.data_version.last_date,
